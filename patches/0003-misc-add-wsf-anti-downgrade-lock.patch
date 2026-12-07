@@ -31,7 +31,7 @@
  endmenu
 --- /dev/null
 +++ b/drivers/misc/wsf_antidowngrade.c
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,199 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * WSF anti-downgrade lock - built-in version guard for Xiaomi 15 (dada).
@@ -74,6 +74,7 @@
 + * line or with CONFIG_WSF_LOCK_DEVICE at build time.
 + */
 +
++#include <asm/byteorder.h>
 +#include <linux/fs.h>
 +#include <linux/init.h>
 +#include <linux/kernel.h>
@@ -114,11 +115,6 @@
 +\treturn kstrtobool(str, &wsf_unlock);
 +}
 +__setup("wsf.unlock=", wsf_unlock_setup);
-+
-+static void wsf_read_record(struct wsf_lock_record *rec, void *buf)
-+{
-+\tmemcpy(rec, buf, sizeof(*rec));
-+}
 +
 +static int wsf_write_record(struct file *f, const struct wsf_lock_record *rec)
 +{
@@ -181,7 +177,7 @@
 +\t\treturn 0;
 +\t}
 +
-+\twsf_read_record(&rec, buf);
++\tmemcpy(&rec, buf, sizeof(rec));
 +\trec_kver = le64_to_cpu(rec.kver);
 +
 +\tif (wsf_unlock) {
