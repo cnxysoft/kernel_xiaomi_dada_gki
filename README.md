@@ -75,7 +75,7 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 ## 刷入方法
 
 > **先备份原厂 `boot.img`**（`fastboot flash backup` 或从原厂固件里提取）。
-> 刷坏变砖的責任自负；本仓库的内核只做本地编译验证，**没有在真机上做过完整测试**。
+> 刷坏变砖责任自负；本仓库的内核只做本地编译验证，**没有在真机上做过完整测试**。
 
 ### 方式一：fastboot（推荐先试这个）
 
@@ -159,28 +159,79 @@ docs/WSF.md                          WSF 防降级锁说明
 - **没有在真机上刷过**：本轮没有 Xiaomi 15 设备可用，产物只做到「编译通过 + 静态校验通过」；
 - AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同）；
 - WSF 防降级锁默认是**关闭**的（没有指定锁分区），只有指定 `wsf.lock_dev=` 后才会生效，见 [docs/WSF.md](docs/WSF.md)；
-- `memcomp`（6.12 → 6.6 回移）不在本轮范围内，见下面的说明。
+- `memcomp`（6.12 → 6.6 回移）不在本轮范围内，可行性评估见下面的「关于 memcomp」。
 
 ---
 
 ## 关于 memcomp（下一轮）
 
-`memcomp`（memory compaction 的「多级/可回收内存压缩」实现）目前只有 6.12 内核线的版本，
-没有 6.6 的实现。回移到 6.6 的可行性评估：
+### 它到底是什么
 
-- **可行性：中等偏高，但不是纯搬代码。** 6.12 的 memcomp 依赖 `mm/` 里一批较新的基础设施
-  （新的 compaction 统计接口、`mm/page_alloc` 的新回收路径、`MTHP`/ folio 相关改动、新的
-  `vmstat` 计数），6.6 上这些接口形态不同，需要逐个改写而不是直接 `git cherry-pick`。
-- **难点：**
-  1. `struct mm_struct` / `vm_area_struct` 字段变化会影响 KMI —— 好在 GKI 的
-     `CONFIG_GKI_HACKS_TO_FIX` + ANDROID_KABI 保留槽机制可以把新增字段塞进保留区，
-     不破坏 OEM 模块的 ABI；这需要人工核对保留槽用量。
-  2. memcomp 会改写 `mm/` 的回收路径，属于高风险改动，容易引入 reclaim 卡死 / OOM 回归，
-     需要专门的 stress 测试（`stress-ng --vm`、`mm-tests`），不能只看能编译。
-  3. 与 `CONFIG_LRU_GEN`、`CONFIG_COMPACTION` 的交互要重新验证。
-- **建议做法：** 下一轮先把 memcomp 拆成「纯配置项开关」（先不移植代码），
-  然后按 `mm/compaction.c` → `mm/vmscan.c` → `mm/page_alloc.c` 的顺序分块回移，
-  每一步都出可刷的增量版本。
+`memcomp` = **in-memory compression of reclaimed pages**，是 nakixii 于 2026-11-16 发到
+linux-mm 的 [RFC PATCH 00/16](https://lkml.iu.edu/2611.2/01051.html)，**作者明确声明
+"This is a proof of concept... It is not meant for merging"**。
+
+它的机制**不是**内存规整（compaction），而是：把回收下来的匿名页 / shmem 页用内核自带的
+压缩器和 zsmalloc **压缩后留在内存里**，回收时用一个 swap-like token（指向 16 字节 slot）
+替换 PTE 或 shmem 的 page cache entry，缺页时解压并重新映射；不需要块设备，
+sysfs 接口在 `/sys/kernel/mm/memcomp`。
+
+上游分支（均在 `github.com/nakixii/linux`）：
+
+| 分支 | 内容 |
+|---|---|
+| `memcomp/series-v1` | 主线版，基于 Linux 6.12.23 + 8 个前置提交 |
+| `memcomp/android16-6.12` | ACK 版，18 个 patch（16 + 2 个 ANDROID 的 vendor hooks / gki_defconfig 补丁），基于 9 个前置提交 |
+
+规模：134 个文件、+46825 行；`mm/memcomp.c` 单文件 6181 行，另有约 30 个内部头和约 50 个
+KUnit 测试头。作者报告 KUnit 492 个测试（arm64 ACK + MTE 下 487 通过 / 6 跳过）、
+KVM 端到端 17 个用例通过、965 次冷启动的对比数据；**全部数据都来自 KVM 虚拟机，作者明说
+没有手机上的测量结果**。
+
+### 回移到 6.6 的可行性评估
+
+**结论：难度「高」。这不是「回移 16 个 patch」，而是一次跨大版本的内存管理子系统移植，
+外加 swap 子系统的前置改造。**
+
+1. **最大障碍是 swap 新 API，不是代码量。**
+   memcomp 引入了「新的 swap entry type」，依赖 6.12 之后落地的 swap-table / zpool 重构，
+   而系列本身就声明「尚未移植到之后落地的 swap-table 和 zpool 改动上」。
+   6.6 用的还是老的 `swp_entry` / `swap_info_struct` 模型，要回移就得把 8~9 个前置提交
+   （swap table 抽象、zpool 接口）一起搬过来 —— 实际工作量远大于 16 个 patch。
+
+2. **与本仓库的核心特性硬冲突。**
+   作者原文：「memcomp cannot run together with zram or zswap」。
+   本仓库的招牌特性之一就是**纯 lz4kd zram**（`CONFIG_ZRAM=y` 内建），二者只能二选一。
+   想开 memcomp 就必须放弃 lz4kd zram，这是特性层面的取舍，绕不过去。
+
+3. **6.6 与 6.12 的 mm 形态差异，要人工改写而非 cherry-pick。**
+   改动面覆盖 `mm/vmscan.c`(+651)、`mm/shmem.c`(+251)、`mm/memory.c`、`mm/rmap.c`、
+   `mm/workingset.c`、`mm/mincore.c`、`mm/page_io.c`、`mm/userfaultfd.c`、
+   `mm/huge_memory.c`、`mm/swapfile.c`、`mm/migrate.c`、`mm/madvise.c`、
+   `include/linux/swap.h` / `swapops.h` / `memcontrol.h`，外加新增
+   `include/linux/memcomp.h`。这些文件 6.6 都有，但形态不同（folio 化的 swap 路径、
+   shmem / 迁移路径、vmscan 重构），只能逐个改写。
+
+4. **GKI / KMI 合规要重新核对。**
+   memcomp 是内建的、不导出新符号给 vendor module，所以原则上不破坏 OEM 模块 ABI；
+   但仍要核对 `android/abi_gki_aarch64` 符号表有无变化，以及 `gki_defconfig` 要按
+   android15-6.6 重做一遍（android16-6.12 那版带的是给 6.12 写的 2 个 ANDROID 补丁）。
+
+5. **质量与风险。**
+   PoC、未上游、未合入主干；作者明说 hibernation、memory hot-remove、DAMON、khugepaged
+   只做了静态审查。而且**有真实 swap 时 memcomp 明显更差**：单页 refault p99 是
+   zram+lz4 的 4.8 倍；它相对 zram 的优势只出现在「无 swap」场景
+   （refault p99 10.7µs vs zram+lz4 的 20.7µs），且这仍是 KVM 数字。
+
+### 建议做法
+
+1. **主线继续用 lz4kd zram。** 已经内建、已经过完整编译验证、风险远低于移植 PoC；
+   memcomp 的性能优势目前只在 KVM 里成立，且与 zram 互斥。
+2. 若一定要做：开一条**独立实验分支**，第一步就把 `CONFIG_ZRAM` / `CONFIG_ZSWAP` 关掉
+   （否则连配置都会冲突），再从 `memcomp/android16-6.12` 按「9 个前置提交 → 18 个 patch」
+   的顺序用 `git am -3` 逐个解冲突，每一步出一个可刷的增量版本。
+3. 验收标准必须高于「能编译」：KUnit 全绿 + `tools/testing/selftests/mm/memcomp.c`
+   端到端 + `stress-ng --vm` 压测 + 72 小时稳定性 + OEM 模块加载不回归。
 
 ---
 
@@ -192,6 +243,7 @@ docs/WSF.md                          WSF 防降级锁说明
 - [SukiSU-Nova/SukiSU_patch](https://github.com/SukiSU-Nova/SukiSU_patch) — lz4kd 压缩算法
 - [osmosis0/AnyKernel3](https://github.com/osm0sis/AnyKernel3) — 刷机包模板
 - [Re-s/Mi15-Droidspaces-Kernel](https://github.com/Re-s/Mi15-Droidspaces-Kernel) — 同机型（小米 15）KMI/模块兼容性研究，本仓库的 `check_version()` 处理方式参考了它的实测结论
+- [nakixii/linux](https://github.com/nakixii/linux/tree/memcomp/android16-6.12) — memcomp 上游实现（仅本仓库的评估部分引用，未集成）
 
 ## 许可证
 
