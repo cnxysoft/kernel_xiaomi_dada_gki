@@ -7,21 +7,23 @@ log()  { echo "==> $*"; }
 warn() { echo "::warning::$*" >&2; }
 die()  { echo "::error::$*" >&2; exit 1; }
 
-# fetch <url> <output> - download with retries; fails the script when every
-# attempt fails.
+# fetch <url> <output> - download with retries.
+# Returns 1 when the download failed, so that the caller can try the next
+# mirror.  (An earlier version aborted here, which meant a single broken
+# mirror killed the whole build.)
 fetch() {
 	local url="$1" out="$2" attempt
 	for attempt in 1 2 3; do
 		log "download (attempt ${attempt}/3): ${url}"
-		if curl -fL --retry 2 --retry-delay 5 --retry-all-errors \
+		if curl -fL --retry 2 --retry-delay 5 \
 			--connect-timeout 30 --max-time 3600 \
 			-o "${out}" "${url}"; then
 			return 0
 		fi
 		warn "download failed: ${url}"
-		sleep 10
+		sleep 5
 	done
-	die "unable to download ${url}"
+	return 1
 }
 
 # fetch_first <output> <url> [url...] - try every url in order.

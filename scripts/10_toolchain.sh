@@ -23,7 +23,12 @@ DOWNLOADS="${WORK}/downloads"
 mkdir -p "${DOWNLOADS}"
 TARBALL="${DOWNLOADS}/clang-${CLANG_VERSION}.tar.gz"
 
-OFFICIAL="https://android.googlesource.com/kernel/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel-build-2024/clang-${CLANG_VERSION}.tar.gz"
+# The AOSP prebuilts repository does not serve the "+archive" tarballs for
+# the clang prebuilt, so the primary source is a public mirror of the very
+# same official prebuilt (the release asset of a GKI build repository).  The
+# official archive URL is kept as a fallback for the day it becomes
+# available again.
+OFFICIAL="https://android.googlesource.com/kernel/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel-build-2024.tar.gz"
 MIRROR="https://github.com/midori01/gki_ksu_workflow/releases/download/source-6.6/clang-${CLANG_VERSION}.tar.gz"
 
 if [ -x "${CLANG_DIR}/bin/clang" ]; then
@@ -41,7 +46,7 @@ elif [ -s "${TARBALL}" ]; then
 else
 	mkdir -p "${WORK}"
 	log "fetching clang ${CLANG_VERSION}"
-	fetch_first "${TARBALL}" "${OFFICIAL}" "${MIRROR}" || die "unable to download the clang prebuilt"
+	fetch_first "${TARBALL}" "${MIRROR}" "${OFFICIAL}" || die "unable to download the clang prebuilt"
 
 	rm -rf "${CLANG_DIR}" "${WORK}/clang-extract"
 	mkdir -p "${WORK}/clang-extract"
