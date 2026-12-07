@@ -28,6 +28,16 @@ MIRROR="https://github.com/midori01/gki_ksu_workflow/releases/download/source-6.
 
 if [ -x "${CLANG_DIR}/bin/clang" ]; then
 	log "clang prebuilt already present"
+elif [ -s "${TARBALL}" ]; then
+	log "using the cached archive ${TARBALL}"
+	rm -rf "${CLANG_DIR}" "${WORK}/clang-extract"
+	mkdir -p "${WORK}/clang-extract"
+	tar -xzf "${TARBALL}" -C "${WORK}/clang-extract"
+	CANDIDATE="$(find "${WORK}/clang-extract" -maxdepth 3 -type f -path '*/bin/clang' -print -quit)"
+	[ -n "${CANDIDATE}" ] || die "no clang binary inside the downloaded archive"
+	CANDIDATE="${CANDIDATE%/bin/clang}"
+	mv "${CANDIDATE}" "${CLANG_DIR}"
+	rm -rf "${WORK}/clang-extract"
 else
 	mkdir -p "${WORK}"
 	log "fetching clang ${CLANG_VERSION}"
