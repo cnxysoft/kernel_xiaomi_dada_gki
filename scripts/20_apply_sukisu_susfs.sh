@@ -7,7 +7,7 @@
 #            self-consistent (every KSU_FEATURE_* enum member and every
 #            *_handler function it references actually exists).
 #   SUSFS  : https://gitlab.com/simonpunk/susfs4ksu.git    branch
-#            "gki-android15-6.6", commit 30b9dc7.
+#            "gki-android15-6.6", commit 8224c73 (pairs with 6c5603f0).
 #
 # The "builtin" branch of SukiSU is the one that carries the KSU_SUSFS*
 # Kconfig symbols and the KPM implementation, so the upstream
@@ -30,7 +30,12 @@ KSU_REPOS=(
 	"https://github.com/SukiSU-Ultra/SukiSU-Ultra.git"
 )
 SUSFS_BRANCH="${SUSFS_BRANCH:-gki-android15-6.6}"
-SUSFS_REF="${SUSFS_REF:-30b9dc7729381679e973bfd9b816e078532d6538}"
+# The SUSFS revision and the SukiSU revision have to be a matching pair: a
+# newer SUSFS patch calls KSU hooks (ksu_preinit_handle_post_execveat,
+# ksu_handle_post_execveat_sucompat, ksu_setup_preinit_file) that the pinned
+# SukiSU tree does not provide, and the link step fails with "undefined
+# symbol".  8224c73 is the newest revision that matches SukiSU 6c5603f0.
+SUSFS_REF="${SUSFS_REF:-8224c73}"
 SUSFS_REPOS=(
 	"${SUSFS_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}"
 	"https://github.com/dev-sm8350/susfs4ksu.git"
