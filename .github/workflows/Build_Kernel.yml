@@ -34,9 +34,9 @@ on:
         type: boolean
         default: true
       use_wsf:
-        description: "WSF anti-downgrade lock (see docs/WSF.md)"
+        description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
-        default: true
+        default: false
       kernel_name:
         description: "Name used for the artifacts"
         type: string
@@ -124,6 +124,8 @@ jobs:
         run: bash ./scripts/40_apply_patches.sh
 
       - name: Apply the configuration
+        env:
+          USE_WSF: ${{ inputs.use_wsf }}
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
@@ -148,6 +150,10 @@ jobs:
           KERNEL_NAME: ${{ inputs.kernel_name }}
           FORMATS: ${{ inputs.formats }}
           KERNEL_TAG: ${{ inputs.kernel_tag }}
+          USE_SUSFS: ${{ inputs.use_susfs }}
+          USE_KPM: ${{ inputs.use_kpm }}
+          USE_LZ4KD: ${{ inputs.use_lz4kd }}
+          USE_WSF: ${{ inputs.use_wsf }}
         run: bash ./scripts/80_package.sh
 
       - name: Upload the artifacts
@@ -172,7 +178,7 @@ jobs:
             | Source tag | `${{ inputs.kernel_tag }}` (6.6.118, KMI android15-8) |
             | Root | SukiSU (SUSFS: `${{ inputs.use_susfs }}`, KPM: `${{ inputs.use_kpm }}`) |
             | zram | lz4kd (`${{ inputs.use_lz4kd }}`) |
-            | WSF anti-downgrade lock | `${{ inputs.use_wsf }}` |
+            | WSF anti-downgrade lock (experimental) | `${{ inputs.use_wsf }}` |
 
             Flash it (unlocked bootloader):
 

@@ -27,8 +27,13 @@
 | **KPM** | ✅ 内置 | `CONFIG_KPM=y`，随 SukiSU `builtin` 分支提供 |
 | **zstd 负压缩等级** | ✅ 内置 | `crypto/zstd.c` 增加 `comp_level` 模块参数，支持 `-1`、`-2` 等负等级 |
 | **纯 lz4kd zram** | ✅ 内置 | zram 编进内核，默认压缩算法 `lz4kd`，不启用其它算法 |
-| **WSF 防降级（内建锁）** | ✅ 内置 | 本仓库自研实现，语义与用法见 [docs/WSF.md](docs/WSF.md) |
 | 内存/压缩调优 | ✅ | 内存规整、KSM、LRU_GEN、THP、zram writeback 等常规项 |
+
+### 实验性功能（默认关闭，不建议依赖）
+
+| 功能 | 状态 | 说明 |
+|---|---|---|
+| **WSF 防降级锁** | ⚠️ **实验性、默认关闭** | 本仓库**自研**，**没有公开上游**；原始设计来自一个从未真正落地的 AI 设计提案，**没有真机验证**。使用者目前是用 KSU 模块实现防降级的。详见 [docs/WSF.md](docs/WSF.md) |
 
 ---
 
@@ -44,7 +49,7 @@
 | `use_susfs` | `true` | 是否集成 SUSFS |
 | `use_kpm` | `true` | 是否启用 KPM |
 | `use_lz4kd` | `true` | 是否集成 lz4kd |
-| `use_wsf` | `true` | 是否编译 WSF 防降级锁 |
+| `use_wsf` | `false` | 实验性 WSF 防降级锁（自研、无上游、默认**不编译**）。见 [docs/WSF.md](docs/WSF.md) |
 | `kernel_name` | `Mi15-Dada` | 产物文件名 |
 | `formats` | `bootimg,anykernel,image` | 产物格式 |
 | `publish_release` | `false` | 是否同时发布一个 GitHub Release |
@@ -142,7 +147,7 @@ uname -r        # 期望 6.6.118-android15-8-4k
 config/dada.config                   本地配置片段（追加到 gki_defconfig）
 patches/0001-...crc-compare.patch    跳过 OEM 模块的符号 CRC 比对
 patches/0002-...zstd-negative.patch  zstd 负压缩等级
-patches/0003-...wsf-antidowngrade.patch  WSF 防降级锁（驱动 + Kconfig）
+patches/0003-...wsf-antidowngrade.patch  WSF 防降级锁（实验性，默认不编译）
 scripts/00_fetch_kernel.sh           下载并校验内核源码（6.6.118 / KMI android15-8）
 scripts/10_toolchain.sh              下载官方 clang r510928
 scripts/20_apply_sukisu_susfs.sh     集成 SukiSU + SUSFS
@@ -169,7 +174,7 @@ docs/WSF.md                          WSF 防降级锁说明
   lz4kd → 本仓库补丁 → 配置 → 编译 → 校验 → 打包，产出 36MB 的 `Image`、`boot.img` 和
   `AnyKernel3-*.zip`；
 - 编译产物的静态校验全绿：release 串是 `6.6.118-android15-8-4k`，vermagic 仍是
-  `... mod_unload modversions`，SukiSU / SUSFS / lz4kd / zstd `comp_level` / WSF 锁都确认在镜像里；
+  `... mod_unload modversions`，SukiSU / SUSFS / lz4kd / zstd `comp_level` 都确认在镜像里；
 - **`boot.img` 与 AOSP 官方 `mkbootimg.py --header_version 3` 的输出逐字节一致**，
   并且 AOSP 官方的 `unpack_bootimg.py` 能正确解析出 `kernel_size` / `os_version` /
   `header_version` 并提取出内核；打包脚本还会自己再校验一遍头部字段和内核负载；
@@ -184,7 +189,7 @@ docs/WSF.md                          WSF 防降级锁说明
 - **没有在真机上刷过**：本轮没有 Xiaomi 15 设备可用，产物只做到「编译通过 + 静态校验通过」；
 - AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同）；
 - 合成的 `boot.img` 未做实机验证（AnyKernel3 那条路径风险更低，因为它是拿原厂 `boot.img` 改的）；
-- WSF 防降级锁默认是**关闭**的（没有指定锁分区），只有指定 `wsf.lock_dev=` 后才会生效，见 [docs/WSF.md](docs/WSF.md)；
+- WSF 防降级锁是**实验性功能，默认不编译**（工作流 `use_wsf=false`）。即使手动打开，它也是本仓库自研、无公开上游、没有真机验证的代码，见 [docs/WSF.md](docs/WSF.md)；
 - `memcomp`（6.12 → 6.6 回移）不在本轮范围内，可行性评估见下面的「关于 memcomp」。
 
 ---

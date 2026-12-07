@@ -17,7 +17,7 @@ source "${HERE}/lib.sh"
 WORK="${WORK:?WORK is not set}"
 IMAGE="${IMAGE:-${WORK}/out/arch/arm64/boot/Image}"
 SYSTEM_MAP="${WORK}/out/System.map"
-USE_WSF="${USE_WSF:-true}"
+USE_WSF="${USE_WSF:-false}"
 
 require_file "${IMAGE}" "the kernel image"
 [ -f "${SYSTEM_MAP}" ] || SYSTEM_MAP=""
