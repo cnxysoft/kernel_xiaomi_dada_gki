@@ -64,7 +64,7 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 
 | 文件 | 用途 |
 |---|---|
-| `boot.img` | 直接刷 `boot` 分区（内核分区，header v4，只含 kernel） |
+| `boot.img` | 直接刷 `boot` 分区（header **v3**，只含 kernel，ramdisk 在 init_boot） |
 | `AnyKernel3-Mi15-Dada-6.6.118-android15-8-4k.zip` | Recovery / SukiSU / KernelSU 管理器里直接刷 |
 | `Image-Mi15-Dada-6.6.118-android15-8-4k` | 裸内核镜像，自己重新打包用 |
 | `vbmeta_disabled.img` | 可选，让已解锁的 bootloader 接受未签名的 boot 镜像 |
@@ -97,10 +97,24 @@ fastboot reboot
 2. 用原厂 `boot.img` 先刷回去验证 bootloader 本身没问题；
 3. 确认已按上面刷了关闭校验的 vbmeta。
 
-### 方式二：Recovery / 管理器刷 AnyKernel3
+### 方式二：Recovery / 管理器刷 AnyKernel3（更保守，推荐先用这个）
 
 用 SukiSU / KernelSU 管理器自带的「刷入内核」功能，或者在任意 TWRP/OrangeFox recovery 里刷
 `AnyKernel3-*.zip`（脚本只改 `boot`，不动 `init_boot` 和 `vendor_boot`）。
+
+这条路径更稳的原因：AnyKernel3 是用 `magiskboot` **拆开原厂 `boot.img` 再把新内核塞回去**，
+所以原厂的头部版本、加载地址、分区布局全部保留，只是 kernel 换掉了。而 `方式一` 的
+`boot.img` 是从零合成的，格式对不对全看打包器。
+
+> 关于 `boot.img` 的头部格式：Android 的 boot image 从 **v3** 开始就不再带加载地址、
+> 页大小和产品名了（改成 `header_size` / `reserved` / `cmdline[1536]`），只有 v0~v2 才有
+> `kernel_addr` / `page_size` / `name`。本仓库的 `scripts/mkbootimg.py` 严格按 AOSP
+> `system/tools/mkbootimg/include/bootimg/bootimg.h` 的 **v3** 布局写（1580 字节），
+> 并且**与 AOSP 官方 `mkbootimg.py` 的输出逐字节一致**。
+>
+> 选 v3 而不是 v4 的原因：v4 多了 `signature_size` 字段，本仓库不签 GKI 签名
+> （`signature_size = 0`），而**没有签名的 v4 镜像是部分 ABL 会直接拒绝的**；
+> v3 没有签名概念，未签名的内核反而是最容易被接受的。
 
 ---
 
@@ -138,7 +152,7 @@ scripts/50_config.sh                 应用本地配置
 scripts/60_build.sh                  make gki_defconfig && make Image
 scripts/70_verify.sh                 校验产物里的特性
 scripts/80_package.sh                生成 boot.img / AnyKernel3 / Image
-scripts/mkbootimg.py                 自己实现的 boot image v4 打包器
+scripts/mkbootimg.py                 按 AOSP v3 布局写 boot image 的打包器
 docs/KMI.md                          模块兼容性与 KMI 说明
 docs/WSF.md                          WSF 防降级锁说明
 ```
@@ -147,10 +161,19 @@ docs/WSF.md                          WSF 防降级锁说明
 
 ## 已验证 / 未验证
 
-**已验证（本地对真实的 6.6.118 源码树做过检查）**
+**已验证**
 
 - `android15-6.6-2026-01_r37 / r38 / r1` 三个 tag 的 `SUBLEVEL` 都是 **118**，`KMI_GENERATION` 是 **8**；
 - SUSFS 补丁、lz4kd 补丁、本仓库三个补丁在 **6.6.118 真树上 patch 全部干净应用**（只有行号偏移/fuzz，无失败 hunk）；
+- 在 **WSL (Ubuntu 24.04) 上完整跑通 00→80 全流程**：源码拉取 → 工具链 → SukiSU/SUSFS/KPM →
+  lz4kd → 本仓库补丁 → 配置 → 编译 → 校验 → 打包，产出 36MB 的 `Image`、`boot.img` 和
+  `AnyKernel3-*.zip`；
+- 编译产物的静态校验全绿：release 串是 `6.6.118-android15-8-4k`，vermagic 仍是
+  `... mod_unload modversions`，SukiSU / SUSFS / lz4kd / zstd `comp_level` / WSF 锁都确认在镜像里；
+- **`boot.img` 与 AOSP 官方 `mkbootimg.py --header_version 3` 的输出逐字节一致**，
+  并且 AOSP 官方的 `unpack_bootimg.py` 能正确解析出 `kernel_size` / `os_version` /
+  `header_version` 并提取出内核；打包脚本还会自己再校验一遍头部字段和内核负载；
+- `AnyKernel3-*.zip` 里的 `Image` 与裸 `Image` 的 md5 一致，`anykernel.sh` 只改 `boot`；
 - `crypto/zstd.c`、`kernel/module/version.c`、`kernel/module/gki_module.c`、`drivers/block/zram/Kconfig` 等关键文件已逐行核对；
 - 模块加载路径（vermagic、`same_magic()`、`check_version()`、protected exports 机制）已对着源码确认。
 
@@ -158,6 +181,7 @@ docs/WSF.md                          WSF 防降级锁说明
 
 - **没有在真机上刷过**：本轮没有 Xiaomi 15 设备可用，产物只做到「编译通过 + 静态校验通过」；
 - AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同）；
+- 合成的 `boot.img` 未做实机验证（AnyKernel3 那条路径风险更低，因为它是拿原厂 `boot.img` 改的）；
 - WSF 防降级锁默认是**关闭**的（没有指定锁分区），只有指定 `wsf.lock_dev=` 后才会生效，见 [docs/WSF.md](docs/WSF.md)；
 - `memcomp`（6.12 → 6.6 回移）不在本轮范围内，可行性评估见下面的「关于 memcomp」。
 
@@ -244,6 +268,7 @@ KVM 端到端 17 个用例通过、965 次冷启动的对比数据；**全部数
 - [osmosis0/AnyKernel3](https://github.com/osm0sis/AnyKernel3) — 刷机包模板
 - [Re-s/Mi15-Droidspaces-Kernel](https://github.com/Re-s/Mi15-Droidspaces-Kernel) — 同机型（小米 15）KMI/模块兼容性研究，本仓库的 `check_version()` 处理方式参考了它的实测结论
 - [nakixii/linux](https://github.com/nakixii/linux/tree/memcomp/android16-6.12) — memcomp 上游实现（仅本仓库的评估部分引用，未集成）
+- [AOSP `system/tools/mkbootimg`](https://android.googlesource.com/platform/system/tools/mkbootimg) — boot image 头部格式的权威定义，本仓库的打包器与之逐字节一致
 
 ## 许可证
 
