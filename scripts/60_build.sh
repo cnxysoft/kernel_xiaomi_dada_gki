@@ -86,7 +86,9 @@ if [ "${USE_LZ4KD:-true}" = "true" ]; then
 	assert_config CONFIG_ZRAM_DEF_COMP_LZ4KD y
 fi
 if [ "${USE_WSF:-true}" = "true" ]; then
-	assert_config CONFIG_WSF_ANTIDOWNGRADE y
+	assert_config CONFIG_WSF_LOCK y
+	assert_config CONFIG_WSF_LOCK_WATERMARK_SCALE_FACTOR 125
+	assert_config CONFIG_WSF_LOCK_SWAPPINESS 150
 fi
 
 log "building the kernel image (-j${BUILD_JOBS})"
