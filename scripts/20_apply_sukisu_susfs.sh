@@ -25,24 +25,44 @@ KDIR="${WORK}/common"
 USE_SUSFS="${USE_SUSFS:-true}"
 USE_KPM="${USE_KPM:-true}"
 KSU_REF="${KSU_REF:-6c5603f0}"
-KSU_REPO="${KSU_REPO:-https://github.com/SukiSU-Nova/SukiSU-Nova.git}"
+KSU_REPOS=(
+	"${KSU_REPO:-https://github.com/SukiSU-Nova/SukiSU-Nova.git}"
+	"https://github.com/SukiSU-Ultra/SukiSU-Ultra.git"
+)
 SUSFS_BRANCH="${SUSFS_BRANCH:-gki-android15-6.6}"
 SUSFS_REF="${SUSFS_REF:-30b9dc7729381679e973bfd9b816e078532d6538}"
-SUSFS_REPO="${SUSFS_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}"
+SUSFS_REPOS=(
+	"${SUSFS_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}"
+	"https://github.com/dev-sm8350/susfs4ksu.git"
+	"https://github.com/Star-Seven/susfs4ksu.git"
+)
 
 [ -d "${KDIR}/drivers" ] || die "expected the kernel tree at ${KDIR}"
 KSU_DIR="${WORK}/KernelSU"
 
 # ------------------------------------------------------------------- SukiSU
 if [ ! -d "${KSU_DIR}/.git" ]; then
-	log "cloning SukiSU (${KSU_REPO})"
-	rm -rf "${KSU_DIR}"
-	git clone --filter=blob:none --no-tags "${KSU_REPO}" "${KSU_DIR}"
+	cloned=0
+	for repo in "${KSU_REPOS[@]}"; do
+		log "cloning SukiSU from ${repo}"
+		rm -rf "${KSU_DIR}.tmp"
+		if git clone --quiet --filter=blob:none --no-tags "${repo}" "${KSU_DIR}.tmp"; then
+			rm -rf "${KSU_DIR}"
+			mv "${KSU_DIR}.tmp" "${KSU_DIR}"
+			cloned=1
+			break
+		fi
+		warn "clone failed: ${repo}"
+		rm -rf "${KSU_DIR}.tmp"
+	done
+	[ "${cloned}" = "1" ] || die "unable to clone SukiSU from any mirror"
 fi
 
 log "checking out SukiSU ${KSU_REF}"
 git -C "${KSU_DIR}" fetch --quiet --filter=blob:none origin "${KSU_REF}" 2>/dev/null \
 	|| git -C "${KSU_DIR}" fetch --quiet origin
+git -C "${KSU_DIR}" cat-file -e "${KSU_REF}^{commit}" 2>/dev/null \
+	|| die "the pinned SukiSU revision ${KSU_REF} is not in this clone"
 git -C "${KSU_DIR}" checkout --quiet --detach "${KSU_REF}"
 KSU_SHA="$(git -C "${KSU_DIR}" rev-parse HEAD)"
 log "SukiSU revision: ${KSU_SHA}"
@@ -77,14 +97,28 @@ log "KPM support present"
 if [ "${USE_SUSFS}" = "true" ]; then
 	SUS="${WORK}/susfs4ksu"
 	if [ ! -d "${SUS}/.git" ]; then
-		log "cloning SUSFS (${SUSFS_REPO})"
-		rm -rf "${SUS}"
-		git clone --filter=blob:none --no-tags -b "${SUSFS_BRANCH}" "${SUSFS_REPO}" "${SUS}"
+		cloned=0
+		for repo in "${SUSFS_REPOS[@]}"; do
+			log "cloning SUSFS from ${repo}"
+			rm -rf "${SUS}.tmp"
+			if git clone --quiet --filter=blob:none --no-tags -b "${SUSFS_BRANCH}" "${repo}" "${SUS}.tmp"; then
+				rm -rf "${SUS}"
+				mv "${SUS}.tmp" "${SUS}"
+				cloned=1
+				break
+			fi
+			warn "clone failed: ${repo}"
+			rm -rf "${SUS}.tmp"
+		done
+		[ "${cloned}" = "1" ] || die "unable to clone SUSFS from any mirror"
 	fi
-	log "checking out SUSFS ${SUSFS_REF}"
-	git -C "${SUS}" fetch --quiet --filter=blob:none origin "${SUSFS_BRANCH}" 2>/dev/null \
-		|| git -C "${SUS}" fetch --quiet origin
-	git -C "${SUS}" checkout --quiet --detach "${SUSFS_REF}"
+	if git -C "${SUS}" cat-file -e "${SUSFS_REF}^{commit}" 2>/dev/null; then
+		log "checking out SUSFS ${SUSFS_REF}"
+		git -C "${SUS}" checkout --quiet --detach "${SUSFS_REF}"
+	else
+		warn "the pinned SUSFS revision ${SUSFS_REF} is not in this clone,"
+		warn "using the tip of ${SUSFS_BRANCH} instead"
+	fi
 
 	SUSFS_VER="$(grep -m1 'SUSFS_VERSION' "${SUS}/kernel_patches/include/linux/susfs.h" | cut -d'"' -f2)"
 	log "SUSFS version: ${SUSFS_VER}"

@@ -33,7 +33,13 @@ if grep -q '^CONFIG_DEBUG_INFO_BTF=y' "${DEFCONFIG}"; then
 		sed -i '/^CONFIG_DEBUG_INFO_BTF=y$/d' "${DEFCONFIG}"
 		printf '\n# CONFIG_DEBUG_INFO_BTF is not set\nCONFIG_DEBUG_INFO_BTF_NONE=y\n' >>"${DEFCONFIG}"
 	else
+		PAHOLE_VER="$(pahole --version | sed -E 's/v([0-9]+)\.([0-9]+)/\1\2/')"
 		log "pahole: $(pahole --version)"
+		if [ "${PAHOLE_VER}" -lt 120 ]; then
+			warn "pahole is older than v1.20, disabling BTF to avoid a broken build"
+			sed -i '/^CONFIG_DEBUG_INFO_BTF=y$/d' "${DEFCONFIG}"
+			printf '\n# CONFIG_DEBUG_INFO_BTF is not set\nCONFIG_DEBUG_INFO_BTF_NONE=y\n' >>"${DEFCONFIG}"
+		fi
 	fi
 fi
 
