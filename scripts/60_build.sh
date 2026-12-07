@@ -12,7 +12,9 @@ source "${HERE}/lib.sh"
 
 WORK="${WORK:?WORK is not set}"
 KDIR="${WORK}/common"
-CLANG_DIR="${CLANG_DIR:?CLANG_DIR is not set}"
+# The toolchain script exports CLANG_DIR through $GITHUB_ENV; fall back to the
+# default location so the script also works when it is run on its own.
+CLANG_DIR="${CLANG_DIR:-${WORK}/clang}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
 
 export PATH="${CLANG_DIR}/bin:${PATH}"
