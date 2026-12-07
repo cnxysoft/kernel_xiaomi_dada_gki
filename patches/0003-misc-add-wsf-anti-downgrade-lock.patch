@@ -1,16 +1,16 @@
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
-@@ -69,3 +69,4 @@
- obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+@@ -70,3 +70,4 @@
  obj-$(CONFIG_UID_SYS_STATS)	+= uid_sys_stats.o
  obj-$(CONFIG_PKVM_SMC_FILTER)  += pkvm-smc/
+ obj-$(CONFIG_WSF_ANTIDOWNGRADE)	+= wsf_antidowngrade.o
 +obj-$(CONFIG_WSF_ANTIDOWNGRADE)	+= wsf_antidowngrade.o
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
-@@ -596,4 +596,21 @@
- source "drivers/misc/uacce/Kconfig"
- source "drivers/misc/pvpanic/Kconfig"
- source "drivers/misc/mchp_pci1xxxx/Kconfig"
+@@ -613,4 +613,21 @@
+ 	  /dev/block/by-name/metadata.  Leave empty to keep the feature disabled
+ 	  until "wsf.lock_dev=" is given on the kernel command line.
+ 
 +
 +config WSF_ANTIDOWNGRADE
 +	bool "WSF anti-downgrade lock (built-in version guard)"
@@ -31,7 +31,7 @@
  endmenu
 --- /dev/null
 +++ b/drivers/misc/wsf_antidowngrade.c
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,198 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * WSF anti-downgrade lock - built-in version guard for Xiaomi 15 (dada).
@@ -121,7 +121,6 @@
 +	void *buf;
 +	loff_t off = WSF_LOCK_OFFSET;
 +	loff_t written;
-+	int ret;
 +
 +	buf = kzalloc(WSF_RECORD_SIZE, GFP_KERNEL);
 +	if (!buf)
