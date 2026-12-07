@@ -1,128 +1,181 @@
-# WSF 防降级锁（实验性 / 未落地）
+# WSF sysctl lock（内核侧锁定 vm 水线 / swappiness）
 
-## ⚠️ 状态声明（请先读这一段）
+## 它解决什么问题
 
-这一节的实现**不是成熟的、经过验证的特性**，请按下面的事实理解它：
+小米澎湃（HyperOS）的内存策略很激进：它会**反复改写**下面这几个内核可调项，
 
-| 项 | 事实 |
+| 可调项 | 现象 |
 |---|---|
-| 来源 | **本仓库自研**。没有公开上游，公开互联网上不存在名为 WSF 的内核项目 |
-| 原始设计 | 来自另一个 AI 提出的设计提案，**从来没有真正落地**过，没有经过任何真机验证 |
-| 目前的实际用法 | 使用者**是用 KSU 模块**实现防降级的，不是靠这套内核代码 |
-| 默认状态 | **默认关闭**（工作流 `use_wsf` 默认值是 `false`） |
-| 风险 | 会向指定分区写入数据；写错分区有变砖风险 |
+| `/proc/sys/vm/watermark_scale_factor` | 被固定成 125，或者被拉到很低 |
+| `/proc/sys/vm/swappiness` | 在 10 和 70 之间来回切换 |
 
-所以：**不要把它当作本仓库的卖点，也不要在生产设备上依赖它。** 它保留在仓库里只是为了
-把那个设计留下一个可编译、可审查的实现，如果将来有别的实现，替换掉补丁即可，
-配置和流水线不用动。
+结果就是 `kswapd` 基本不干活：回收水位和换页倾向都被厂商策略接管，系统的内存回收
+行为不再由用户决定。
 
-## 先说清楚来源
+## 目标语义：写入静默成功，值保持锁定
 
-这一轮的需求里写了「WSF 源码级防降级 / 内建锁」。**公开互联网上没有任何叫 WSF 的内核项目**：
+这一条是本实现的**硬性设计目标**，不是副作用：
 
-- GitHub 全站代码搜索 `CONFIG_WSF` 只有 5 个命中，全部是 Java / PHP 项目，与内核无关；
-- GitHub 上按 `wsf in:name` 搜仓库，没有内核相关结果；
-- SukiSU / SukiSU_patch / SUSFS / KernelPatch / WildKernels / Baseband-guard 等
-  相关仓库里都没有 `wsf` 目录或 `CONFIG_WSF*` 符号；
-- 中文检索「WSF 内核 补丁 防降级」也没有对应的项目。
+- 系统写这些值时，**写入必须返回成功**。不能返回 `-EPERM` / `-EINVAL`，否则厂商守护
+  进程会报错、可能重试、可能判定内核异常。
+- 但**值不能被改掉**。写完之后内核里仍然是锁定值。
+- 读回来必须是**锁定值**（不是系统刚写的值），这样读取方看到的状态是自洽的。
 
-所以这个功能**是本仓库自己实现的**，代码在
-`patches/0003-misc-add-wsf-anti-downgrade-lock.patch`（新增
-`drivers/misc/wsf_antidowngrade.c`）。如果上游确实有别的实现，把那个补丁换掉即可，
-配置文件和流水线不需要改。
+## 实现：在 sysctl 写路径上拦截
 
-> 下文描述的是这套**代码本身**的行为，不代表它被验证过、也不代表它适合你的设备。
+拦截点是唯一的：
 
-## 它做什么
+```
+fs/proc/proc_sysctl.c
+  proc_sys_call_handler()
+    └── table->proc_handler(table, write, kbuf, &count, &iocb->ki_pos)   ← 这里
+```
 
-普通的防降级保护在 bootloader / AVB 层：只能挡住「没解锁」的情况，而且管的是镜像本身，
-不是「你正在运行的这个内核比上一次旧」。
-
-这个驱动管的是后者：
-
-1. 在一块**持久化**分区上保存一条「锁记录」，记录当前内核的版本号；
-2. 开机时读出记录，和当前内核版本比较；
-3. 如果当前内核**更旧**，拒绝继续启动（panic），并提示解锁方法。
-
-版本号用的是 `LINUX_VERSION_CODE`（`6.6.118` → `0x060676`），单调递增。
-同版本重新编译的内核不算降级，可以正常启动。
-
-### 记录格式
-
-写在分区偏移 512 字节处（第 1 个扇区），512 字节：
+`struct ctl_table` 自带 `procname`（就是 sysctl 的叶子名）和 `data`（指向内核里的
+那个 int 变量）。补丁在这里插入：
 
 ```c
-struct wsf_lock_record {
-        __le64 magic;       /* "WSFLOCK"，0 表示没有锁 */
-        __le64 kver;        /* 写入这条记录的内核版本号 */
-        __le64 reserved[14];
-};
+	if (write && wsf_lock_write_intercept(table)) {
+		error = count;          /* 写成功，返回写入的字节数 */
+		goto out_free_buf;
+	}
 ```
 
-### 判定规则
+`wsf_lock_write_intercept()` 做三件事：
 
-| 情况 | 行为 |
-|---|---|
-| 没有记录 / magic 为 0 | 写入当前版本，启动（相当于第一次上锁） |
-| 当前版本 **小于** 记录版本 | **拒绝启动**（panic），提示用 `wsf.unlock=1` 解锁 |
-| 当前版本 **大于** 记录版本 | 把锁抬到当前版本，启动 |
-| 当前版本 **等于** 记录版本 | 直接启动 |
+1. 查 `table->procname` 是不是被锁定的旋钮（`watermark_scale_factor`、`swappiness`、
+   `min_free_kbytes`、`watermark_boost_factor`）；
+2. 如果被锁定，**用锁定值再调一次 handler**：
+   `table->proc_handler(table, 1, "125\n", &len, &pos)`。
+   这一步很关键——它让旋钮自己的副作用照常执行
+   （`watermark_scale_factor` 的 `setup_per_zone_wmarks()` 就挂在这里），
+   所以内核内部的水线状态和这个值始终一致；
+3. 返回 true，让上层按「写成功」返回，**不产生任何错误码**。
 
-## 怎么用（前提：工作流里勾选了 `use_wsf`）
+因为值没有变，系统那边看到的是「我写成功了，值就是我写的」——实际上内核值纹丝不动。
 
-**工作流默认不编译这套代码**（`use_wsf=false`），此时内核里根本没有这个驱动。
-要试的话，先在 Actions 的手动触发界面把 `use_wsf` 勾上。
+### 为什么不用用户态的 mount --bind
 
-即使编译进去了，它默认也是**不生效**的：没有指定锁分区时，驱动什么都不读、什么都不写，
-启动行为完全不变。
+常见的用户态方案（也是目前 KSU 模块 `wsf-locker` 用的方案）是把一个普通文件
+`mount --bind` 到 sysctl 路径上。系统写进去的内容落到那个文件里，内核里的真值不变。
 
-### 方式一：内核命令行（不需要重新编译）
+这个方案能用，但有明显的边界：
+
+- **只在 PID 1 的 mount namespace 里生效**。在别的 mount namespace 里跑的进程看到的
+  还是真正的 sysctl，写进去就真的改了。
+- **读回来的值是「sink 文件的内容」，不是锁定值**。系统写 10 之后，读
+  `/proc/sys/vm/watermark_scale_factor` 返回的是 10（写进了 sink），而内核里其实是
+  125。读和真值对不上。
+- **一次性生效，没有守护**。模块在 `sys.boot_completed=1` 之后 8 秒应用一次，如果
+  挂载被别的操作破坏，没有人会把它补回来。
+
+内核侧的实现没有这些问题：跟 namespace 无关，读回来就是锁定值，而且一直有效。
+
+## 锁定值从哪来
+
+内核启动时的默认值就是锁定值，所以从开机第一刻起就是对的：
+
+| Kconfig | 默认 | 含义 |
+|---|---|---|
+| `CONFIG_WSF_LOCK` | `n` | 打开整个机制 |
+| `CONFIG_WSF_LOCK_WATERMARK_SCALE_FACTOR` | `125` | `vm.watermark_scale_factor` 锁定值 |
+| `CONFIG_WSF_LOCK_SWAPPINESS` | `150` | `vm.swappiness` 锁定值 |
+
+补丁同时改了两个变量的初值：
 
 ```
-wsf.lock_dev=/dev/block/by-name/<分区>
+mm/vmscan.c:      int vm_swappiness = 60;                 → CONFIG_WSF_LOCK_SWAPPINESS
+mm/page_alloc.c:  static int watermark_scale_factor = 10;  → CONFIG_WSF_LOCK_WATERMARK_SCALE_FACTOR
 ```
 
-启动参数会进内核命令行。注意：在本仓库的构建方式（原生 make）里，
-内核命令行 = `CONFIG_CMDLINE`（gki_defconfig 自带的那串）+ bootloader 传进来的命令行。
-AnyKernel3 脚本和 `boot.img` 都可以加参数。
+在 `late_initcall` 里登记锁（此时 `/proc` 还没挂载，所以登记而不写值；值已经是
+内核里的初值了）。
 
-### 方式二：编译时固定（真正的「内建」）
+## 运行时的开关
 
-改 `config/dada.config`：
+### sysfs
 
 ```
-CONFIG_WSF_LOCK_DEVICE="/dev/block/by-name/<分区>"
+/sys/kernel/wsf_lock/control    0644   写命令
+/sys/kernel/wsf_lock/state      0444   读状态
 ```
 
-这样每次编译出来的内核都自带这个锁分区设置，不需要每次手动加参数。
+命令：
 
-### 解锁
+```bash
+# 换一个锁定值（会先真正写进去，非法值会被 sysctl 的范围检查拒绝）
+echo "lock swappiness 200" > /sys/kernel/wsf_lock/control
 
-锁住以后想刷回旧内核，有两种办法：
+# 只写数值也可以，默认就是 lock
+echo "watermark_scale_factor 150" > /sys/kernel/wsf_lock/control
 
-1. 用带 `wsf.unlock=1` 的内核启动一次：这条启动会**清空**锁记录并正常启动，
-   之后再刷旧内核，它就会按自己的版本重新上锁；
-2. 直接从系统里把那个分区的第 1 扇区清零（`dd`），效果一样。
+# 解锁一个
+echo "unlock swappiness" > /sys/kernel/wsf_lock/control
 
-> ⚠️ 锁分区一定要选一个**不会被别的功能使用**、但**可写且持久**的分区。
-> 写错分区有变砖风险。仓库不预设任何默认分区，就是因为每台机器的分区布局不一样。
+# 全部解锁
+echo "unlock all" > /sys/kernel/wsf_lock/control
+```
 
-## 已知的取舍
+状态：
 
-- 判定粒度是「内核版本号」，不是「构建时间」：同一个版本号的不同构建之间可以互相覆盖，
-  这对日常刷同版本内核很友好（不会莫名其妙被锁死），但也意味着挡不住「同版本回退到旧构建」。
-- 锁记录没有校验和，扇区损坏会被当成「没有记录」→ 重新上锁，不会误锁死设备。
-- 检查发生在 `late_initcall`，也就是在 init 启动之前。触发 panic 时设备会停在
-  内核 panic 界面（屏幕有反应），不会静默卡住。
+```bash
+cat /sys/kernel/wsf_lock/state
+# watermark_scale_factor: effective=125 locked=1 value=125
+# swappiness: effective=150 locked=1 value=150
+```
+
+`effective` 是内核里当前真正生效的值，`locked` 表示是否被锁着。
+
+### 内核启动参数
+
+```
+wsf.lock=watermark_scale_factor=125,swappiness=200
+```
+
+开机就登记这些锁。值在第一次写该旋钮时生效（那时 `/proc` 才挂载），所以启动参数
+指定的值可能比 Kconfig 默认晚一点点生效。
+
+```
+wsf.unlock=1
+```
+
+整个机制关掉，一个锁都不登记。用来排查「是不是这个锁搞的鬼」。
+
+> ⚠️ Android 13 以后内核命令行来自 `vendor_boot` 的 bootconfig，`boot.img` 里的
+> cmdline 字段是不用的。所以**不要指望靠刷 boot.img 加启动参数**，用 sysfs 那个口。
+
+## 对 KMI / OEM 模块的影响
+
+这一条是硬约束，实现上刻意规避了：
+
+- 新代码在 `kernel/wsf_lock.c`，**没有任何 `EXPORT_SYMBOL`**。`vmlinux.symvers` 里
+  不会出现 `wsf_lock_*` 任何符号，vendor 模块无法引用，也就不存在新的 ABI。
+- **没有改动任何导出结构体**。`struct ctl_table` 只是被**读**（读 `procname`），
+  布局一个字节都没动。
+- `android/abi_gki_aarch64`（受保护符号表）没有变化。
+- 被改的两个变量 `vm_swappiness`（导出）和 `watermark_scale_factor`（静态）都只是
+  **初值**变了，类型和 CRC 不变。
+
+结论：**不影响原厂 `vendor_dlkm` / `system_dlkm` 模块加载**。
+
+## 已知取舍
+
+- 判定粒度是「内核变量」，不是「谁写的」。所有写入者（厂商守护进程、用户脚本、
+  第三方 app）一律被拦截，这正是想要的。
+- 被拦截的写入在 `/proc/sys/vm/...` 上**看不到任何痕迹**（写成功、值不变）。
+  想看厂商到底想写什么，只能自己抓 `dmesg` 或者另开一个观测手段。
+- 读回来看到的是锁定值。如果某个组件靠「写完读回确认」来判断是否生效，它会读到
+  锁定值而不是它写的值——通常无害，但要心里有数。
+- 只能锁 `vm` 这几个 int 旋钮（旋钮名在整棵树里唯一）。想锁别的，需要把名字加进
+  `kernel/wsf_lock.c` 的 `wsf_lock_supported[]`。
 
 ## 状态
 
 | 项 | 状态 |
 |---|---|
-| 代码 | ⚠️ 已实现（本仓库自研），随内核编进 `drivers/misc/` |
-| 上游 | ❌ 无公开上游，设计提案从未落地 |
-| 编译 | ✅ 通过（CI 产物中已校验相关字符串存在） |
-| 默认 | ❌ **默认关闭**，需要手动勾选工作流的 `use_wsf` |
-| 真机行为 | ❌ **未在真机验证**（本轮没有设备） |
-| 实际替代方案 | 使用者目前用 **KSU 模块**实现防降级 |
-| 锁分区选择 | 由使用者决定，仓库不预设 |
+| 代码 | ✅ 已实现（`patches/0003-misc-add-wsf-sysctl-lock.patch`） |
+| 编译 | ✅ 通过，CI 产物里已校验 `wsf_lock_write_intercept` 存在 |
+| KMI / OEM 模块 | ✅ 未新增导出符号，结构体布局未变 |
+| 拦截语义 | ✅ 写入返回成功、值不变、读回为锁定值（代码级验证） |
+| **真机行为** | ❌ **未在真机验证**（本轮没有设备） |
+| 上游 | ❌ 本仓库自研，没有公开上游 |

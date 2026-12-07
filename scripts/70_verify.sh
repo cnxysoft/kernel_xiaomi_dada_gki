@@ -69,10 +69,10 @@ else
 fi
 
 if [ "${USE_WSF}" = "true" ]; then
-	if grep -q 'anti-downgrade lock' "${STRINGS}"; then
-		log "  WSF anti-downgrade lock: present"
+	if grep -q 'wsf_lock_write_intercept' "${STRINGS}"; then
+		log "  WSF sysctl lock: present"
 	else
-		die "the WSF anti-downgrade lock is missing from the image"
+		die "the WSF sysctl lock is missing from the image"
 	fi
 fi
 

@@ -34,9 +34,9 @@ on:
         type: boolean
         default: true
       use_wsf:
-        description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
+        description: "WSF sysctl lock: pin vm.watermark_scale_factor and vm.swappiness (see docs/WSF.md)"
         type: boolean
-        default: false
+        default: true
       kernel_name:
         description: "Name used for the artifacts"
         type: string

@@ -27,13 +27,11 @@
 | **KPM** | ✅ 内置 | `CONFIG_KPM=y`，随 SukiSU `builtin` 分支提供 |
 | **zstd 负压缩等级** | ✅ 内置 | `crypto/zstd.c` 增加 `comp_level` 模块参数，支持 `-1`、`-2` 等负等级 |
 | **纯 lz4kd zram** | ✅ 内置 | zram 编进内核，默认压缩算法 `lz4kd`，不启用其它算法 |
+| **WSF sysctl lock** | ✅ 内置 | 把 `vm.watermark_scale_factor` / `vm.swappiness` 锁在内核里：**写入静默成功、值不变**。见 [docs/WSF.md](docs/WSF.md) |
 | 内存/压缩调优 | ✅ | 内存规整、KSM、LRU_GEN、THP、zram writeback 等常规项 |
 
-### 实验性功能（默认关闭，不建议依赖）
-
-| 功能 | 状态 | 说明 |
-|---|---|---|
-| **WSF 防降级锁** | ⚠️ **实验性、默认关闭** | 本仓库**自研**，**没有公开上游**；原始设计来自一个从未真正落地的 AI 设计提案，**没有真机验证**。使用者目前是用 KSU 模块实现防降级的。详见 [docs/WSF.md](docs/WSF.md) |
+> WSF sysctl lock 是**本仓库自研、没有公开上游**的实现，针对的是厂商固件反复改写
+> 这两个 vm 可调项的行为。真机行为**尚未验证**。
 
 ---
 
@@ -49,7 +47,7 @@
 | `use_susfs` | `true` | 是否集成 SUSFS |
 | `use_kpm` | `true` | 是否启用 KPM |
 | `use_lz4kd` | `true` | 是否集成 lz4kd |
-| `use_wsf` | `false` | 实验性 WSF 防降级锁（自研、无上游、默认**不编译**）。见 [docs/WSF.md](docs/WSF.md) |
+| `use_wsf` | `true` | WSF sysctl lock：锁定 `vm.watermark_scale_factor` / `vm.swappiness`（写入静默成功、值不变）。见 [docs/WSF.md](docs/WSF.md) |
 | `kernel_name` | `Mi15-Dada` | 产物文件名 |
 | `formats` | `bootimg,anykernel,image` | 产物格式 |
 | `publish_release` | `false` | 是否同时发布一个 GitHub Release |
@@ -136,6 +134,15 @@ echo lz4kd > /sys/block/zram0/comp_algorithm
 
 # 内核版本（确认 KMI 尾巴还在）
 uname -r        # 期望 6.6.118-android15-8-4k
+
+# WSF sysctl lock：看锁定状态
+cat /sys/kernel/wsf_lock/state
+# watermark_scale_factor: effective=125 locked=1 value=125
+# swappiness: effective=150 locked=1 value=150
+
+# 改锁定值 / 解锁（详见 docs/WSF.md）
+echo "lock swappiness 200" > /sys/kernel/wsf_lock/control
+echo "unlock swappiness"    > /sys/kernel/wsf_lock/control
 ```
 
 ---
@@ -147,7 +154,7 @@ uname -r        # 期望 6.6.118-android15-8-4k
 config/dada.config                   本地配置片段（追加到 gki_defconfig）
 patches/0001-...crc-compare.patch    跳过 OEM 模块的符号 CRC 比对
 patches/0002-...zstd-negative.patch  zstd 负压缩等级
-patches/0003-...wsf-antidowngrade.patch  WSF 防降级锁（实验性，默认不编译）
+patches/0003-...wsf-sysctl-lock.patch      WSF sysctl lock（内核侧锁定 vm 水线 / swappiness）
 scripts/00_fetch_kernel.sh           下载并校验内核源码（6.6.118 / KMI android15-8）
 scripts/10_toolchain.sh              下载官方 clang r510928
 scripts/20_apply_sukisu_susfs.sh     集成 SukiSU + SUSFS
@@ -159,7 +166,7 @@ scripts/70_verify.sh                 校验产物里的特性
 scripts/80_package.sh                生成 boot.img / AnyKernel3 / Image
 scripts/mkbootimg.py                 按 AOSP v3 布局写 boot image 的打包器
 docs/KMI.md                          模块兼容性与 KMI 说明
-docs/WSF.md                          WSF 防降级锁说明
+docs/WSF.md                          WSF sysctl lock 说明（拦截点、开关、KMI 影响）
 ```
 
 ---
@@ -189,7 +196,9 @@ docs/WSF.md                          WSF 防降级锁说明
 - **没有在真机上刷过**：本轮没有 Xiaomi 15 设备可用，产物只做到「编译通过 + 静态校验通过」；
 - AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同）；
 - 合成的 `boot.img` 未做实机验证（AnyKernel3 那条路径风险更低，因为它是拿原厂 `boot.img` 改的）；
-- WSF 防降级锁是**实验性功能，默认不编译**（工作流 `use_wsf=false`）。即使手动打开，它也是本仓库自研、无公开上游、没有真机验证的代码，见 [docs/WSF.md](docs/WSF.md)；
+- WSF sysctl lock 是本仓库自研、没有公开上游的实现，真机行为**尚未验证**；它会把
+  `vm.watermark_scale_factor`（默认 125）和 `vm.swappiness`（默认 150）锁住，
+  运行时可以用 `/sys/kernel/wsf_lock/control` 改值或解锁，见 [docs/WSF.md](docs/WSF.md)；
 - `memcomp`（6.12 → 6.6 回移）不在本轮范围内，可行性评估见下面的「关于 memcomp」。
 
 ---

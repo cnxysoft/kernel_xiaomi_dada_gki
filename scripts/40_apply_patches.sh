@@ -3,7 +3,8 @@
 #
 #   0001  skip the symbol CRC comparison for OEM modules
 #   0002  zstd: runtime tunable compression level, negative levels supported
-#   0003  WSF anti-downgrade lock (optional, controlled by USE_WSF)
+#   0003  WSF sysctl lock: pin vm.watermark_scale_factor and vm.swappiness
+#         (optional, controlled by USE_WSF)
 #
 # Every patch is dry-run first, so a patch that does not apply is a hard
 # error instead of a half patched tree.
@@ -43,10 +44,14 @@ grep -q 'vendor-module CRC parity\|skip the symbol CRC comparison' "${KDIR}/kern
 grep -q 'zstd_comp_level' "${KDIR}/crypto/zstd.c" \
 	|| die "0002 did not add the zstd compression level parameter"
 if [ "${USE_WSF}" = "true" ]; then
-	grep -q '^config WSF_ANTIDOWNGRADE' "${KDIR}/drivers/misc/Kconfig" \
-		|| die "0003 did not add the WSF Kconfig entry"
-	[ -f "${KDIR}/drivers/misc/wsf_antidowngrade.c" ] \
-		|| die "0003 did not add drivers/misc/wsf_antidowngrade.c"
+	grep -q '^config WSF_LOCK' "${KDIR}/init/Kconfig" \
+		|| die "0003 did not add the WSF_LOCK Kconfig entry"
+	[ -f "${KDIR}/kernel/wsf_lock.c" ] \
+		|| die "0003 did not add kernel/wsf_lock.c"
+	[ -f "${KDIR}/include/linux/wsf_lock.h" ] \
+		|| die "0003 did not add include/linux/wsf_lock.h"
+	grep -q 'wsf_lock_write_intercept' "${KDIR}/fs/proc/proc_sysctl.c" \
+		|| die "0003 did not hook the sysctl write path"
 fi
 
 log "local patches applied"

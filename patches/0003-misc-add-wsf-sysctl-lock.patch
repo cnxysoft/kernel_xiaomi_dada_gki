@@ -1,0 +1,612 @@
+--- a/fs/proc/proc_sysctl.c
++++ b/fs/proc/proc_sysctl.c
+@@ -15,6 +15,7 @@
+ #include <linux/uio.h>
+ #include <linux/module.h>
+ #include <linux/bpf-cgroup.h>
++#include <linux/wsf_lock.h>
+ #include <linux/mount.h>
+ #include <linux/kmemleak.h>
+ #include "internal.h"
+@@ -595,6 +596,16 @@
+ 	if (error)
+ 		goto out_free_buf;
+ 
++	/*
++	 * A locked knob accepts the write silently: the writer gets no
++	 * error and believes that it succeeded, but the value in the
++	 * kernel does not change.
++	 */
++	if (write && wsf_lock_write_intercept(table)) {
++		error = count;
++		goto out_free_buf;
++	}
++
+ 	/* careful: calling conventions are nasty here */
+ 	error = table->proc_handler(table, write, kbuf, &count, &iocb->ki_pos);
+ 	if (error)
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -70,6 +70,7 @@
+ endif
+ obj-$(CONFIG_UID16) += uid16.o
+ obj-$(CONFIG_MODULE_SIG_FORMAT) += module_signature.o
++obj-$(CONFIG_WSF_LOCK) += wsf_lock.o
+ obj-$(CONFIG_KALLSYMS) += kallsyms.o
+ obj-$(CONFIG_KALLSYMS_SELFTEST) += kallsyms_selftest.o
+ obj-$(CONFIG_BSD_PROCESS_ACCT) += acct.o
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1466,6 +1466,33 @@
+ config SYSCTL
+ 	bool
+ 
++config WSF_LOCK
++	bool "WSF sysctl lock: pin vm.watermark_scale_factor and vm.swappiness"
++	help
++	  Keep the selected vm tunables pinned inside the kernel.  A write to
++	  a locked knob is accepted - the writer sees success and no error -
++	  but the value does not change.  The locks can be changed or removed
++	  at runtime through /sys/kernel/wsf_lock/.
++
++	  This is meant for vendor firmware that keeps rewriting these knobs.
++	  If unsure, say N.
++
++config WSF_LOCK_WATERMARK_SCALE_FACTOR
++	int "Locked value for vm.watermark_scale_factor"
++	default 125
++	depends on WSF_LOCK
++	help
++	  The value vm.watermark_scale_factor is pinned to.  It is also the
++	  value the kernel starts with.
++
++config WSF_LOCK_SWAPPINESS
++	int "Locked value for vm.swappiness"
++	default 150
++	depends on WSF_LOCK
++	help
++	  The value vm.swappiness is pinned to.  It is also the value the
++	  kernel starts with.
++
+ config HAVE_UID16
+ 	bool
+ 
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -203,7 +203,11 @@
+ /*
+  * From 0 .. MAX_SWAPPINESS.  Higher means more swappy.
+  */
++#ifdef CONFIG_WSF_LOCK
++int vm_swappiness = CONFIG_WSF_LOCK_SWAPPINESS;
++#else
+ int vm_swappiness = 60;
++#endif
+ 
+ LIST_HEAD(shrinker_list);
+ DECLARE_RWSEM(shrinker_rwsem);
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -335,7 +335,11 @@
+ int min_free_kbytes = 1024;
+ int user_min_free_kbytes = -1;
+ static int watermark_boost_factor __read_mostly = 15000;
++#ifdef CONFIG_WSF_LOCK
++static int watermark_scale_factor = CONFIG_WSF_LOCK_WATERMARK_SCALE_FACTOR;
++#else
+ static int watermark_scale_factor = 10;
++#endif
+ 
+ /* virt_zone is the "real" zone pages in virtual zones are taken from */
+ int virt_zone;
+--- a/include/linux/wsf_lock.h
++++ b/include/linux/wsf_lock.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_WSF_LOCK_H
++#define _LINUX_WSF_LOCK_H
++
++#include <linux/types.h>
++
++struct ctl_table;
++
++#ifdef CONFIG_WSF_LOCK
++bool wsf_lock_write_intercept(struct ctl_table *table);
++#else
++static inline bool wsf_lock_write_intercept(struct ctl_table *table)
++{
++	return false;
++}
++#endif
++
++#endif /* _LINUX_WSF_LOCK_H */
+--- a/kernel/wsf_lock.c
++++ b/kernel/wsf_lock.c
+@@ -0,0 +1,487 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * WSF sysctl lock: keep selected vm tunables pinned inside the kernel.
++ *
++ * Background
++ * ----------
++ * Vendor firmware (Xiaomi HyperOS / 澎湃) keeps rewriting vm.swappiness and
++ * vm.watermark_scale_factor while the system is running.  The usual user
++ * space answer is to "mount --bind" a plain file over the sysctl path: the
++ * write then lands in that file and the real kernel value survives.  That
++ * only works as long as every writer shares the mount namespace of PID 1 and
++ * as long as nobody disturbs the mount.
++ *
++ * This code does the same job inside the kernel.  A write to a locked knob
++ * is accepted - the writer sees success and gets no error - but the value
++ * in the kernel is not changed.  The locked value is written back through
++ * the regular sysctl handler so that all side effects (setup_per_zone_wmarks()
++ * and friends) still run and the kernel keeps using the pinned value.
++ *
++ * Reading a locked knob returns the pinned value, which is what a tuning
++ * tool expects to see.
++ *
++ * Unlock paths
++ * ------------
++ *   /sys/kernel/wsf_lock/control   write "unlock <knob>" or "unlock all"
++ *   /sys/kernel/wsf_lock/state     read only summary
++ *   wsf.unlock=1                   kernel command line, disables the feature
++ *   wsf.lock=<knob>=<value>[,...]  kernel command line, preset locks
++ *
++ * None of this is exported to modules (there is no EXPORT_SYMBOL), so the
++ * GKI symbol list is untouched and the OEM vendor modules keep loading.
++ */
++
++#include <linux/ctype.h>
++#include <linux/fs.h>
++#include <linux/kobject.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++#include <linux/sysctl.h>
++#include <linux/wsf_lock.h>
++
++#define WSF_LOCK_MAX_ENTRIES	8
++#define WSF_LOCK_NAME_MAX	32
++#define WSF_LOCK_PATH_MAX	64
++
++struct wsf_lock_entry {
++	char	name[WSF_LOCK_NAME_MAX];
++	int	value;
++	bool	locked;
++	bool	used;
++};
++
++/*
++ * The knobs this driver may lock.  Every name exists exactly once in the
++ * kernel tree, so matching on the sysctl leaf name is unambiguous.
++ */
++static const char * const wsf_lock_supported[] = {
++	"watermark_scale_factor",
++	"swappiness",
++	"min_free_kbytes",
++	"watermark_boost_factor",
++};
++
++static struct wsf_lock_entry wsf_lock_entries[WSF_LOCK_MAX_ENTRIES];
++static bool wsf_lock_disabled;
++
++static struct wsf_lock_entry *wsf_lock_find(const char *name)
++{
++	int i;
++
++	for (i = 0; i < WSF_LOCK_MAX_ENTRIES; i++) {
++		if (wsf_lock_entries[i].used &&
++		    !strcmp(wsf_lock_entries[i].name, name))
++			return &wsf_lock_entries[i];
++	}
++	return NULL;
++}
++
++static struct wsf_lock_entry *wsf_lock_get(const char *name)
++{
++	struct wsf_lock_entry *entry = wsf_lock_find(name);
++	int i;
++
++	if (entry)
++		return entry;
++
++	for (i = 0; i < WSF_LOCK_MAX_ENTRIES; i++) {
++		if (!wsf_lock_entries[i].used) {
++			entry = &wsf_lock_entries[i];
++			entry->used = true;
++			entry->locked = false;
++			entry->value = 0;
++			strscpy(entry->name, name, sizeof(entry->name));
++			return entry;
++		}
++	}
++	return NULL;
++}
++
++static bool wsf_lock_name_supported(const char *name)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(wsf_lock_supported); i++) {
++		if (!strcmp(wsf_lock_supported[i], name))
++			return true;
++	}
++	return false;
++}
++
++/*
++ * Read the value the kernel currently uses for a knob.
++ */
++static int wsf_lock_read_value(const char *name, int *value)
++{
++	char path[WSF_LOCK_PATH_MAX];
++	char buf[32];
++	struct file *file;
++	loff_t pos = 0;
++	ssize_t len;
++
++	snprintf(path, sizeof(path), "/proc/sys/vm/%s", name);
++	file = filp_open(path, O_RDONLY, 0);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++
++	len = vfs_read(file, buf, sizeof(buf) - 1, &pos);
++	filp_close(file, NULL);
++	if (len < 0)
++		return (int)len;
++	if (len == 0)
++		return -EIO;
++
++	buf[len] = '\0';
++	*value = (int)simple_strtol(buf, NULL, 10);
++	return 0;
++}
++
++/*
++ * Write a value into a knob through the normal procfs path.  When the knob
++ * is locked the write is intercepted and the locked value is written
++ * instead, which is exactly what is wanted here as well.
++ */
++static int wsf_lock_write_value(const char *name, int value)
++{
++	char path[WSF_LOCK_PATH_MAX];
++	char buf[24];
++	struct file *file;
++	loff_t pos = 0;
++	ssize_t len;
++
++	snprintf(path, sizeof(path), "/proc/sys/vm/%s", name);
++	snprintf(buf, sizeof(buf), "%d\n", value);
++
++	file = filp_open(path, O_WRONLY, 0);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++
++	len = vfs_write(file, buf, strlen(buf), &pos);
++	filp_close(file, NULL);
++
++	return len < 0 ? (int)len : 0;
++}
++
++/*
++ * Record a lock without touching the knob.  Used for the values that are
++ * already the compiled in default.
++ */
++static void wsf_lock_mark(const char *name, int value)
++{
++	struct wsf_lock_entry *entry = wsf_lock_get(name);
++
++	if (!entry) {
++		pr_warn("wsf_lock: no room for %s\n", name);
++		return;
++	}
++	entry->value = value;
++	entry->locked = true;
++}
++
++/*
++ * Same, but a lock that was requested on the command line wins.
++ */
++static void wsf_lock_mark_default(const char *name, int value)
++{
++	struct wsf_lock_entry *entry = wsf_lock_find(name);
++
++	if (entry && entry->locked)
++		return;
++	wsf_lock_mark(name, value);
++}
++
++/*
++ * Lock a knob at a value.  The value is written first, without the lock in
++ * place, so that an out of range value is rejected by the normal sysctl
++ * bounds check instead of being silently accepted.
++ */
++static int wsf_lock_set(const char *name, int value)
++{
++	struct wsf_lock_entry *entry;
++	int actual;
++	int ret;
++
++	if (!wsf_lock_name_supported(name))
++		return -EINVAL;
++
++	entry = wsf_lock_get(name);
++	if (!entry)
++		return -ENOSPC;
++
++	entry->locked = false;
++	ret = wsf_lock_write_value(name, value);
++	if (ret)
++		return ret;
++
++	ret = wsf_lock_read_value(name, &actual);
++	if (ret)
++		return ret;
++	if (actual != value)
++		return -EINVAL;
++
++	entry->value = value;
++	entry->locked = true;
++
++	/* Make sure the knob really carries the locked value right now. */
++	wsf_lock_write_value(name, value);
++	return 0;
++}
++
++static int wsf_lock_clear(const char *name)
++{
++	struct wsf_lock_entry *entry = wsf_lock_find(name);
++
++	if (!entry)
++		return -ENOENT;
++
++	entry->locked = false;
++	return 0;
++}
++
++/*
++ * Called from the sysctl write path.  Returns true when the write has been
++ * swallowed: the caller has to report success, the value must not change.
++ */
++bool wsf_lock_write_intercept(struct ctl_table *table)
++{
++	struct wsf_lock_entry *entry;
++	char buf[24];
++	size_t len;
++	loff_t pos = 0;
++	int ret;
++
++	if (wsf_lock_disabled || !table || !table->procname)
++		return false;
++
++	entry = wsf_lock_find(table->procname);
++	if (!entry || !entry->locked)
++		return false;
++
++	/*
++	 * Write the pinned value through the regular handler so that the
++	 * side effects of the knob are executed.  The value itself does not
++	 * change, only the writer believes that its own write succeeded.
++	 */
++	len = snprintf(buf, sizeof(buf), "%d\n", entry->value);
++	ret = table->proc_handler(table, 1, buf, &len, &pos);
++	if (ret)
++		pr_warn_ratelimited("wsf_lock: cannot re-apply %s=%d: %d\n",
++				    entry->name, entry->value, ret);
++
++	return true;
++}
++
++/* ------------------------------------------------------------------ sysfs */
++
++static void wsf_lock_trim(char *str)
++{
++	size_t len;
++	char *p = str;
++
++	while (*p && isspace(*p))
++		p++;
++	if (p != str)
++		memmove(str, p, strlen(p) + 1);
++
++	len = strlen(str);
++	while (len && isspace(str[len - 1]))
++		str[--len] = '\0';
++}
++
++static ssize_t wsf_lock_control_store(struct kobject *kobj,
++				       struct kobj_attribute *attr,
++				       const char *buf, size_t count)
++{
++	char tmp[WSF_LOCK_PATH_MAX];
++	char name[WSF_LOCK_NAME_MAX];
++	char verb[16];
++	int value;
++	int n;
++
++	if (wsf_lock_disabled)
++		return -EOPNOTSUPP;
++
++	(void)kobj;
++	(void)attr;
++
++	strscpy(tmp, buf, sizeof(tmp));
++	wsf_lock_trim(tmp);
++	if (!tmp[0])
++		return -EINVAL;
++
++	n = sscanf(tmp, "%15s %31s %d", verb, name, &value);
++	if (n < 2)
++		return -EINVAL;
++
++	if (!strcmp(verb, "unlock")) {
++		if (!strcmp(name, "all")) {
++			int i;
++
++			for (i = 0; i < WSF_LOCK_MAX_ENTRIES; i++)
++				wsf_lock_entries[i].locked = false;
++			return count;
++		}
++		if (wsf_lock_clear(name))
++			return -ENOENT;
++		return count;
++	}
++
++	if (strcmp(verb, "lock") && n < 3)
++		return -EINVAL;
++
++	if (wsf_lock_set(name, value))
++		return -EINVAL;
++
++	return count;
++}
++
++static ssize_t wsf_lock_state_show(struct kobject *kobj,
++				    struct kobj_attribute *attr, char *buf)
++{
++	int i;
++	int len = 0;
++
++	(void)kobj;
++	(void)attr;
++
++	for (i = 0; i < WSF_LOCK_MAX_ENTRIES; i++) {
++		struct wsf_lock_entry *entry = &wsf_lock_entries[i];
++		int effective = -1;
++
++		if (!entry->used)
++			continue;
++
++		wsf_lock_read_value(entry->name, &effective);
++		len += scnprintf(buf + len, PAGE_SIZE - len, "%s: effective=%d locked=%d value=%d\n",
++				 entry->name, effective, entry->locked ? 1 : 0,
++				 entry->value);
++		if (len >= PAGE_SIZE)
++			break;
++	}
++
++	if (len == 0)
++		len = scnprintf(buf, PAGE_SIZE, "no locks\n");
++
++	return len;
++}
++
++static struct kobj_attribute wsf_lock_control_attr =
++	__ATTR(control, 0644, NULL, wsf_lock_control_store);
++static struct kobj_attribute wsf_lock_state_attr =
++	__ATTR(state, 0444, wsf_lock_state_show, NULL);
++
++static struct attribute *wsf_lock_attrs[] = {
++	&wsf_lock_control_attr.attr,
++	&wsf_lock_state_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group wsf_lock_attr_group = {
++	.attrs = wsf_lock_attrs,
++};
++
++static struct kobject *wsf_lock_kobj;
++
++static int __init wsf_lock_sysfs_init(void)
++{
++	int ret;
++
++	wsf_lock_kobj = kobject_create_and_add("wsf_lock", kernel_kobj);
++	if (!wsf_lock_kobj)
++		return -ENOMEM;
++
++	ret = sysfs_create_group(wsf_lock_kobj, &wsf_lock_attr_group);
++	if (ret) {
++		kobject_put(wsf_lock_kobj);
++		wsf_lock_kobj = NULL;
++		return ret;
++	}
++	return 0;
++}
++
++/* --------------------------------------------------------- command line */
++
++/*
++ * "wsf.lock=<knob>=<value>[,<knob>=<value>...]"
++ *
++ * The locks are recorded early; the value itself is applied with the first
++ * write to that knob, because /proc is not mounted yet at this point.
++ */
++static int __init wsf_lock_param(char *str)
++{
++	char *p = str;
++
++	while (p && *p) {
++		char *comma = strchr(p, ',');
++		char *eq;
++		char name[WSF_LOCK_NAME_MAX];
++		size_t len;
++
++		if (comma)
++			*comma = '\0';
++
++		eq = strchr(p, '=');
++		if (eq)
++			*eq = '\0';
++
++		wsf_lock_trim(p);
++		strscpy(name, p, sizeof(name));
++		len = strlen(name);
++		if (!len)
++			goto next;
++		if (!wsf_lock_name_supported(name)) {
++			pr_warn("wsf_lock: ignoring unsupported knob '%s'\n", name);
++			goto next;
++		}
++		if (!eq) {
++			pr_warn("wsf_lock: '%s' needs a value, ignoring\n", name);
++			goto next;
++		}
++		wsf_lock_mark(name, (int)simple_strtol(eq + 1, NULL, 10));
++
++next:
++		p = comma ? comma + 1 : NULL;
++	}
++
++	return 0;
++}
++__setup("wsf.lock=", wsf_lock_param);
++
++static int __init wsf_lock_unlock_param(char *str)
++{
++	wsf_lock_disabled = true;
++	pr_info("wsf_lock: disabled by wsf.unlock=1\n");
++	return 0;
++}
++__setup("wsf.unlock=", wsf_lock_unlock_param);
++
++/* ------------------------------------------------------------------ init */
++
++static int __init wsf_lock_init(void)
++{
++	int ret;
++
++	if (wsf_lock_disabled)
++		return 0;
++
++	/*
++	 * The compiled in defaults are already the values the knobs carry
++	 * from the start, so only the locks have to be recorded here.
++	 */
++	wsf_lock_mark_default("watermark_scale_factor",
++			      CONFIG_WSF_LOCK_WATERMARK_SCALE_FACTOR);
++	wsf_lock_mark_default("swappiness", CONFIG_WSF_LOCK_SWAPPINESS);
++
++	ret = wsf_lock_sysfs_init();
++	if (ret) {
++		pr_err("wsf_lock: cannot create the sysfs interface: %d\n", ret);
++		return ret;
++	}
++
++	pr_info("wsf_lock: watermark_scale_factor=%d swappiness=%d\n",
++		CONFIG_WSF_LOCK_WATERMARK_SCALE_FACTOR,
++		CONFIG_WSF_LOCK_SWAPPINESS);
++	return 0;
++}
++late_initcall(wsf_lock_init);

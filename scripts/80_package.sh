@@ -214,10 +214,9 @@ FEATURES="SukiSU"
 [ "${USE_LZ4KD:-true}" = "true" ] && FEATURES="${FEATURES} + lz4kd zram"
 FEATURES="${FEATURES} + zstd negative levels"
 if [ "${USE_WSF:-false}" = "true" ]; then
-	# WSF is experimental, has no upstream and was never actually deployed.
-	FEATURES="${FEATURES} + WSF anti-downgrade lock (EXPERIMENTAL, no upstream)"
+	FEATURES="${FEATURES} + WSF sysctl lock (watermark_scale_factor/swappiness pinned)"
 else
-	FEATURES="${FEATURES} (WSF anti-downgrade lock disabled)"
+	FEATURES="${FEATURES} (WSF sysctl lock disabled)"
 fi
 
 {
@@ -228,8 +227,9 @@ fi
 	echo "root: SukiSU ${KSU_SHA:-unknown}"
 	echo "susfs: ${SUSFS_VERSION:-none}"
 	echo "features: ${FEATURES}"
-	echo "note: the WSF anti-downgrade lock is an experimental, repository-local"
-	echo "      implementation without an upstream; it is disabled by default."
+	echo "note: the WSF sysctl lock keeps vm.watermark_scale_factor and"
+	echo "      vm.swappiness pinned; it can be changed or removed through"
+	echo "      /sys/kernel/wsf_lock/ at runtime."
 } >"${OUTDIR}/build-info.txt"
 
 log "artifacts in ${OUTDIR}:"
