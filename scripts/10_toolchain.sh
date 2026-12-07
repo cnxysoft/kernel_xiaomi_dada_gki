@@ -31,7 +31,7 @@ if [ -x "${CLANG_DIR}/bin/clang" ]; then
 else
 	mkdir -p "${WORK}"
 	log "fetching clang ${CLANG_VERSION}"
-	fetch_first "${TARBALL}" "${OFFICIAL}" "${MIRROR}"
+	fetch_first "${TARBALL}" "${OFFICIAL}" "${MIRROR}" || die "unable to download the clang prebuilt"
 
 	rm -rf "${CLANG_DIR}" "${WORK}/clang-extract"
 	mkdir -p "${WORK}/clang-extract"

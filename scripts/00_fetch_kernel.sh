@@ -37,9 +37,17 @@ mkdir -p "${EXTRACT}"
 OFFICIAL_TAG="https://android.googlesource.com/kernel/common/+archive/refs/tags/${KERNEL_TAG}.tar.gz"
 MIRROR_TAG="https://github.com/midori01/gki_ksu_workflow/releases/download/source-6.6/${KERNEL_TAG}.tar.gz"
 OFFICIAL_BRANCH="https://android.googlesource.com/kernel/common/+archive/refs/heads/${KERNEL_BRANCH}.tar.gz"
+# Public mirrors of the very same branch.  They are not tagged, but the
+# sublevel is verified below, so a mirror can never silently change the
+# kernel version.
+MIRROR_BRANCH="https://github.com/midori01/gki_ksu_workflow/releases/download/source-6.6/android15-6.6-2026-01_r35.tar.gz"
 
 log "fetching kernel source: ${KERNEL_TAG}"
-fetch_first "${TARBALL}" "${OFFICIAL_TAG}" "${MIRROR_TAG}" "${OFFICIAL_BRANCH}"
+if ! fetch_first "${TARBALL}" "${OFFICIAL_TAG}" "${MIRROR_TAG}" "${OFFICIAL_BRANCH}"; then
+	log "the official archives are not reachable, trying the public mirror"
+	fetch_first "${TARBALL}" "${MIRROR_BRANCH}" || die "unable to download the kernel source"
+	warn "using a mirror of ${KERNEL_BRANCH} instead of the exact tag ${KERNEL_TAG}"
+fi
 
 log "extracting"
 tar -xzf "${TARBALL}" -C "${EXTRACT}"

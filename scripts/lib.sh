@@ -25,6 +25,7 @@ fetch() {
 }
 
 # fetch_first <output> <url> [url...] - try every url in order.
+# Returns 1 when none of them worked (the caller decides what to do).
 fetch_first() {
 	local out="$1"; shift
 	local url
@@ -35,7 +36,7 @@ fetch_first() {
 		fi
 		rm -f "${out}.part"
 	done
-	die "none of the download URLs worked for ${out}"
+	return 1
 }
 
 # require_file <path> <what>
