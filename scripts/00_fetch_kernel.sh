@@ -61,9 +61,9 @@ mv "${ROOT}" "${KDIR}"
 rm -rf "${EXTRACT}"
 
 # ------------------------------------------------------------------ verify
-SUBLEVEL="$(sed -n 's/^SUBLEVEL = //p' "${KDIR}/Makefile" | head -n1)"
+SUBLEVEL="$(sed -n 's/^SUBLEVEL = //p' "${KDIR}/Makefile" | head -n1 || true)"
 [ -n "${SUBLEVEL}" ] || die "cannot read SUBLEVEL from ${KDIR}/Makefile"
-KMI="$(sed -n 's/^KMI_GENERATION=//p' "${KDIR}/build.config.common" | head -n1)"
+KMI="$(sed -n 's/^KMI_GENERATION=//p' "${KDIR}/build.config.common" | head -n1 || true)"
 [ -n "${KMI}" ] || die "cannot read KMI_GENERATION from ${KDIR}/build.config.common"
 
 log "kernel sublevel: ${SUBLEVEL}   KMI generation: ${KMI}"
