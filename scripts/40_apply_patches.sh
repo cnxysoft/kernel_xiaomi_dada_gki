@@ -43,7 +43,7 @@ grep -q 'vendor-module CRC parity\|skip the symbol CRC comparison' "${KDIR}/kern
 grep -q 'zstd_comp_level' "${KDIR}/crypto/zstd.c" \
 	|| die "0002 did not add the zstd compression level parameter"
 if [ "${USE_WSF}" = "true" ]; then
-	grep -q 'CONFIG_WSF_ANTIDOWNGRADE' "${KDIR}/drivers/misc/Kconfig" \
+	grep -q '^config WSF_ANTIDOWNGRADE' "${KDIR}/drivers/misc/Kconfig" \
 		|| die "0003 did not add the WSF Kconfig entry"
 	[ -f "${KDIR}/drivers/misc/wsf_antidowngrade.c" ] \
 		|| die "0003 did not add drivers/misc/wsf_antidowngrade.c"
