@@ -43,9 +43,12 @@ OFFICIAL_BRANCH="https://android.googlesource.com/kernel/common/+archive/refs/he
 MIRROR_BRANCH="https://github.com/midori01/gki_ksu_workflow/releases/download/source-6.6/android15-6.6-2026-01_r35.tar.gz"
 
 log "fetching kernel source: ${KERNEL_TAG}"
-if ! fetch_first "${TARBALL}" "${OFFICIAL_TAG}" "${MIRROR_TAG}" "${OFFICIAL_BRANCH}"; then
+if [ -s "${TARBALL}" ]; then
+	log "using the cached archive ${TARBALL}"
+elif ! fetch_first "${TARBALL}" "${OFFICIAL_TAG}" "${MIRROR_TAG}" "${OFFICIAL_BRANCH}"; then
 	log "the official archives are not reachable, trying the public mirror"
-	fetch_first "${TARBALL}" "${MIRROR_BRANCH}" || die "unable to download the kernel source"
+	fetch_first "${TARBALL}" "${MIRROR_BRANCH}" \
+		|| die "unable to download the kernel source"
 	warn "using a mirror of ${KERNEL_BRANCH} instead of the exact tag ${KERNEL_TAG}"
 fi
 
