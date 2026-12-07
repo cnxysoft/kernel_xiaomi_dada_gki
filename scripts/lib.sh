@@ -46,6 +46,27 @@ require_file() {
 	[ -f "$1" ] || die "$2 not found: $1"
 }
 
+# strings_dump <image> <outfile> - write the printable strings of an image to
+# a file.
+#
+# Do not pipe `strings` into a grep that exits early (`grep -m1`, `grep -q`):
+# the grep closes the pipe, `strings` dies with SIGPIPE (exit 141) and with
+# `set -o pipefail` that aborts the whole build script.  Dumping to a file
+# first and grepping the file removes the race completely.
+strings_dump() {
+	strings "$1" >"$2" 2>/dev/null || true
+}
+
+# kernel_release <image> - print the "Linux version 6.6.118-..." string of a
+# kernel image.  Safe against the SIGPIPE trap described above.
+kernel_release() {
+	local image="$1" tmp
+	tmp="$(mktemp)"
+	strings_dump "${image}" "${tmp}"
+	grep -m1 -oE 'Linux version [0-9][^ ]*' "${tmp}" | head -n1 | cut -d' ' -f3 || true
+	rm -f "${tmp}"
+}
+
 # tree_root <dir> - find the directory that holds arch/arm64/configs/gki_defconfig
 tree_root() {
 	local found

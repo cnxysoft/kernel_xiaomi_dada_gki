@@ -22,8 +22,15 @@ USE_WSF="${USE_WSF:-true}"
 require_file "${IMAGE}" "the kernel image"
 [ -f "${SYSTEM_MAP}" ] || SYSTEM_MAP=""
 
+# Every check below reads the printable strings of the image.  They are dumped
+# to a file once: piping `strings` into an early exiting grep would kill
+# `strings` with SIGPIPE and, with `set -o pipefail`, abort this script.
+STRINGS="$(mktemp)"
+trap 'rm -f "${STRINGS}"' EXIT
+strings_dump "${IMAGE}" "${STRINGS}"
+
 # ------------------------------------------------------------ release string
-RELEASE="$(strings "${IMAGE}" | grep -m1 -oE 'Linux version [0-9][^ ]*' | head -n1 | cut -d' ' -f3)"
+RELEASE="$(grep -m1 -oE 'Linux version [0-9][^ ]*' "${STRINGS}" | head -n1 | cut -d' ' -f3 || true)"
 [ -n "${RELEASE}" ] || die "cannot read the kernel release string from the image"
 log "kernel release: ${RELEASE}"
 case "${RELEASE}" in
@@ -37,7 +44,7 @@ check_symbol() {
 	if [ -n "${SYSTEM_MAP}" ]; then
 		hits="$(grep -cE "${pattern}" "${SYSTEM_MAP}" || true)"
 	else
-		hits="$(strings "${IMAGE}" | grep -cE "${pattern}" || true)"
+		hits="$(grep -cE "${pattern}" "${STRINGS}" || true)"
 	fi
 	[ "${hits}" -gt 0 ] || die "${what} not found in the kernel (pattern: ${pattern})"
 	log "  ${what}: ${hits} symbol(s)"
@@ -55,14 +62,14 @@ fi
 
 # The zstd compression level is a module parameter, so it only shows up as a
 # string in the image.
-if strings "${IMAGE}" | grep -q 'comp_level'; then
+if grep -q 'comp_level' "${STRINGS}"; then
 	log "  zstd compression level parameter: present"
 else
 	die "the zstd compression level parameter is missing from the image"
 fi
 
 if [ "${USE_WSF}" = "true" ]; then
-	if strings "${IMAGE}" | grep -q 'anti-downgrade lock'; then
+	if grep -q 'anti-downgrade lock' "${STRINGS}"; then
 		log "  WSF anti-downgrade lock: present"
 	else
 		die "the WSF anti-downgrade lock is missing from the image"
@@ -73,10 +80,10 @@ fi
 # The OEM modules are matched against the vermagic of the running kernel.
 # Every token after the release string has to match the stock kernel.
 log "checking the vermagic tokens"
-VERMAGIC="$(strings "${IMAGE}" | grep -m1 -oE '6\.6\.118-android15-8[^ ]* [A-Za-z0-9_ ]*modversions[^ ]*' || true)"
+VERMAGIC="$(grep -m1 -oE '6\.6\.118-android15-8[^ ]* [A-Za-z0-9_ ]*modversions[^ ]*' "${STRINGS}" || true)"
 if [ -z "${VERMAGIC}" ]; then
 	# Fall back to a looser check: the modversions token has to be there.
-	strings "${IMAGE}" | grep -q 'modversions' \
+	grep -q 'modversions' "${STRINGS}" \
 		|| die "the modversions vermagic token is missing"
 	log "  modversions token: present"
 else

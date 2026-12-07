@@ -55,7 +55,7 @@ require_file "${CONFIG}" "the generated .config"
 # ------------------------------------------------- assert the critical values
 assert_config() {
 	local expr="$1" want="$2" got
-	got="$(sed -n -E "s/^# ${expr} is not set\$/n/p;s/^${expr}=(.*)\$/\1/p" "${CONFIG}" | head -n1)"
+	got="$(sed -n -E "s/^# ${expr} is not set\$/n/p;s/^${expr}=(.*)\$/\1/p" "${CONFIG}" | head -n1 || true)"
 	if [ -z "${got}" ]; then
 		# A symbol that is not mentioned in .config at all is not enabled.
 		got="n"

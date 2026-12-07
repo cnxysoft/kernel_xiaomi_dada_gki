@@ -20,7 +20,7 @@ WORK="${WORK:?WORK is not set}"
 IMAGE="${IMAGE:?IMAGE is not set}"
 OUTDIR="${OUTDIR:-${WORK}/artifacts}"
 KERNEL_NAME="${KERNEL_NAME:-Mi15-Dada}"
-RELEASE="${KERNEL_RELEASE:-$(strings "${IMAGE}" | grep -m1 -oE 'Linux version [0-9][^ ]*' | cut -d' ' -f3)}"
+RELEASE="${KERNEL_RELEASE:-$(kernel_release "${IMAGE}")}"
 FORMATS="${FORMATS:-bootimg,anykernel,image}"
 BOOT_CMDLINE="${BOOT_CMDLINE:-}"
 PAGE_SIZE="${PAGE_SIZE:-4096}"
@@ -136,11 +136,19 @@ AKSH
 	log "anykernel3: ${AKZIP}"
 
 	# The zip has to contain the kernel we just built and a sane script.
-	unzip -p "${AKZIP}" anykernel.sh | grep -q 'BLOCK=boot' \
+	# The extracted files go to disk first: `unzip -p ... | grep -q` would
+	# make unzip die with SIGPIPE, and `set -o pipefail` would then turn a
+	# healthy check into a failed build.
+	CHECK_DIR="$(mktemp -d)"
+	trap 'rm -rf "${AK3_WORK}" "${CHECK_DIR}"' EXIT
+	unzip -p "${AKZIP}" anykernel.sh >"${CHECK_DIR}/anykernel.sh" 2>/dev/null || true
+	grep -q 'BLOCK=boot' "${CHECK_DIR}/anykernel.sh" \
 		|| die "the anykernel script is broken"
-	unzip -p "${AKZIP}" Image | strings | grep -q "${RELEASE}" \
+	unzip -p "${AKZIP}" Image >"${CHECK_DIR}/Image" 2>/dev/null || true
+	strings_dump "${CHECK_DIR}/Image" "${CHECK_DIR}/Image.strings"
+	grep -q "${RELEASE}" "${CHECK_DIR}/Image.strings" \
 		|| die "the wrong Image was packed into the zip"
-	rm -rf "${AK3_WORK}"
+	rm -rf "${CHECK_DIR}" "${AK3_WORK}"
 	trap - EXIT
 fi
 
