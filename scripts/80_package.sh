@@ -23,7 +23,11 @@ KERNEL_NAME="${KERNEL_NAME:-Mi15-Dada}"
 RELEASE="${KERNEL_RELEASE:-$(kernel_release "${IMAGE}")}"
 FORMATS="${FORMATS:-bootimg,anykernel,image}"
 BOOT_CMDLINE="${BOOT_CMDLINE:-}"
-PAGE_SIZE="${PAGE_SIZE:-4096}"
+# Boot image header v3 is used on purpose: v3 and later do not carry a
+# signature, so an unsigned kernel is accepted by every bootloader that also
+# understands v4.  A v4 image without the GKI signature is the one case that
+# some ABL implementations reject outright.
+BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-3}"
 
 require_file "${IMAGE}" "the kernel image"
 mkdir -p "${OUTDIR}"
@@ -47,9 +51,49 @@ if has bootimg; then
 		--kernel "${IMAGE}" \
 		--out "${OUTDIR}/boot.img" \
 		--cmdline "${BOOT_CMDLINE}" \
-		--name dada \
-		--header-version 4 \
-		--page-size "${PAGE_SIZE}"
+		--header-version "${BOOT_HEADER_VERSION}"
+
+	# The header has to follow the AOSP layout exactly, otherwise the
+	# bootloader refuses the image.  Check it instead of trusting it.
+	python3 - "${OUTDIR}/boot.img" "${IMAGE}" "${BOOT_HEADER_VERSION}" <<'PY' || die "the boot.img header is broken"
+import struct, sys
+
+boot, kernel_path, version = sys.argv[1], sys.argv[2], int(sys.argv[3])
+data = open(boot, "rb").read(4096)
+kernel_size = len(open(kernel_path, "rb").read())
+
+magic = data[0:8]
+if magic != b"ANDROID!":
+    raise SystemExit("bad magic %r" % magic)
+ksize = struct.unpack_from("<I", data, 0x08)[0]
+if ksize != kernel_size:
+    raise SystemExit("kernel_size %d does not match the image (%d)" % (ksize, kernel_size))
+rsize = struct.unpack_from("<I", data, 0x0C)[0]
+if rsize != 0:
+    raise SystemExit("ramdisk_size is %d, expected 0" % rsize)
+os_version = struct.unpack_from("<I", data, 0x10)[0]
+hsize = struct.unpack_from("<I", data, 0x14)[0]
+expected_hsize = 1584 if version >= 4 else 1580
+if hsize != expected_hsize:
+    raise SystemExit("header_size %d, expected %d" % (hsize, expected_hsize))
+reserved = struct.unpack_from("<4I", data, 0x18)
+if reserved != (0, 0, 0, 0):
+    raise SystemExit("reserved is %r" % (reserved,))
+hversion = struct.unpack_from("<I", data, 0x28)[0]
+if hversion != version:
+    raise SystemExit("header_version %d, expected %d" % (hversion, version))
+
+# The kernel payload starts right after the header page and has to be the
+# image we just built.
+with open(boot, "rb") as fh:
+    fh.seek(4096)
+    payload = fh.read(kernel_size)
+if payload != open(kernel_path, "rb").read():
+    raise SystemExit("the kernel payload does not match the built image")
+
+print("boot.img header: v%d, header_size %d, os_version 0x%08x, kernel %d bytes"
+      % (hversion, hsize, os_version, ksize))
+PY
 
 	# A self built image carries no valid AVB footer, so the stock
 	# bootloader refuses it.  On an unlocked device the standard way out is
