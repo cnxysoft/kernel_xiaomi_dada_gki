@@ -7,7 +7,7 @@
 #   vbmeta_disabled.img       optional, lets an unlocked bootloader accept
 #                             the unsigned boot image
 #
-# The boot image is built from scratch (header v4, kernel only) because the
+# The boot image is built from scratch (header v3, kernel only) because the
 # boot partition of the Xiaomi 15 carries nothing but the kernel: the generic
 # ramdisk is on init_boot and the vendor ramdisk on vendor_boot.
 set -euo pipefail
@@ -206,6 +206,20 @@ AKSH
 fi
 
 # ------------------------------------------------------------- build info
+# The feature list is built from what was actually enabled, so it never
+# claims something that is not in the image.
+FEATURES="SukiSU"
+[ "${USE_SUSFS:-true}" = "true" ] && FEATURES="${FEATURES} + SUSFS"
+[ "${USE_KPM:-true}" = "true" ] && FEATURES="${FEATURES} + KPM"
+[ "${USE_LZ4KD:-true}" = "true" ] && FEATURES="${FEATURES} + lz4kd zram"
+FEATURES="${FEATURES} + zstd negative levels"
+if [ "${USE_WSF:-false}" = "true" ]; then
+	# WSF is experimental, has no upstream and was never actually deployed.
+	FEATURES="${FEATURES} + WSF anti-downgrade lock (EXPERIMENTAL, no upstream)"
+else
+	FEATURES="${FEATURES} (WSF anti-downgrade lock disabled)"
+fi
+
 {
 	echo "kernel: ${KERNEL_NAME}"
 	echo "release: ${RELEASE}"
@@ -213,7 +227,9 @@ fi
 	echo "KMI: android15-8 (kernel 6.6.118)"
 	echo "root: SukiSU ${KSU_SHA:-unknown}"
 	echo "susfs: ${SUSFS_VERSION:-none}"
-	echo "features: SukiSU + SUSFS + KPM + lz4kd zram + zstd negative levels + WSF anti-downgrade lock"
+	echo "features: ${FEATURES}"
+	echo "note: the WSF anti-downgrade lock is an experimental, repository-local"
+	echo "      implementation without an upstream; it is disabled by default."
 } >"${OUTDIR}/build-info.txt"
 
 log "artifacts in ${OUTDIR}:"

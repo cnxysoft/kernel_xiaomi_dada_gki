@@ -16,6 +16,7 @@ WORK="${WORK:?WORK is not set}"
 KDIR="${WORK}/common"
 REPO_ROOT="$(cd "${HERE}/.." && pwd)"
 FRAGMENT="${REPO_ROOT}/config/dada.config"
+USE_WSF="${USE_WSF:-false}"
 
 DEFCONFIG="${KDIR}/arch/arm64/configs/gki_defconfig"
 require_file "${DEFCONFIG}" "the GKI defconfig"
@@ -52,7 +53,15 @@ PY
 
 log "appending the local configuration fragment"
 printf '\n# --- Xiaomi 15 (dada) local configuration (config/dada.config) ---\n' >>"${DEFCONFIG}"
-cat "${FRAGMENT}" >>"${DEFCONFIG}"
+if [ "${USE_WSF}" = "true" ]; then
+	cat "${FRAGMENT}" >>"${DEFCONFIG}"
+else
+	# The WSF anti-downgrade lock is experimental and disabled by default.
+	# Its Kconfig symbol only exists when the matching patch was applied, so
+	# the fragment must not mention it in this case.
+	log "dropping the WSF symbols from the fragment (WSF disabled)"
+	grep -v '^CONFIG_WSF_' "${FRAGMENT}" >>"${DEFCONFIG}"
+fi
 
 # The protected export list only matters when CONFIG_MODULE_SIG_PROTECT is on
 # (it is off here).  Removing it makes the intent explicit and keeps the
