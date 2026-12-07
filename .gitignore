@@ -1,0 +1,29 @@
+# build output
+out/
+artifacts/
+*.o
+*.ko
+*.cmd
+*.dtb
+Image
+Image-*
+boot.img
+*.zip
+
+# scratch
+work/
+tmp/
+_extract/
+
+# editors
+*.swp
+*~
+.idea/
+.vscode/
+
+# os
+.DS_Store
+Thumbs.db
+
+__pycache__/
+*.pyc

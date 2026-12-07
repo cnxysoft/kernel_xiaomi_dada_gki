@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Build the GKI kernel image.
+#
+# Native make build (no Bazel/Kleaf): the tree is the upstream ACK tree with
+# the GKI defconfig, so "make gki_defconfig && make Image" is all that is
+# needed and the build is a few minutes instead of half an hour.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "${HERE}/lib.sh"
+
+WORK="${WORK:?WORK is not set}"
+KDIR="${WORK}/common"
+CLANG_DIR="${CLANG_DIR:?CLANG_DIR is not set}"
+BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
+
+export PATH="${CLANG_DIR}/bin:${PATH}"
+export LIBCLANG_PATH="${CLANG_DIR}/lib"
+# Keep the build reproducible and quiet.
+export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-$(date -u '+%a %b %e %T UTC %Y')}"
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-cnxysoft}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-github-actions}"
+
+DEFCONFIG="${KDIR}/arch/arm64/configs/gki_defconfig"
+
+# ---------------------------------------------------------------- BTF / pahole
+# CONFIG_DEBUG_INFO_BTF needs pahole (dwarves).  If the runner does not have
+# a usable one, BTF is switched off instead of failing the whole build.
+if grep -q '^CONFIG_DEBUG_INFO_BTF=y' "${DEFCONFIG}"; then
+	if ! command -v pahole >/dev/null 2>&1; then
+		warn "pahole is not available, disabling BTF"
+		sed -i '/^CONFIG_DEBUG_INFO_BTF=y$/d' "${DEFCONFIG}"
+		printf '\n# CONFIG_DEBUG_INFO_BTF is not set\nCONFIG_DEBUG_INFO_BTF_NONE=y\n' >>"${DEFCONFIG}"
+	else
+		log "pahole: $(pahole --version)"
+	fi
+fi
+
+log "generating the configuration"
+make -C "${KDIR}" O="${WORK}/out" ARCH=arm64 LLVM=1 gki_defconfig
+make -C "${KDIR}" O="${WORK}/out" ARCH=arm64 LLVM=1 olddefconfig
+
+CONFIG="${WORK}/out/.config"
+require_file "${CONFIG}" "the generated .config"
+
+# ------------------------------------------------- assert the critical values
+assert_config() {
+	local expr="$1" want="$2" got
+	got="$(sed -n -E "s/^# ${expr} is not set\$/n/p;s/^${expr}=(.*)\$/\1/p" "${CONFIG}" | head -n1)"
+	if [ -z "${got}" ]; then
+		# A symbol that is not mentioned in .config at all is not enabled.
+		got="n"
+	fi
+	if [ "${got}" != "${want}" ]; then
+		die "${expr} is '${got}', expected '${want}'"
+	fi
+	log "  ${expr}=${got}"
+}
+
+log "checking the effective configuration"
+assert_config CONFIG_MODVERSIONS y
+assert_config CONFIG_MODULE_SIG y
+assert_config CONFIG_MODULE_SIG_PROTECT n
+assert_config CONFIG_TRIM_UNUSED_KSYMS n
+assert_config CONFIG_RANDSTRUCT n
+assert_config CONFIG_ZRAM y
+assert_config CONFIG_CRYPTO_ZSTD y
+assert_config CONFIG_KSU y
+if [ "${USE_KPM:-true}" = "true" ]; then
+	assert_config CONFIG_KPM y
+fi
+if [ "${USE_SUSFS:-true}" = "true" ]; then
+	assert_config CONFIG_KSU_SUSFS y
+fi
+if [ "${USE_LZ4KD:-true}" = "true" ]; then
+	assert_config CONFIG_CRYPTO_LZ4KD y
+	assert_config CONFIG_ZRAM_DEF_COMP_LZ4KD y
+fi
+if [ "${USE_WSF:-true}" = "true" ]; then
+	assert_config CONFIG_WSF_ANTIDOWNGRADE y
+fi
+
+log "building the kernel image (-j${BUILD_JOBS})"
+make -C "${KDIR}" O="${WORK}/out" ARCH=arm64 LLVM=1 -j"${BUILD_JOBS}" Image
+
+IMAGE="${WORK}/out/arch/arm64/boot/Image"
+require_file "${IMAGE}" "the built kernel image"
+
+log "kernel image: ${IMAGE}"
+ls -lh "${IMAGE}"
+
+if [ "${BUILD_MODULES:-false}" = "true" ]; then
+	log "building the modules"
+	make -C "${KDIR}" O="${WORK}/out" ARCH=arm64 LLVM=1 -j"${BUILD_JOBS}" modules
+fi
+
+echo "IMAGE=${IMAGE}" >>"${GITHUB_ENV:-/dev/null}"
+log "build finished"

@@ -1,0 +1,47 @@
+--- a/crypto/zstd.c
++++ b/crypto/zstd.c
+@@ -17,6 +17,26 @@
+ 
+ #define ZSTD_DEF_LEVEL	3
+ 
++/*
++ * Compression level used by every zstd user of the crypto API (zram included).
++ *
++ * The upstream zstd library already accepts negative levels ("fast" mode:
++ * negative levels map to a target length, 1 means the fastest level), but the
++ * kernel wrapper hard-coded level 3 and the parameter was not reachable from
++ * userspace at all.
++ *
++ * The level is exposed as a module parameter so it can be tuned at runtime:
++ *
++ *     echo -1 > /sys/module/zstd/parameters/comp_level
++ *
++ * and it is clamped to [zstd_min_clevel(), zstd_max_clevel()] so that any
++ * value the user types in is safe.
++ */
++static int zstd_comp_level = ZSTD_DEF_LEVEL;
++module_param_named(comp_level, zstd_comp_level, int, 0644);
++MODULE_PARM_DESC(comp_level,
++		 "zstd compression level (negative values select the fast mode)");
++
+ struct zstd_ctx {
+ 	zstd_cctx *cctx;
+ 	zstd_dctx *dctx;
+@@ -26,7 +46,16 @@
+ 
+ static zstd_parameters zstd_params(void)
+ {
+-	return zstd_get_params(ZSTD_DEF_LEVEL, 0);
++	int level = READ_ONCE(zstd_comp_level);
++	int min_level = zstd_min_clevel();
++	int max_level = zstd_max_clevel();
++
++	if (level < min_level)
++		level = min_level;
++	else if (level > max_level)
++		level = max_level;
++
++	return zstd_get_params(level, 0);
+ }
+ 
+ static int zstd_comp_init(struct zstd_ctx *ctx)

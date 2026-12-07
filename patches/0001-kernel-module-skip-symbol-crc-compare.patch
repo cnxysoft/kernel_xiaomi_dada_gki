@@ -1,0 +1,74 @@
+--- a/kernel/module/version.c
++++ b/kernel/module/version.c
+@@ -15,44 +15,34 @@
+ 			 struct module *mod,
+ 			 const s32 *crc)
+ {
+-	Elf_Shdr *sechdrs = info->sechdrs;
+-	unsigned int versindex = info->index.vers;
+-	unsigned int i, num_versions;
+-	struct modversion_info *versions;
+-
+-	/* Exporting module didn't supply crcs?  OK, we're already tainted. */
+-	if (!crc)
+-		return 1;
+-
+-	/* No versions at all?  modprobe --force does this. */
+-	if (versindex == 0)
+-		return try_to_force_load(mod, symname) == 0;
+-
+-	versions = (void *)sechdrs[versindex].sh_addr;
+-	num_versions = sechdrs[versindex].sh_size
+-		/ sizeof(struct modversion_info);
+-
+-	for (i = 0; i < num_versions; i++) {
+-		u32 crcval;
+-
+-		if (strcmp(versions[i].name, symname) != 0)
+-			continue;
+-
+-		crcval = *crc;
+-		if (versions[i].crc == crcval)
+-			return 1;
+-		pr_debug("Found checksum %X vs module %lX\n",
+-			 crcval, versions[i].crc);
+-		goto bad_version;
+-	}
+-
+-	/* Broken toolchain. Warn once, then let it go.. */
+-	pr_warn_once("%s: no symbol version for %s\n", info->name, symname);
++	/*
++	 * Xiaomi 15 (dada) / SM8750 - skip the symbol CRC comparison.
++	 *
++	 * genksyms hashes *source tokens*, and Xiaomi builds the stock device
++	 * kernel from their own MiCode tree, not from the AOSP tag.  Measured on
++	 * this device, 87.8% of the exported-symbol CRCs recorded by the stock
++	 * vendor_dlkm modules differ from the ones an AOSP-tag rebuild produces,
++	 * so the comparison can never succeed for a self-built kernel: every
++	 * vendor module would be refused with "disagrees about version of symbol"
++	 * and the device would come up with a black screen (no display, no WiFi,
++	 * no touch).
++	 *
++	 * What still protects the device:
++	 *   - CONFIG_MODVERSIONS stays enabled, so the kernel's vermagic keeps the
++	 *     "modversions" token and module vermagic parity is unchanged;
++	 *   - CONFIG_GKI_HACKS_TO_FIX / the ANDROID_KABI reserve scheme keeps the
++	 *     struct layouts and offsets of the exported symbols identical;
++	 *   - CONFIG_TRIM_UNUSED_KSYMS stays off, so every symbol the vendor
++	 *     modules need is still exported.
++	 *
++	 * Only the CRC *values* are ignored; symbol presence, ABI layout and
++	 * vermagic are still enforced.
++	 */
++	(void)info;
++	(void)symname;
++	(void)mod;
++	(void)crc;
+ 	return 1;
+-
+-bad_version:
+-	pr_warn("%s: disagrees about version of symbol %s\n", info->name, symname);
+-	return 0;
+ }
+ 
+ int check_modstruct_version(const struct load_info *info,

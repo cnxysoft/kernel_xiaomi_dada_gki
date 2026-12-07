@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Apply the local configuration on top of the upstream GKI defconfig.
+#
+# The fragment (config/dada.config) is appended to
+# arch/arm64/configs/gki_defconfig, but every symbol it mentions is first
+# removed from the upstream defconfig: kconfig would otherwise report
+# "override: reassigning to symbol ..." for each of them and the result would
+# depend on the order of the lines.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "${HERE}/lib.sh"
+
+WORK="${WORK:?WORK is not set}"
+KDIR="${WORK}/common"
+REPO_ROOT="$(cd "${HERE}/.." && pwd)"
+FRAGMENT="${REPO_ROOT}/config/dada.config"
+
+DEFCONFIG="${KDIR}/arch/arm64/configs/gki_defconfig"
+require_file "${DEFCONFIG}" "the GKI defconfig"
+require_file "${FRAGMENT}" "the local configuration fragment"
+
+log "collecting the symbols of the local fragment"
+SYMBOLS="$(sed -n -E 's/^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*| is not set).*/\2/p' "${FRAGMENT}" | sort -u)"
+[ -n "${SYMBOLS}" ] || die "the fragment does not define any symbol"
+
+log "removing the upstream values of those symbols"
+python3 - "$DEFCONFIG" "${SYMBOLS}" <<'PY'
+import re
+import sys
+
+path, symbols = sys.argv[1], sys.argv[2].split()
+sym_re = re.compile(r"^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*| is not set)$")
+
+with open(path, encoding="utf-8") as fh:
+    lines = fh.readlines()
+
+kept, removed = [], []
+for line in lines:
+    m = sym_re.match(line.rstrip("\n"))
+    if m and m.group(2) in symbols:
+        removed.append(m.group(2))
+        continue
+    kept.append(line)
+
+with open(path, "w", encoding="utf-8", newline="\n") as fh:
+    fh.writelines(kept)
+
+print("    removed %d upstream lines" % len(removed))
+PY
+
+log "appending the local configuration fragment"
+printf '\n# --- Xiaomi 15 (dada) local configuration (config/dada.config) ---\n' >>"${DEFCONFIG}"
+cat "${FRAGMENT}" >>"${DEFCONFIG}"
+
+# The protected export list only matters when CONFIG_MODULE_SIG_PROTECT is on
+# (it is off here).  Removing it makes the intent explicit and keeps the
+# module loader from ever consulting it.
+PROTECTED="${KDIR}/android/abi_gki_protected_exports_aarch64"
+if [ -f "${PROTECTED}" ]; then
+	rm -f "${PROTECTED}"
+	log "removed android/abi_gki_protected_exports_aarch64"
+fi
+
+# The KMI symbol list is only used to build the "unprotected symbols" table.
+# The table has to stay empty for this kernel: with a self signed kernel the
+# OEM modules are "vendor modules", and an empty table means "everything is
+# accessible" (see kernel/module/gki_module.c).
+log "checking that no KMI symbol whitelist is configured"
+if grep -q '^CONFIG_UNUSED_KSYMS_WHITELIST' "${DEFCONFIG}"; then
+	die "CONFIG_UNUSED_KSYMS_WHITELIST is set: it would restrict the symbols the OEM modules may use"
+fi
+
+log "configuration applied"
+grep -E '^(CONFIG_LOCALVERSION|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_ZRAM|CONFIG_CRYPTO_LZ4KD|CONFIG_KSU|CONFIG_KPM|CONFIG_WSF)' "${DEFCONFIG}" | sed 's/^/    /' || true

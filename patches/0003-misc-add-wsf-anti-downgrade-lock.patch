@@ -1,0 +1,237 @@
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -69,3 +69,4 @@
+ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_UID_SYS_STATS)	+= uid_sys_stats.o
+ obj-$(CONFIG_PKVM_SMC_FILTER)  += pkvm-smc/
++obj-$(CONFIG_WSF_ANTIDOWNGRADE)	+= wsf_antidowngrade.o
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -596,4 +596,21 @@
+ source "drivers/misc/uacce/Kconfig"
+ source "drivers/misc/pvpanic/Kconfig"
+ source "drivers/misc/mchp_pci1xxxx/Kconfig"
++
++config WSF_ANTIDOWNGRADE
++	bool "WSF anti-downgrade lock (built-in version guard)"
++	help
++	  Keeps a version lock on a persistent block device and refuses to boot a
++	  kernel that is older than the one that wrote the lock.  See
++	  docs/WSF.md.  The lock device is set with "wsf.lock_dev=" on the kernel
++	  command line or with CONFIG_WSF_LOCK_DEVICE below.
++
++config WSF_LOCK_DEVICE
++	string "Default block device for the WSF anti-downgrade lock"
++	default ""
++	help
++	  Path of the block device that stores the lock record, for example
++	  /dev/block/by-name/metadata.  Leave empty to keep the feature disabled
++	  until "wsf.lock_dev=" is given on the kernel command line.
++
+ endmenu
+--- /dev/null
++++ b/drivers/misc/wsf_antidowngrade.c
+@@ -0,0 +1,203 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * WSF anti-downgrade lock - built-in version guard for Xiaomi 15 (dada).
++ *
++ * Copyright (C) 2026 kernel_xiaomi_dada_gki contributors
++ *
++ * There is no upstream project called "WSF": this driver is a local
++ * implementation of the "source level anti-downgrade / built-in lock"
++ * requirement, written for this repository.  See docs/WSF.md for the full
++ * description of the semantics and of the alternatives.
++ *
++ * What it does
++ * ------------
++ * The bootloader and AVB protect the *image*, but nothing stops the user from
++ * flashing an older kernel that still has the same KMI.  This driver keeps a
++ * small "lock record" on a persistent block device and refuses to continue
++ * booting when the running kernel is older than the kernel that wrote the
++ * record.
++ *
++ * Record layout (sector 1 of the block device, i.e. byte offset 512):
++ *
++ *   struct wsf_lock_record {
++ *       __le64 magic;       WSF_LOCK_MAGIC, or 0 for "no lock"
++ *       __le64 kver;        LINUX_VERSION_CODE of the writing kernel
++ *       __le64 reserved[14];
++ *   };
++ *
++ * Rules
++ *   - no record (or magic == 0)  -> write the current kernel version, boot
++ *   - kver  <  record.kver       -> refuse to boot (downgrade detected)
++ *   - kver  >  record.kver       -> raise the lock to the running kernel
++ *   - kver  == record.kver       -> boot (rebuilding the same version is fine)
++ *
++ * "wsf.unlock=1" on the kernel command line clears the record instead of
++ * enforcing it, so the user can go back to an older kernel on purpose.
++ *
++ * Without a lock device the whole feature is inert: nothing is read, nothing
++ * is written and the boot behaviour does not change at all.  The device can be
++ * set with "wsf.lock_dev=/dev/block/by-name/<partition>" on the kernel command
++ * line or with CONFIG_WSF_LOCK_DEVICE at build time.
++ */
++
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/string.h>
++#include <linux/version.h>
++
++#define WSF_LOCK_MAGIC\t0x574653464C4F434BULL\t/* "WSFLOCK" */
++#define WSF_LOCK_OFFSET\t512
++#define WSF_RECORD_SIZE\t512
++
++struct wsf_lock_record {
++\t__le64 magic;
++\t__le64 kver;
++\t__le64 reserved[14];
++};
++
++static char *wsf_lock_dev = CONFIG_WSF_LOCK_DEVICE;
++static bool wsf_unlock;
++
++module_param_named(lock_dev, wsf_lock_dev, charp, 0444);
++MODULE_PARM_DESC(lock_dev,
++\t\t "block device holding the WSF anti-downgrade lock record");
++
++module_param_named(unlock, wsf_unlock, bool, 0444);
++MODULE_PARM_DESC(unlock,
++\t\t "clear the WSF anti-downgrade lock record instead of enforcing it");
++
++static int __init wsf_lock_dev_setup(char *str)
++{
++\twsf_lock_dev = str;
++\treturn 0;
++}
++__setup("wsf.lock_dev=", wsf_lock_dev_setup);
++
++static int __init wsf_unlock_setup(char *str)
++{
++\treturn kstrtobool(str, &wsf_unlock);
++}
++__setup("wsf.unlock=", wsf_unlock_setup);
++
++static void wsf_read_record(struct wsf_lock_record *rec, void *buf)
++{
++\tmemcpy(rec, buf, sizeof(*rec));
++}
++
++static int wsf_write_record(struct file *f, const struct wsf_lock_record *rec)
++{
++\tvoid *buf;
++\tloff_t off = WSF_LOCK_OFFSET;
++\tloff_t written;
++\tint ret;
++
++\tbuf = kzalloc(WSF_RECORD_SIZE, GFP_KERNEL);
++\tif (!buf)
++\t\treturn -ENOMEM;
++
++\tmemcpy(buf, rec, sizeof(*rec));
++\twritten = kernel_write(f, buf, sizeof(*rec), &off);
++\tkfree(buf);
++
++\tif (written != (loff_t)sizeof(*rec))
++\t\treturn written < 0 ? (int)written : -EIO;
++
++\treturn 0;
++}
++
++static int __init wsf_antidowngrade_init(void)
++{
++\tstruct wsf_lock_record rec;
++\tstruct file *f;
++\tvoid *buf;
++\tloff_t off = WSF_LOCK_OFFSET;
++\tloff_t read_len;
++\tu64 cur_kver = LINUX_VERSION_CODE;
++\tu64 rec_kver;
++\tint ret;
++
++\tif (!wsf_lock_dev || !*wsf_lock_dev) {
++\t\tpr_info("wsf: no lock device configured, anti-downgrade lock is disabled\n");
++\t\treturn 0;
++\t}
++
++\tbuf = kzalloc(WSF_RECORD_SIZE, GFP_KERNEL);
++\tif (!buf)
++\t\treturn -ENOMEM;
++
++\tf = filp_open(wsf_lock_dev, O_RDWR, 0);
++\tif (IS_ERR(f)) {
++\t\t/*
++\t\t * A missing or unreadable lock device must never brick the device:
++\t\t * report it and boot.
++\t\t */
++\t\tpr_err("wsf: cannot open %s: %pe\n", wsf_lock_dev, f);
++\t\tkfree(buf);
++\t\treturn 0;
++\t}
++
++\tread_len = kernel_read(f, buf, WSF_RECORD_SIZE, &off);
++\tif (read_len != WSF_RECORD_SIZE) {
++\t\tpr_err("wsf: cannot read the lock record from %s (%lld)\n",
++\t\t       wsf_lock_dev, read_len);
++\t\tfilp_close(f, NULL);
++\t\tkfree(buf);
++\t\treturn 0;
++\t}
++
++\twsf_read_record(&rec, buf);
++\trec_kver = le64_to_cpu(rec.kver);
++
++\tif (wsf_unlock) {
++\t\tmemset(&rec, 0, sizeof(rec));
++\t\tret = wsf_write_record(f, &rec);
++\t\tif (ret)
++\t\t\tpr_err("wsf: failed to clear the lock record: %d\n", ret);
++\t\telse
++\t\t\tpr_warn("wsf: unlock requested, the lock record has been cleared\n");
++\t\tgoto out;
++\t}
++
++\tif (le64_to_cpu(rec.magic) != WSF_LOCK_MAGIC) {
++\t\tpr_info("wsf: no lock record on %s, creating one\n", wsf_lock_dev);
++\t\tmemset(&rec, 0, sizeof(rec));
++\t\trec.magic = cpu_to_le64(WSF_LOCK_MAGIC);
++\t\trec.kver = cpu_to_le64(cur_kver);
++\t\tret = wsf_write_record(f, &rec);
++\t\tif (ret)
++\t\t\tpr_err("wsf: failed to write the lock record: %d\n", ret);
++\t\telse
++\t\t\tpr_info("wsf: lock created (kernel version %llu)\n", cur_kver);
++\t\tgoto out;
++\t}
++
++\tif (cur_kver < rec_kver) {
++\t\tpr_err("wsf: DOWNGRADE DETECTED: running kernel version %llu, locked to %llu\n",
++\t\t       cur_kver, rec_kver);
++\t\tpr_err("wsf: refusing to boot a downgraded kernel\n");
++\t\tpr_err("wsf: boot once with 'wsf.unlock=1' to release the lock\n");
++\t\tfilp_close(f, NULL);
++\t\tkfree(buf);
++\t\tpanic("wsf: anti-downgrade lock");
++\t}
++
++\tif (cur_kver > rec_kver) {
++\t\trec.kver = cpu_to_le64(cur_kver);
++\t\tret = wsf_write_record(f, &rec);
++\t\tif (ret)
++\t\t\tpr_err("wsf: failed to raise the lock: %d\n", ret);
++\t\telse
++\t\t\tpr_info("wsf: lock raised to kernel version %llu\n", cur_kver);
++\t\tgoto out;
++\t}
++
++\tpr_info("wsf: anti-downgrade lock ok (kernel version %llu)\n", cur_kver);
++
++out:
++\tfilp_close(f, NULL);
++\tkfree(buf);
++\treturn 0;
++}
++late_initcall(wsf_antidowngrade_init);

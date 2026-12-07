@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Fetch the ACK GKI source tree.
+#
+# The tree is the only thing that has to match the device exactly: the OEM
+# modules of a Xiaomi 15 (dada) are built against the android15-6.6 KMI
+# generation 8, i.e. kernel 6.6.118.
+#
+# Sources are tried in this order:
+#   1. the official AOSP tag archive   (android.googlesource.com)
+#   2. the matching release asset of a public GKI build repository (mirror)
+#   3. the official branch head archive (same sublevel, more backports)
+#
+# The script always verifies SUBLEVEL and KMI_GENERATION afterwards, so a
+# wrong or drifted download can never be built silently.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "${HERE}/lib.sh"
+
+WORK="${WORK:?WORK is not set}"
+KERNEL_TAG="${KERNEL_TAG:?KERNEL_TAG is not set}"
+KERNEL_BRANCH="${KERNEL_BRANCH:-android15-6.6-2026-01}"
+EXPECTED_SUBLEVEL="${EXPECTED_SUBLEVEL:-118}"
+EXPECTED_KMI="${EXPECTED_KMI:-8}"
+
+KDIR="${WORK}/common"
+EXTRACT="${WORK}/extract"
+DOWNLOADS="${WORK}/downloads"
+mkdir -p "${DOWNLOADS}"
+TARBALL="${DOWNLOADS}/kernel-${KERNEL_TAG}.tar.gz"
+
+mkdir -p "${WORK}"
+rm -rf "${KDIR}" "${EXTRACT}"
+mkdir -p "${EXTRACT}"
+
+OFFICIAL_TAG="https://android.googlesource.com/kernel/common/+archive/refs/tags/${KERNEL_TAG}.tar.gz"
+MIRROR_TAG="https://github.com/midori01/gki_ksu_workflow/releases/download/source-6.6/${KERNEL_TAG}.tar.gz"
+OFFICIAL_BRANCH="https://android.googlesource.com/kernel/common/+archive/refs/heads/${KERNEL_BRANCH}.tar.gz"
+
+log "fetching kernel source: ${KERNEL_TAG}"
+fetch_first "${TARBALL}" "${OFFICIAL_TAG}" "${MIRROR_TAG}" "${OFFICIAL_BRANCH}"
+
+log "extracting"
+tar -xzf "${TARBALL}" -C "${EXTRACT}"
+
+ROOT="$(tree_root "${EXTRACT}")" || die "the archive does not contain arch/arm64/configs/gki_defconfig"
+log "tree root: ${ROOT}"
+mv "${ROOT}" "${KDIR}"
+rm -rf "${EXTRACT}"
+
+# ------------------------------------------------------------------ verify
+SUBLEVEL="$(sed -n 's/^SUBLEVEL = //p' "${KDIR}/Makefile" | head -n1)"
+[ -n "${SUBLEVEL}" ] || die "cannot read SUBLEVEL from ${KDIR}/Makefile"
+KMI="$(sed -n 's/^KMI_GENERATION=//p' "${KDIR}/build.config.common" | head -n1)"
+[ -n "${KMI}" ] || die "cannot read KMI_GENERATION from ${KDIR}/build.config.common"
+
+log "kernel sublevel: ${SUBLEVEL}   KMI generation: ${KMI}"
+[ "${SUBLEVEL}" = "${EXPECTED_SUBLEVEL}" ] \
+	|| die "expected sublevel ${EXPECTED_SUBLEVEL} (android15-6.6 KMI gen ${EXPECTED_KMI}), got ${SUBLEVEL}"
+[ "${KMI}" = "${EXPECTED_KMI}" ] \
+	|| die "expected KMI generation ${EXPECTED_KMI}, got ${KMI}"
+
+require_file "${KDIR}/arch/arm64/configs/gki_defconfig" "gki_defconfig"
+require_file "${KDIR}/android/abi_gki_aarch64" "the KMI symbol list"
+
+log "kernel source ready: ${KDIR}"
