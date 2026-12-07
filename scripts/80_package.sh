@@ -100,15 +100,24 @@ PY
 	# a vbmeta image with the "disable verification" and "disable verity"
 	# flags.  avbtool is optional: without it the user has to use the
 	# vbmeta of their own backup.
-	if python3 -c 'import avbtool' >/dev/null 2>&1; then
+	# avbtool is not on PyPI, the upstream is the AOSP external/avb project
+	# that the workflow clones into ${WORK}/avb.
+	AVBTOOL="${AVBTOOL:-${WORK}/avb/avbtool.py}"
+	if [ -f "${AVBTOOL}" ]; then
+		python3 "${AVBTOOL}" make_vbmeta_image \
+			--flags 3 \
+			--output "${OUTDIR}/vbmeta_disabled.img" >/dev/null 2>&1 \
+			|| warn "avbtool failed to build vbmeta_disabled.img"
+	elif python3 -c 'import avbtool' >/dev/null 2>&1; then
 		python3 -m avbtool make_vbmeta_image \
 			--flags 3 \
 			--output "${OUTDIR}/vbmeta_disabled.img" >/dev/null 2>&1 \
 			|| warn "avbtool failed to build vbmeta_disabled.img"
-		[ -f "${OUTDIR}/vbmeta_disabled.img" ] \
-			&& log "vbmeta: ${OUTDIR}/vbmeta_disabled.img"
 	else
 		warn "avbtool is not available: vbmeta_disabled.img was not generated"
+	fi
+	if [ -f "${OUTDIR}/vbmeta_disabled.img" ]; then
+		log "vbmeta: ${OUTDIR}/vbmeta_disabled.img"
 	fi
 fi
 

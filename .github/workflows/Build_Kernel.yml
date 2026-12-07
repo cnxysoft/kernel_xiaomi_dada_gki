@@ -76,10 +76,15 @@ jobs:
             build-essential python3 python3-pip python-is-python3 \
             cpio rsync curl ca-certificates unzip zip git
           # avbtool is optional, it only produces the "verification disabled"
-          # vbmeta image that helps with the flashing step.
-          python3 -m pip install --quiet --break-system-packages avbtool \
-            || python3 -m pip install --quiet avbtool \
-            || echo "avbtool is not available"
+          # vbmeta image that helps with the flashing step.  It is not on
+          # PyPI, the only upstream is the AOSP external/avb project.
+          if [ ! -d /home/runner/gki-work/avb ]; then
+            git clone --depth=1 -q \
+              https://android.googlesource.com/platform/external/avb \
+              /home/runner/gki-work/avb \
+              || echo "avbtool is not available"
+          fi
+          python3 /home/runner/gki-work/avb/avbtool.py version 2>/dev/null || true
           pahole --version || true
           python3 --version
       - name: Cache the toolchain and the source archives

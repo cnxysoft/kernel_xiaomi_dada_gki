@@ -174,6 +174,8 @@ docs/WSF.md                          WSF 防降级锁说明
   并且 AOSP 官方的 `unpack_bootimg.py` 能正确解析出 `kernel_size` / `os_version` /
   `header_version` 并提取出内核；打包脚本还会自己再校验一遍头部字段和内核负载；
 - `AnyKernel3-*.zip` 里的 `Image` 与裸 `Image` 的 md5 一致，`anykernel.sh` 只改 `boot`；
+- `vbmeta_disabled.img` 用 AOSP 官方 `avbtool` 生成，`avbtool info_image` 读回 `Flags: 3`
+  （disable verity + disable verification）；
 - `crypto/zstd.c`、`kernel/module/version.c`、`kernel/module/gki_module.c`、`drivers/block/zram/Kconfig` 等关键文件已逐行核对；
 - 模块加载路径（vermagic、`same_magic()`、`check_version()`、protected exports 机制）已对着源码确认。
 
@@ -269,6 +271,7 @@ KVM 端到端 17 个用例通过、965 次冷启动的对比数据；**全部数
 - [Re-s/Mi15-Droidspaces-Kernel](https://github.com/Re-s/Mi15-Droidspaces-Kernel) — 同机型（小米 15）KMI/模块兼容性研究，本仓库的 `check_version()` 处理方式参考了它的实测结论
 - [nakixii/linux](https://github.com/nakixii/linux/tree/memcomp/android16-6.12) — memcomp 上游实现（仅本仓库的评估部分引用，未集成）
 - [AOSP `system/tools/mkbootimg`](https://android.googlesource.com/platform/system/tools/mkbootimg) — boot image 头部格式的权威定义，本仓库的打包器与之逐字节一致
+- [AOSP `external/avb`](https://android.googlesource.com/platform/external/avb) — `avbtool`，用来生成 `vbmeta_disabled.img`（它不在 PyPI 上）
 
 ## 许可证
 
