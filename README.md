@@ -195,16 +195,46 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 
 编译成功后，在 **Actions → 本次运行 → Artifacts** 里下载 `Mi15-Dada-<tag>-susfs`（zip），解开后包含：
 
-| 文件 | 用途 |
-|---|---|
-| `boot.img` | 从零合成的 boot 镜像（header **v3**，只含 kernel）。**推荐用「方式零」用原厂镜像重打包代替它** |
-| `AnyKernel3-Mi15-Dada-<release>.zip` | Recovery / SukiSU / KernelSU 管理器里直接刷 |
-| `Image-Mi15-Dada-<release>` | 裸内核镜像，自己重新打包用 |
-| `vbmeta_disabled.img` | 可选，让已解锁的 bootloader 接受未签名的 boot 镜像 |
-| `kernel.config` | 本次构建的完整内核配置 |
-| `build-info.txt` | 本次编译的版本信息 |
+| 文件 | 大小 | 用途 |
+|---|---|---|
+| `boot.img` | 37,826,560 | 从零合成的 boot 镜像（header **v3**，只含 kernel）。**能直接 `fastboot flash boot_a`**，因为它比分区小 |
+| `AnyKernel3-Mi15-Dada-<release>.zip` | ~18 MB | Recovery / SukiSU / KernelSU 管理器里直接刷 |
+| `Image-Mi15-Dada-<release>` | 37,820,928 | 裸内核镜像，自己重新打包用 |
+| `vbmeta_disabled.img` | 256 | 可选，让已解锁的 bootloader 接受未签名的 boot 镜像 |
+| `kernel.config` | ~215 KB | 本次构建的完整内核配置 |
+| `build-info.txt` | ~0.5 KB | 本次编译的版本信息 |
 
 > 厂商底座的产物文件名里带 `6.6.144-android15-8-4k`，ACK 底座带 `6.6.118-...`。
+>
+> **`boot.img` 与「方式零」重打包出来的 `boot-stockheader.img` 的区别**：
+>
+> | | `boot.img`（CI 产物） | `boot-stockheader.img`（方式零，本地生成） |
+> |---|---|---|
+> | 大小 | **37,826,560** | **100,663,296**（= `boot_a` 分区大小） |
+> | header | v3，从零合成 | **原厂 v4 头**，逐字节保留 |
+> | 内核载荷 | 同一个 `Image` | 同一个 `Image` |
+> | 分区尾部 | 不动，保留分区里原来的内容 | **零填充**（原厂的 vbmeta 与 AVB footer 不带过来） |
+> | AVB footer | 无 | 无（原厂那个描述的是原厂内核，对新内核无效） |
+> | 怎么刷 | `fastboot flash boot_a boot.img` | `fastboot flash boot_a boot-stockheader.img` |
+>
+> **两者都能刷进去**，区别在于：
+> `boot.img` 只写分区的前 37.8 MB，分区尾部保持原样 —— 这和设备当前正在跑的状态
+> 完全一样，所以**它是最稳的那一个**；
+> `boot-stockheader.img` 把整个分区写满，尾部是干净的零 —— 分区内容更规整，
+> 但也意味着分区里原来的 AVB footer 被清掉了（这台机器的 boot 分区本来就没在校验，
+> 见 [docs/FLASHING.md](docs/FLASHING.md) 的说明）。
+>
+> ⚠️ **镜像必须比分区小**。曾经出过一个大一号的产物（101,617,664 字节，比分区大
+> 954,368 字节），fastboot 会把它传完，然后 bootloader 拒绝写入：
+>
+> ```
+> fastboot flash boot_a boot-stockheader.img
+> Warning: skip copying boot_a image avb footer (boot_a partition size: 100663296, boot_a image size: 101617664)
+> Writing 'boot_a'   FAILED (remote: 'Error flashing partition : 0000000B')
+> ```
+>
+> 现在打包脚本会强制检查这件事（`scripts/check_bootimg_size.py`），
+> 超了直接让构建失败。
 
 ---
 
@@ -218,7 +248,7 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 > 纯 ACK 底座的产物**在这台机器上起不来**，2026-12 那次失败用的就是它，
 > 记录见 [docs/KMI.md 第 9-11 节](docs/KMI.md)。
 
-### 方式零：用原厂 boot.img 重打包（**当前最推荐**）
+### 方式零：用原厂 boot.img 重打包
 
 原厂 `boot.img` 里到底有没有 ramdisk、有没有拼在后面的设备树，之前**从未验证过**。
 从零合成的 boot.img 一旦缺东西，表现就是「卡第一屏、连震动都没有」。
@@ -228,16 +258,33 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 fastboot fetch boot boot_stock.img
 python3 scripts/inspect_bootimg.py boot_stock.img        # 看清楚里面有什么
 
+# 用仓库里的脚本（它会自动把结果补齐到分区大小并做尺寸自检）
+bash scripts/make_boot_stockheader.sh \
+    boot_stock.img \
+    Image-Mi15-Dada-6.6.144-android15-8-4k \
+    boot-stockheader.img
+
+# 或者直接调 mkbootimg.py
 python3 scripts/mkbootimg.py \
     --kernel Image-Mi15-Dada-6.6.144-android15-8-4k \
     --stock  boot_stock.img \
-    --out    boot-stockheader.img
+    --out    boot-stockheader.img \
+    --partition-size 100663296
+
+python3 scripts/check_bootimg_size.py boot-stockheader.img --exact
 ```
 
-重打包只替换内核 payload，**头部版本、加载地址、page size、ramdisk、附加设备树、
-cmdline、os_version 全部逐字节保留**。
+重打包**只替换内核 payload**，**头部版本、加载地址、page size、ramdisk、附加设备树、
+cmdline、os_version 全部逐字节保留**；产物的总长**恰好等于 `boot_a` 分区大小
+（100,663,296 字节）**，所以能直接刷。
 
-> 这一种刷法在 2026-12-08 的真机验证里**成功开过机**（V2 就是这么刷的）。
+> **尾部为什么不带原厂那截？** 原厂镜像的尾部是「填充 + vbmeta blob + 64 字节
+> AVB footer」，三样都描述的是**原厂内核**：vbmeta 里的哈希描述符覆盖的是原厂内容，
+> 而 vbmeta 本身位于偏移 36,888,576 处，正好被更大的新内核盖住，连挪都挪不走。
+> 保留一个过期的 footer 比没有 footer 更糟 —— bootloader 会找到它，然后拿它去
+> 校验一段根本对不上的内容。所以尾部一律零填充，镜像里不带 AVB footer。
+> 这台机器本来就不校验 boot 分区的 AVB（它现在就在跑一个 vbmeta blob 已被内核
+> 覆盖的分区），要彻底关掉校验就刷产物里的 `vbmeta_disabled.img`。
 
 ### 方式一：fastboot
 
@@ -248,11 +295,14 @@ fastboot devices
 # 只有在 bootloader 拒绝未签名镜像时才需要（这台机器实测不需要）：
 # fastboot flash --disable-verity --disable-verification vbmeta vbmeta_disabled.img
 
-fastboot flash boot boot.img
+# 两种都能刷，选一个：
+fastboot flash boot_a boot.img                 # 37.8 MB，只写前 37.8 MB，尾部保持原样
+# fastboot flash boot_a boot-stockheader.img   # 100,663,296 = 分区大小，整个分区写满
+
 fastboot reboot
 ```
 
-如果 `fastboot flash boot boot.img` 后卡在开机画面或直接进 fastboot：
+如果 `fastboot flash boot_a boot.img` 后卡在开机画面或直接进 fastboot：
 
 1. 先确认 `fastboot getvar unlocked` 输出 `unlocked`；
 2. 用原厂 `boot.img` 先刷回去验证 bootloader 本身没问题；

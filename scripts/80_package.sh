@@ -16,10 +16,21 @@
 # does not boot.
 #
 # When a stock boot image is available (STOCK_BOOT=/path/to/stock_boot.img)
-# the packaging repacks it instead: the stock image is kept byte for byte and
+# the packaging repacks it instead: the stock header is kept byte for byte and
 # only the kernel payload is replaced.  That is the safe way to produce a
 # bootable image, and scripts/inspect_bootimg.py shows what the stock image
 # actually contains.
+#
+# Either way the boot image has to FIT into the boot partition.  An image that
+# is larger is transferred by fastboot and then refused by the bootloader:
+#
+#   fastboot flash boot_a boot.img
+#   Warning: skip copying boot_a image avb footer (boot_a partition size:
+#             100663296, boot_a image size: 101617664)
+#   Writing 'boot_a'   FAILED (remote: 'Error flashing partition : 0000000B')
+#
+# So every boot image that leaves this script is checked against the size of
+# the boot partition, and the build fails when it does not fit.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,6 +52,11 @@ BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-3}"
 # Optional: the stock boot image of the device.  When it is given, the boot
 # image is produced by replacing the kernel inside the stock image.
 STOCK_BOOT="${STOCK_BOOT:-}"
+# The size of the boot_a partition of the Xiaomi 15 (dada).  The stock
+# boot_a.img was pulled off that partition, so its file size is exactly this
+# number - the file size of the stock image and the size of the partition are
+# the same fact, not an assumption.
+BOOT_PARTITION_SIZE="${BOOT_PARTITION_SIZE:-100663296}"
 
 require_file "${IMAGE}" "the kernel image"
 mkdir -p "${OUTDIR}"
@@ -146,7 +162,19 @@ PY
 	if [ -f "${OUTDIR}/vbmeta_disabled.img" ]; then
 		log "vbmeta: ${OUTDIR}/vbmeta_disabled.img"
 	fi
+
+	# The boot image has to fit into the boot partition.  An image that is
+	# larger is transferred by fastboot and then refused by the bootloader,
+	# so this is a hard error, not a warning.
+	python3 "${HERE}/check_bootimg_size.py" "${OUTDIR}/boot.img" \
+		--partition-size "${BOOT_PARTITION_SIZE}" \
+		|| die "the boot image does not fit into the boot partition (see above)"
 fi
+
+# The repack path of mkbootimg.py needs a stock boot image, which the CI does
+# not have.  The self test covers it with a synthetic one, so a regression
+# there cannot reach the device unnoticed.
+bash "${HERE}/selftest_bootimg.sh" || die "the boot image self tests failed"
 
 # --------------------------------------------------------------- AnyKernel3
 if has anykernel; then

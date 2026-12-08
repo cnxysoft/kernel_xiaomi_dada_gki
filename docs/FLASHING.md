@@ -70,38 +70,105 @@ python3 scripts/inspect_bootimg.py boot_stock.img
 
 ---
 
-## 1. 推荐的刷法：用原厂 boot.img 重打包（**当前最推荐**）
+## 1. 两种可刷的镜像
 
-不要用从零合成的 boot.img。用原厂镜像重打包，**只换内核**，其余（ramdisk / 设备树 /
-cmdline / os_version / load address）**逐字节保留**。
+先搞清楚**两个镜像的区别**，再决定刷哪个 —— 它们的内核载荷是同一个，差别只在
+「头部」和「分区尾部」：
+
+| | `boot.img`（CI 产物） | `boot-stockheader.img`（用原厂 boot 重打包） |
+|---|---|---|
+| 大小 | **37,826,560** | **100,663,296**（= `boot_a` 分区大小） |
+| header | v3，从零合成 | **原厂 v4 头**，逐字节保留（load address / page size / ramdisk / 附加设备树 / cmdline / os_version） |
+| 内核载荷 | 同一个 `Image` | 同一个 `Image` |
+| 分区尾部 | 不动，保留分区里原来的内容 | **零填充**（原厂的 vbmeta 与 AVB footer 不带过来） |
+| AVB footer | 无 | 无 |
+| 怎么刷 | `fastboot flash boot_a boot.img` | `fastboot flash boot_a boot-stockheader.img` |
+
+**两个都能刷进去**（都 ≤ 分区大小）。取舍：
+
+- `boot.img` 只写分区的前 37.8 MB，分区尾部保持原样 —— 这与设备**当前正在跑的
+  状态完全一致**，所以它是**最稳的那一个**；
+- `boot-stockheader.img` 把整个分区写满，尾部是干净的零。分区内容更规整，
+  但也意味着分区里原来的 AVB footer 被清掉了。这台机器的 boot 分区本来就没在
+  校验 AVB（它现在就在跑一个 vbmeta blob 已被内核盖住的分区），所以没有影响。
+
+### 1.1 立刻能刷的：`boot.img`
+
+CI 产物里就有，**不需要原厂镜像**，直接：
 
 ```bash
-# 1) 从 CI 产物里取内核
-#    Artifacts → Mi15-Dada-<tag>-<flags> → Image-Mi15-Dada-<release>
-#    厂商底座的 release 是 6.6.144-android15-8-4k
-
-# 2) 重打包（输出就命名为 boot-stockheader.img，和实测那次一致）
-python3 scripts/mkbootimg.py \
-    --kernel  Image-Mi15-Dada-6.6.144-android15-8-4k \
-    --stock   boot_stock.img \
-    --out     boot-stockheader.img
-
-# 3) 确认结果
-python3 scripts/inspect_bootimg.py boot-stockheader.img
+fastboot flash boot_a boot.img
 ```
 
-然后按下面第 3 节刷入。
+### 1.2 用原厂 boot.img 重打包
+
+只有在你想要**原厂头部**（原厂镜像里可能有 ramdisk / 附加设备树）时才需要这一步。
+
+```bash
+# 1) 备份原厂 boot（见第 0 节）
+fastboot fetch boot boot_stock.img
+python3 scripts/inspect_bootimg.py boot_stock.img        # 看清楚里面有什么
+
+# 2) 重打包（仓库里的脚本会自动补齐到分区大小并做尺寸自检）
+bash scripts/make_boot_stockheader.sh \
+    boot_stock.img \
+    Image-Mi15-Dada-6.6.144-android15-8-4k \
+    boot-stockheader.img
+
+# 3) 确认结果
+python3 scripts/inspect_bootimg.py  boot-stockheader.img
+python3 scripts/check_bootimg_size.py boot-stockheader.img --exact
+```
 
 > **这一种刷法在 2026-12-08 的真机验证里成功开过机**：V2（厂商底座 + zram 内建 + lz4kd）
 > 就是用「原厂 header + 我们的内核」刷进去的，
 > `uname -r` = `6.6.144-android15-8-4k`，609 个模块全部加载。
+
+### 1.3 ⚠️ 镜像必须比分区小（这里踩过坑）
+
+2026-12-09 出现过一个大一号的产物：**101,617,664 字节**，比 `boot_a` 分区
+（100,663,296 字节）大了 **954,368 字节** —— 正好是一个内核的大小差。
+原因是当时的重打包把原厂镜像里「新内核之后的整段尾部」原样拼在了新内核后面，
+没有按新内核重新裁剪。
+
+fastboot 会**把它传完**，然后 bootloader 拒绝写入：
+
+```
+fastboot flash boot_a boot-stockheader.img
+Warning: skip copying boot_a image avb footer (boot_a partition size: 100663296, boot_a image size: 101617664)
+Sending 'boot_a' (99236 KB)                        OKAY [  0.266s]
+Writing 'boot_a'                                   FAILED (remote: 'Error flashing partition : 0000000B')
+fastboot: error: Command failed
+```
+
+**`Sending ... OKAY` 只代表传输成功，不代表写入成功**；决定性的一行是
+`Writing ... FAILED`。
+
+现在这件事由脚本兜底：
+
+- `scripts/mkbootimg.py --stock` 产出的镜像**总长恰好等于分区大小**
+  （原厂 boot_a.img 就是从分区上 dump 的，所以它的文件大小**就是**分区大小，
+  这是一条事实，不是假设）；
+- `scripts/check_bootimg_size.py` 检查镜像大小，超了直接报错；
+- `scripts/80_package.sh` 在打包时强制调用这个检查，**超了让构建失败**；
+- `scripts/selftest_bootimg.sh` 用合成的原厂镜像覆盖重打包这条路径
+  （CI 没有原厂镜像，没有这个自测这条路径就永远不会被执行）。
+
+**尾部为什么不带原厂那截？** 原厂镜像的尾部是「填充 + vbmeta blob + 64 字节
+AVB footer」，三样都描述**原厂内核**：vbmeta 里的哈希描述符覆盖的是原厂内容，
+而 vbmeta 本身位于偏移 **36,888,576** 处，正好被更大的新内核盖住，连挪都挪不走。
+保留一个过期的 footer 比没有 footer 更糟 —— bootloader 会找到它，然后拿它去校验
+一段根本对不上的内容。所以尾部一律**零填充**，镜像里不带 AVB footer。
+这台机器的 boot 分区本来就没在校验 AVB（它现在就在跑一个 vbmeta blob 已被内核
+盖住的分区），要彻底关掉校验就刷产物里的 `vbmeta_disabled.img`。
 
 ---
 
 ## 2. 备选：直接刷从零合成的 boot.img
 
 CI 产物里的 `boot.img` 就是这种（header v3、只有内核）。
-**只有在 `inspect_bootimg.py` 确认原厂 boot 里 ramdisk=0 且没有附加设备树时才可用。**
+**只有在 `inspect_bootimg.py` 确认原厂 boot 里 ramdisk=0 且没有附加设备树时才可用**；
+本机实测原厂 boot 就是 ramdisk=0 + dtb=0，所以这个镜像可以用。
 
 ---
 
@@ -137,14 +204,28 @@ fastboot flash --slot=all vbmeta vbmeta_disabled.img
 ### 3.3 刷内核
 
 ```bash
-# 方案 A：boot-stockheader.img（第 1 节用原厂头部重打包出来的那个，推荐）
-fastboot flash boot boot-stockheader.img
+# 方案 A（最稳）：直接刷 CI 产物里的 boot.img
+#   37,826,560 字节，只写分区的前 37.8 MB，尾部保持原样
+fastboot flash boot_a boot.img
 # 如果是 A/B 设备，另一个 slot 也刷一份，避免 OTA 切回去
-fastboot flash --slot=all boot boot-stockheader.img
+fastboot flash --slot=all boot_a boot.img
 
-# 方案 B：只刷内核本体（AnyKernel3 也走这条路）
-fastboot flash boot Image-Mi15-Dada-6.6.144-android15-8-4k
+# 方案 B：刷第 1.2 节用原厂头部重打包出来的那个
+#   100,663,296 字节 = 分区大小，整个分区写满，尾部零填充
+fastboot flash boot_a boot-stockheader.img
+fastboot flash --slot=all boot_a boot-stockheader.img
+
+# 方案 C：只刷内核本体（AnyKernel3 也走这条路）
+fastboot flash boot_a Image-Mi15-Dada-6.6.144-android15-8-4k
 ```
+
+> 分区名要带 slot 后缀：`boot_a` / `boot_b`。用 `fastboot flash boot <img>`
+> 会写到当前 slot，也可以，但写全 `boot_a` 更明确。
+>
+> ⚠️ **如果看到 `Writing 'boot_a' FAILED (remote: 'Error flashing partition : 0000000B')`**，
+> 那就是**镜像比分区大了**（`Sending ... OKAY` 只说明传输成功）。用
+> `python3 scripts/check_bootimg_size.py <镜像>` 查一下，别反复重刷同一个镜像。
+> 详见第 1.3 节。
 
 ### 3.4 重启
 

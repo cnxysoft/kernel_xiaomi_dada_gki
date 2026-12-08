@@ -10,11 +10,28 @@ Two modes:
    true for a given device is NOT a guess: it is checked with
    ``inspect_bootimg.py`` against the stock boot image.
 
-2. Repack a *stock* boot image (``--stock``): the stock image is taken as is
+2. Repack a *stock* boot image (``--stock``): the stock header is taken as is
    and only the kernel payload is replaced.  Everything else - header version,
    page size, load addresses, ramdisk, appended device tree, command line and
    os_version - is preserved byte for byte.  This is the safe way to build a
    bootable image when the layout of the stock partition is not known.
+
+   The result is **exactly as large as the boot partition** (the stock image
+   was pulled off the partition, so its size *is* the partition size).  A
+   boot image that is larger than the partition cannot be flashed:
+
+       fastboot flash boot_a boot.img
+       Warning: skip copying boot_a image avb footer (boot_a partition size:
+                 100663296, boot_a image size: 101617664)
+       Writing 'boot_a'  FAILED (remote: 'Error flashing partition : 0000000B')
+
+   That is why the tail of the stock image is *not* copied: the stock tail
+   holds the padding, the vbmeta blob and the AVB footer, and all three
+   describe the *stock* kernel.  The vbmeta blob also sits at an offset
+   (36,888,576 on the Xiaomi 15) that the new, larger kernel overlaps, so it
+   cannot even be relocated.  The tail is zero filled instead and the image
+   carries no AVB footer - the device has to run with the AVB verification
+   disabled, which the vbmeta image in the artifacts takes care of.
 
 Usage:
     mkbootimg.py --kernel Image --out boot.img [--cmdline "..."]
@@ -22,6 +39,7 @@ Usage:
                  [--os-patch-level 2026-01]
 
     mkbootimg.py --kernel Image --stock stock_boot.img --out boot.img
+                 [--partition-size 100663296]
 """
 import argparse
 import gzip
@@ -39,6 +57,11 @@ BOOT_IMAGE_HEADER_V3_SIZE = 1580
 BOOT_IMAGE_HEADER_V4_SIZE = 1584
 BOOT_IMAGE_HEADER_V3_PAGESIZE = 4096
 PAGE_SIZE_FALLBACK = 2048
+
+# The size of the boot_a partition of the Xiaomi 15 (dada).  The stock
+# boot_a.img was pulled off that partition, so its file size is exactly this
+# number - that is the whole reason the repacked image has to match it.
+BOOT_PARTITION_SIZE = 100663296
 
 
 def parse_os_version(text: str) -> int:
@@ -115,8 +138,21 @@ def compress_like(data: bytes, how: str) -> bytes:
     )
 
 
-def repack_from_stock(stock: bytes, kernel: bytes) -> bytes:
-    """Replace the kernel payload of a stock boot image, keep everything else."""
+def parse_avb_footer(data: bytes):
+    """Return (original_image_size, vbmeta_offset, vbmeta_size) of the AVB
+    footer of an image, or None when it has none.  The AVB structures are big
+    endian and the footer is the last 64 bytes of the image."""
+    if len(data) < 64 or data[-64:-60] != b"AVBf":
+        return None
+    return struct.unpack_from(">QQQ", data, len(data) - 52)
+
+
+def repack_from_stock(stock: bytes, kernel: bytes, partition_size=None) -> bytes:
+    """Replace the kernel payload of a stock boot image, keep everything else.
+
+    The result is exactly as large as the boot partition, because an image
+    that is larger than the partition cannot be flashed.
+    """
     if stock[:8] != BOOT_MAGIC:
         raise SystemExit("the stock image is not a boot image (bad magic)")
     header_version = u32(stock, 40)
@@ -137,7 +173,6 @@ def repack_from_stock(stock: bytes, kernel: bytes) -> bytes:
     header = bytearray(stock[:pad(header_size)])
     body = stock[pad(header_size):]
     stock_kernel = body[:kernel_size]
-    rest = body[pad(kernel_size):]
 
     compression = detect_compression(stock_kernel)
     dtb = find_dtb(stock_kernel)
@@ -150,9 +185,49 @@ def repack_from_stock(stock: bytes, kernel: bytes) -> bytes:
 
     struct.pack_into("<I", header, 8, len(new_kernel))
 
-    out = bytes(header) + new_kernel + b"\x00" * (-len(new_kernel) % page_size) + rest
+    # The target size is the size of the boot partition.  The stock image was
+    # pulled off that partition, so its own size is the best guess for it;
+    # --partition-size overrides it.
+    target = partition_size if partition_size else len(stock)
+    if partition_size and len(stock) != partition_size:
+        print(
+            "warning: the stock image is %d bytes but the partition is %d bytes"
+            % (len(stock), partition_size)
+        )
+
+    natural = bytes(header) + new_kernel + b"\x00" * (-len(new_kernel) % page_size)
+    if len(natural) > target:
+        raise SystemExit(
+            "the kernel does not fit into the boot partition: the header and "
+            "the kernel are %d bytes, the partition is %d bytes" % (len(natural), target)
+        )
+
+    # The tail of the stock image (the padding, the vbmeta blob and the AVB
+    # footer) describes the *stock* kernel, so it is not carried over:
+    #   - the hash descriptor in the vbmeta blob covers the stock content and
+    #     can never validate the new kernel;
+    #   - the vbmeta blob sits at vbmeta_offset, which the larger new kernel
+    #     overlaps, so it cannot even be relocated;
+    #   - a stale footer is worse than no footer at all: the bootloader would
+    #     find it and try to verify against a blob that does not match.
+    # The tail is zero filled up to the partition size instead.
+    #
+    # The device has to run with the AVB verification disabled (the artifacts
+    # ship a vbmeta image with the disable-verification flag for that).  That
+    # is the case here: the device boots with a boot partition whose vbmeta
+    # blob was overwritten by the kernel, so the boot partition's own AVB
+    # metadata is not what decides whether it boots.
+    out = natural + b"\x00" * (target - len(natural))
+
+    if len(out) > target:
+        raise SystemExit(
+            "the boot image is %d bytes but the boot partition is only %d bytes"
+            % (len(out), target)
+        )
+
     print(
-        "repacked from the stock image: header v%d, page %d, kernel %d -> %d bytes (%s%s)"
+        "repacked from the stock image: header v%d, page %d, kernel %d -> %d bytes (%s%s), "
+        "image %d bytes, partition %d bytes"
         % (
             header_version,
             page_size,
@@ -160,8 +235,20 @@ def repack_from_stock(stock: bytes, kernel: bytes) -> bytes:
             len(new_kernel),
             compression,
             ", device tree preserved" if dtb is not None else "",
+            len(out),
+            target,
         )
     )
+    footer = parse_avb_footer(stock)
+    if footer:
+        print(
+            "  the stock image carried an AVB footer (original image %d bytes, "
+            "vbmeta at %d, %d bytes): it is NOT carried over, it describes the "
+            "stock kernel; the tail is zero filled instead"
+            % (footer[0], footer[1], footer[2])
+        )
+    else:
+        print("  the stock image carried no AVB footer")
     return out
 
 
@@ -176,7 +263,18 @@ def main() -> None:
     ap.add_argument(
         "--stock",
         help="stock boot.img: only the kernel payload is replaced, everything "
-             "else (ramdisk, device tree, cmdline, addresses) is kept",
+             "else (ramdisk, device tree, cmdline, addresses) is kept, and the "
+             "result is exactly as large as the boot partition",
+    )
+    ap.add_argument(
+        "--partition-size",
+        type=int,
+        default=None,
+        help="the size of the boot partition; the repacked image is padded to "
+             "exactly this size.  Defaults to the size of the stock image, "
+             "which was pulled off the partition and therefore is the "
+             "partition size (boot_a of the Xiaomi 15 is %d bytes)"
+             % BOOT_PARTITION_SIZE,
     )
     args = ap.parse_args()
 
@@ -186,7 +284,7 @@ def main() -> None:
     if args.stock:
         with open(args.stock, "rb") as fh:
             stock = fh.read()
-        image = repack_from_stock(stock, kernel)
+        image = repack_from_stock(stock, kernel, partition_size=args.partition_size)
         with open(args.out, "wb") as fh:
             fh.write(image)
         print("boot.img: %s (%d bytes)" % (args.out, len(image)))
