@@ -4,6 +4,8 @@
 #   0001  skip the symbol CRC comparison for OEM modules
 #   0002  zstd: runtime tunable compression level, negative levels supported
 #   0003  WSF anti-downgrade lock (optional, controlled by USE_WSF)
+#   0004  memfd ashmem compatibility shim (only needed when the ACK tree
+#         dropped it, i.e. from 6.6.139 on)
 #
 # Every patch is dry-run first, so a patch that does not apply is a hard
 # error instead of a half patched tree.
@@ -28,6 +30,14 @@ for p in "${PATCH_DIR}"/0*.patch; do
 			continue
 		fi
 		;;
+	0004-*)
+		# The ACK tree carried the shim up to 6.6.118 and dropped it
+		# afterwards.  Only add it when the tree does not have it yet.
+		if [ -f "${KDIR}/mm/memfd-ashmem-shim.c" ]; then
+			log "skipping ${base} (the tree already has the ashmem shim)"
+			continue
+		fi
+		;;
 	esac
 	log "applying ${base}"
 	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${p}" >/dev/null \
@@ -48,5 +58,12 @@ if [ "${USE_WSF}" = "true" ]; then
 	[ -f "${KDIR}/drivers/misc/wsf_antidowngrade.c" ] \
 		|| die "0003 did not add drivers/misc/wsf_antidowngrade.c"
 fi
+# The ashmem shim has to be there in every case: the stock kernel of the
+# device has it and the Android V runtime needs it.
+if [ ! -f "${KDIR}/mm/memfd-ashmem-shim.c" ]; then
+	die "the memfd ashmem compatibility shim is missing from the tree"
+fi
+grep -q 'memfd_ashmem_shim_ioctl' "${KDIR}/mm/shmem.c" \
+	|| die "the ashmem shim is not hooked into shmem_file_operations"
 
 log "local patches applied"
