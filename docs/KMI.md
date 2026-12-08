@@ -242,9 +242,11 @@ A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是�
 
 | 结论 | 状态 | 依据 |
 |---|---|---|
-| **主因：底座缺少厂商私有实现，原厂模块大量加载失败** | ✅ **已量化确认** | 用 `scripts/check_module_loadability.py` 做了完整分析（395 个原厂 `.ko`、4454 个导入符号）：**只有 160/395 个模块能在我们的 ACK 内核上加载，235 个因为缺符号被拒**。被拒的里面就有 **`msm_drm.ko`（显示）**、**`xiaomi_touch.ko`（触摸）**、**`qcom-hv-haptics.ko` / `swr_haptics_dlkm.ko`（震动）**、`cnss2.ko` / `icnss2.ko`（WiFi）、`adsp_loader_dlkm.ko`（音频）、`pci-msm-drv.ko`、`frpc-adsprpc.ko`。⇒ **显示/触摸/震动/WiFi 全部起不来 → 卡第一屏、无震动；系统起不来 → 反复重启。两个症状同一个原因。** |
+| ~~**主因：底座缺少厂商私有实现，原厂模块大量加载失败**~~ | ❌ **结论已更正（见第 8 节）** | 用 `scripts/check_module_loadability.py` 量到「我们的 ACK 内核只有 160/395 个原厂模块能加载」，**看起来**是铁证。但把**原厂内核自己**放进同一套分析（从原厂 `boot.img` 的裸 Image 里提取 kallsyms 符号名），结果是 **160/395 —— 和我们一模一样**，而原厂设备开机一切正常。⇒ **缺符号不是开机失败的原因，这 235 个模块在原厂设备上同样加载不了。** |
+| **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ✅ **已排除** | 用户提供了原厂 `boot_a.img`，`scripts/inspect_bootimg.py` 解析结果：**header v4、page size 4096、ramdisk size = 0、dtb size = 0、signature size = 0、kernel 是未压缩的 raw Image、无附加 DTB**。⇒ **原厂 boot 分区确实只有内核**，我们「从零合成一个只有内核的 boot.img」的做法是对的（差别只在 header v3 vs v4）。这条次因彻底排除 |
 | **底座换成厂商树后，厂商实现才在** | ✅ 已确认（源码级） | 厂商树里**有**高通实现源码：`kernel/trace/ipc_logging.c`（`ipc_log_string` / `ipc_log_context_create` / `ipc_log_context_destroy` 都是 `EXPORT_SYMBOL`）、`drivers/soc/qcom/altmode-glink.c`、`llcc-qcom.c`、`smem.c`（`qcom_smem_get`）、`qcom_glink_ssr.c` …；ACK 官方树里逐个 grep 都是 `NOT-IN-ACK`。**注意**：这些驱动在厂商树里是 `tristate`，编进内核还是编成模块取决于配置（厂商 `gki_defconfig` 里 `CONFIG_IPC_LOGGING` / `CONFIG_QCOM_SMEM` 并没有显式打开），所以「符号最终由谁提供」要看编译结果 —— 仓库里的 `scripts/72_check_vendor_symbols.sh` 会把导出表和 1844 个 OEM 符号做数量对比，报告写进产物 `vendor-symbol-report.txt` |
-| **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ⚠️ **次因嫌疑，未排除** | 之前的 `boot.img` 是**从零合成**的（header v3、只有内核），从未核对过原厂 boot 分区里到底有没有 ramdisk / 附加设备树。本仓库现在提供 `mkbootimg.py --stock`（原厂镜像逐字节保留、只换内核 payload）和 `inspect_bootimg.py`（读原厂镜像），但**还没有原厂 boot.img 可验证** |
+| **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ✅ **已排除（见上）** | 原厂 `boot_a.img` = header v4 / page 4096 / **ramdisk 0 / dtb 0 / signature 0** / raw kernel / 无附加 DTB ⇒ boot 分区只有内核，我们从零合成的做法正确 |
+| 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ **现在的首要嫌疑** | 代际 / vermagic / CRC / 签名 / 打包 / 符号缺口**全部排除**之后，剩下的差异只有两类：① 我们自己加的补丁与配置；② 我们和原厂内核的**配置差异**（原厂 `+pgo +bolt +lto +mlgo`，而我们 `LTO_NONE`；原厂 zram 是**模块**（`/system_dlkm` 里有 `zram.ko` + `zsmalloc.ko`），我们把 zram **编进内核**）。⇒ 下一步是**逐项二分**，不是继续查符号 |
 | 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ 嫌疑已降低 | CI 里 `use_*` 全关的纯 ACK 6.6.118 构建（run 47951999163）能编出来；但它同样缺厂商符号，所以**编译成功 ≠ 能开机**，这条证据不足以把补丁摘干净 |
 | **E. SELinux 强制模式** | ⚠️ 次因嫌疑 | 能开机的那个内核 `gki_defconfig` 里带着 `CONFIG_SECURITY_SELINUX_DEVELOP=y`（**开机阶段先 permissive，之后才 enforce**），并在注释里写明「keep SELinux in permissive/develop mode after boot」。纯 ACK 树默认是 enforce。开机阶段 SELinux 处于 enforce 时，`vendor_dlkm` 里那些模块可能被策略拒绝加载 → 显示/震动模块起不来 → 同样是「卡第一屏无震动」。厂商底座自带这个设置，ACK 底座没有 |
 
@@ -412,6 +414,87 @@ MISSING  qcom_smem_get
 ⇒ **下一轮的正确做法**：把 `/system_dlkm/lib/modules` 拉下来，
 和产物里的 `Module.symvers` 一起跑一次 `check_module_loadability.py`，
 就能一次算准「还差哪些符号、由哪个模块提供」。
+
+---
+
+# 8. 结论更正（2026-12-08，用户提供原厂 boot.img 与 system_dlkm 之后）
+
+## 8.1 新拿到的两份数据
+
+| 文件 | 是什么 |
+|---|---|
+| `E:\MyDoc\Downloads\boot_a.img` | 设备上**原厂**的 `boot_a` 分区镜像（96 MB） |
+| `E:\MyDoc\Downloads\6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k.tar` | 设备的 **`/system_dlkm/lib/modules`**（原厂 GKI 模块，96 个 `.ko` + `modules.dep` 等） |
+
+## 8.2 更正一：打包方式 —— **已排除**
+
+`scripts/inspect_bootimg.py` 解析原厂 `boot_a.img`：
+
+```
+header version     : 4          page size   : 4096
+kernel size        : 36866560   ramdisk size: 0
+dtb size (header)  : 0          signature size: 0
+compression        : raw        appended DTB: no
+os version         : 0x00000000 cmdline     : (空)
+stock release      : Linux version 6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k
+                     (kleaf@build-host) (Android (11368308, +pgo, +bolt, +lto, +mlgo,
+                     based on r510928) clang version 18.0.0) #1 SMP PREEMPT Thu Aug 27 01:49:35 UTC 2026
+```
+
+⇒ **原厂 boot 分区确实只有内核**（无 ramdisk、无附加 DTB、raw 未压缩）。
+我们「从零合成一个只有内核的 boot.img」的做法是对的（唯一差别是 header v3 vs v4）。
+**这条次因彻底排除。**
+
+## 8.3 更正二：缺符号 —— **不是根因**
+
+从原厂 `boot_a.img` 的裸 Image 里把 **kallsyms 的符号名**抽出来
+（kallsyms 的名字表不压缩，`strings` 就能拿到），得到**原厂内核自己的符号集**，
+再用同一套 `check_module_loadability.py` 跑一遍：
+
+| 模块集 | 原厂内核 | 我们的 ACK 6.6.118 | 我们的厂商底座 6.6.144 |
+|---|---|---|---|
+| OEM vendor 模块（395） | **160 可加载 / 235 拒** | **160 / 235** | 214 / 181 |
+| GKI `/system_dlkm` 模块（96） | 95 可加载 / 1 拒 | **96 / 0** | 96 / 0 |
+
+⇒ **原厂内核同样有 235 个 OEM 模块加载不了，而原厂设备开机一切正常。**
+⇒ **我们的内核在「模块可加载性」这一项上与原厂内核是等价的**（甚至 GKI 模块那 1 个差别也是我们更宽松）。
+⇒ **「缺 1844 个符号 ⇒ 显示/触摸/震动加载不了 ⇒ 卡第一屏」这条推理不成立。**
+
+同时纠正两处早先的误判：
+
+- 之前「3aTup0k 的树带厂商实现，所以底座才是根因」——**不对**：
+  原厂内核里 `ipc_log_*`、`cdev_tevent_*`、`walt_*`、`qmi_*`、`cmd_db_*`、`crm_*`、
+  `mhi_*`、`qmp_*`、`qcom_scm_*`、`drm_dp_mst_*`、`hdcp1_*`、`synx_*` **一个都没有**
+  （原厂符号表里这些前缀的命中数全是 0）。
+  厂商树确实有其中一部分的源码，但**原厂内核自己也没开**，所以那不是差异项。
+- 因此 `config/vendor.config` 里**默认不再打开**那些平台驱动
+  （移到 `config/vendor-platform.config`，由 CI 的 `vendor_platform_drivers` 开关控制），
+  默认的厂商底座构建 = **忠实复刻那个已知能开机的内核**。
+
+## 8.4 现在还剩什么（已排除 vs 待查）
+
+| 假设 | 状态 | 依据 |
+|---|---|---|
+| 内核代际不匹配 | ✅ 排除 | `uname -r` 与基线一致 |
+| vermagic 不匹配 | ✅ 排除 | 395/395 模块都有 `__versions` → `same_magic()` 跳过 release 串；实测被拒 0 个 |
+| 符号 CRC 不一致 | ✅ 排除 | `patches/0001` 跳过 `check_version()` |
+| 模块签名 / AVB | ✅ 排除 | `CONFIG_MODULE_SIG_PROTECT=n` 时不拒加载；且用户之前直接刷 img 就能开机 |
+| **打包方式 / boot.img 结构** | ✅ **排除** | 原厂 `boot_a.img` = header v4 + raw kernel + ramdisk 0 + dtb 0 |
+| **缺符号** | ✅ **排除** | 原厂内核与我们的可加载数完全相同（160/395） |
+| **自研补丁破坏了启动路径** | ⚠️ **现在的首要嫌疑** | SukiSU/SUSFS/KPM/lz4kd/zstd 负等级/WSF 里有一个导致内核 panic 或 init 卡住 → 「卡第一屏」+「看门狗重启」正好是这个表现 |
+| **配置差异** | ⚠️ 嫌疑 | ① 原厂 `+pgo +bolt +lto +mlgo`，我们是 `LTO_NONE`；② 原厂 **zram 是模块**（`/system_dlkm` 里有 `zram.ko` + `zsmalloc.ko`），我们把 zram **编进内核**（`CONFIG_ZRAM=y`），设备开机时 init 仍会 modprobe `zram.ko`/`zsmalloc.ko` → 与内建符号撞车；③ 原厂 `CONFIG_MODULE_SIG_PROTECT=y`，我们是 `n`；④ 原厂 `CONFIG_SYSVIPC=y` |
+
+## 8.5 下一步：二分，而不是继续查符号
+
+1. **先刷「忠实复刻」**（CI 输入 `kernel_source=vendor`，其它开关全关，
+   `vendor_platform_drivers=false`）——它等价于 3aTup0k 那个已知能进系统的内核。
+   能开机 ⇒ 我们的流水线没问题，问题一定在自研特性里。
+2. 然后**逐项加回**：`zram` 改回模块 → `lz4kd` → `zstd` 负等级 → `SukiSU/SUSFS` → `WSF`，
+   每次只加一项，二分定位。
+3. 抓日志：能进系统就 `adb shell dmesg | grep -Ei 'Unknown symbol|version magic|disagrees'`；
+   起不来就从 ramoops 取
+   (`adb shell su -c 'cat /sys/fs/pstore/console-ramoops-0'`)。
+
 
 
 
