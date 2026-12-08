@@ -60,9 +60,16 @@ check_symbol() {
 
 log "checking the features that are built into the image"
 if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	# The vendor tree always carries a root implementation: either the
+	# KernelSU it ships with, or SukiSU-Nova that replaces it.
 	check_symbol '(^| )ksu_|kernelsu' 'KernelSU'
 else
-	check_symbol '(^| )ksu_|kernelsu' 'SukiSU'
+	# A plain ACK build (plain=true) has no root implementation at all.
+	if [ "${USE_SUKISU:-true}" = "true" ]; then
+		check_symbol '(^| )ksu_|kernelsu' 'SukiSU'
+	else
+		log "  SukiSU: not built (plain build)"
+	fi
 fi
 check_symbol 'zstd_' 'zstd'
 if [ "${USE_SUSFS:-true}" = "true" ]; then
