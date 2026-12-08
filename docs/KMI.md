@@ -495,6 +495,37 @@ stock release      : Linux version 6.6.118-android15-8-gf72a02f47f4b-abogki55167
    起不来就从 ramoops 取
    (`adb shell su -c 'cat /sys/fs/pstore/console-ramoops-0'`)。
 
+## 8.6 原厂内核的**真实配置**（从原厂 boot.img 里提取）
+
+原厂内核带了 `CONFIG_IKCONFIG_PROC=y`，所以整份 `.config` 被压缩进 Image 里
+（`IKCFG_ST` 魔数后面就是 gzip 流）。仓库里的 `scripts/extract_ikconfig.py`
+把它提取了出来（6190 个符号）。**它和我们的配置只差 56 项**，
+其中和启动直接相关的：
+
+| 选项 | 原厂 | 我们的 ACK 底座 | 厂商底座（3aTup0k） | 说明 |
+|---|---|---|---|---|
+| `CONFIG_ZRAM` | **m** | **y** | **m** | ⚠️ **原厂 zram 是模块**，设备的 `/system_dlkm` 里就有 `zram.ko` + `zsmalloc.ko`。我们把它**编进内核**，开机时 init 仍会 modprobe 设备上那份 → 符号撞车 |
+| `CONFIG_ZSMALLOC` | **m** | **y** | — | 同上 |
+| `CONFIG_ZRAM_DEF_COMP` | `lzo-rle` | `lz4kd` | — | 我们的默认值不同 |
+| `CONFIG_MODULE_SIG_PROTECT` | y | n | y | 我们更宽松，无害 |
+| `CONFIG_TRIM_UNUSED_KSYMS` | y | n | 未设置 | 原厂裁剪导出符号 + `CONFIG_UNUSED_KSYMS_WHITELIST="abi_symbollist.raw"` 白名单；我们全导出，更宽松，无害 |
+| `CONFIG_UNUSED_KSYMS_WHITELIST` | `abi_symbollist.raw` | (无) | — | 同上 |
+| `CONFIG_SYSVIPC` | y | (同) | y | 一致 |
+| `CONFIG_NUMA` | n | y | — | 原厂关了 NUMA，我们开了 |
+| `CONFIG_KSM` | n | y | — | 原厂关了 KSM |
+| `CONFIG_LOCALVERSION` | `-4k` | `-android15-8-4k` | `-4k-MaybeKernel` | vermagic 的 release 段会被跳过，无害 |
+| `CONFIG_LTO_NONE` | 原厂是 `+lto +mlgo +pgo +bolt` | y | y | 代码生成不同，一般不影响启动 |
+| `CONFIG_SECURITY_SELINUX_DEVELOP` | （原厂未开） | 未开 | **y** | 厂商底座开机阶段 permissive |
+| `CONFIG_KSU` / `CONFIG_KSU_SUSFS` / `CONFIG_KPM` / `CONFIG_WSF_*` | 无 | 有 | 厂商树自带 KSU+SUSFS | 我们的自研项 |
+
+⇒ **第一刀非常明确**：把 `zram`（和 `zsmalloc`）改回**模块**，与原厂一致。
+`lz4kd` 依赖 zram 内建，所以这一刀和 `lz4kd` 要一起考虑：
+要么 `zram` 和 lz4kd 一起做成模块，要么先不开 lz4kd。
+
+> 原厂 `.config` 没有提交进公开仓库（那是小米的私有构建配置），
+> 提取工具 `scripts/extract_ikconfig.py` 已经入库，拿到原厂 boot.img 的人可以自己跑。
+
+
 
 
 
