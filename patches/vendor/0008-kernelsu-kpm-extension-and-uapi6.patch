@@ -13,7 +13,7 @@ wholesale replacement does not link:
     undefined symbol: security_context_to_sid_with_policy
 
 So the KPM feature is ported into the tree's own root implementation
-instead.  The port has three parts:
+instead.  The port has four parts:
 
   1. the KPM implementation itself, taken from SukiSU-Nova
      (kernel/extension/kpm/) and adapted to the tree: the symbol resolver
@@ -35,16 +35,24 @@ instead.  The port has three parts:
      is KSU_IOCTL_LOOKUP_SYMBOLS plus the KSU_GET_INFO_FLAG_PREINIT
      flag; the lookup ioctl is implemented on top of the tree's symbol
      resolver, and the preinit flag stays unset because the tree has no
-     preinit runner.
+     preinit runner.  ksud compares the UAPI version for *equality*, so
+     a kernel that still reports 5 is refused outright;
+
+  4. the manager authentication: the tree only knew the official
+     KernelSU manager (package me.weishu.kernelsu and one hard coded
+     signature).  The crowned package becomes com.sukisu.ultra and
+     is_manager_apk() accepts the table of known manager signatures that
+     SukiSU-Nova uses, so the SukiSU-Nova manager is recognised.  Every
+     manager_or_root command, the KPM ioctl among them, depends on it.
 
 The legacy KSU_IOCTL_KPM ('K' 200) is kept as well, so an older manager
 finds the feature too, and the WSF anti-downgrade lock gets its unlock
 through KSU_IOCTL_WSF_UNLOCK ('K' 201), which is manager_or_root only.
 
-The KPM sources come from SukiSU-Nova/SukiSU-Nova (GPL-2.0), the rest is
-written for this tree.
+The KPM sources and the manager key table come from
+SukiSU-Nova/SukiSU-Nova (GPL-2.0), the rest is written for this tree.
 diff --git a/drivers/kernelsu/Kbuild b/drivers/kernelsu/Kbuild
-index 726621fa5..b47ed529a 100644
+index 726621fa5..63a7e194f 100644
 --- a/drivers/kernelsu/Kbuild
 +++ b/drivers/kernelsu/Kbuild
 @@ -30,6 +30,14 @@ kernelsu-objs += selinux/selinux.o
@@ -62,6 +70,18 @@ index 726621fa5..b47ed529a 100644
  kernelsu-objs += sulog/event.o
  kernelsu-objs += sulog/fd.o
  
+@@ -122,9 +130,9 @@ $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
+ 
+ KSU_IS_PR_BUILD ?= 0
+ ifeq ($(KSU_IS_PR_BUILD),0)
+-KSU_PACKAGE_NAME ?= me.weishu.kernelsu
++KSU_PACKAGE_NAME ?= com.sukisu.ultra
+ else
+-KSU_PACKAGE_NAME ?= me.weishu.kernelsu.pr
++KSU_PACKAGE_NAME ?= com.sukisu.ultra.pr
+ endif
+ KSU_EXPECTED_SIZE ?= 0x033b
+ KSU_EXPECTED_HASH ?= c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6
 diff --git a/drivers/kernelsu/Kconfig b/drivers/kernelsu/Kconfig
 index fcb0e6645..6fb349578 100644
 --- a/drivers/kernelsu/Kconfig
@@ -949,6 +969,52 @@ index 000000000..cdcd9df9d
 +
 +#endif
 \ No newline at end of file
+diff --git a/drivers/kernelsu/manager/apk_sign.c b/drivers/kernelsu/manager/apk_sign.c
+index b4f6934a6..61ab20a11 100644
+--- a/drivers/kernelsu/manager/apk_sign.c
++++ b/drivers/kernelsu/manager/apk_sign.c
+@@ -28,6 +28,23 @@ struct sdesc {
+     char ctx[];
+ };
+ 
++// The managers that may be crowned.  The table comes from SukiSU-Nova
++// (kernel/manager/apk_sign.c): a single hard coded signature would lock
++// the kernel to one manager build, and the official KernelSU manager is
++// still in use.
++static struct apk_sign_key {
++    unsigned size;
++    const char *sha256;
++} apk_sign_keys[] = {
++    { 0x35c, "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef" }, // SukiSU
++    { 0x396, "f415f4ed9435427e1fdf7f1fccd4dbc07b3d6b8751e4dbcec6f19671f427870b" }, // RKSU
++    { 0x033b, "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6" }, // KSU
++    { 0x381, "52d52d8c8bfbe53dc2b6ff1c613184e2c03013e090fe8905d8e3d5dc2658c2e4" }, // WKSU
++    { 0x375, "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588" }, // KowSU
++    { 0x3e6, "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7" }, // KSUN
++    { 384, "7e0c6d7278a3bb8e364e0fcba95afaf3666cf5ff3c245a3b63c8833bd0445cc4" }, // MKSU
++};
++
+ static struct sdesc *init_sdesc(struct crypto_shash *alg)
+ {
+     struct sdesc *sdesc;
+@@ -325,5 +342,16 @@ int get_pkg_from_apk_dir_path(char *pkg, const char *path)
+ 
+ bool is_manager_apk(char *path)
+ {
+-    return check_v2_signature(path, EXPECTED_SIZE, EXPECTED_HASH);
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(apk_sign_keys); i++) {
++        if (check_v2_signature(path, apk_sign_keys[i].size, apk_sign_keys[i].sha256)) {
++            pr_info("Manager APK verified with key: %s (size: 0x%x)\n",
++                    apk_sign_keys[i].sha256, apk_sign_keys[i].size);
++            return true;
++        }
++    }
++
++    pr_err("Manager APK signature verification failed for %s\n", path);
++    return false;
+ }
 diff --git a/drivers/kernelsu/supercall/dispatch.c b/drivers/kernelsu/supercall/dispatch.c
 index c72fec847..cf92b178d 100644
 --- a/drivers/kernelsu/supercall/dispatch.c
