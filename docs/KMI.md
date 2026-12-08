@@ -878,7 +878,7 @@ mac80211.ko           LOADED
 - **B**：ACK 底座 + 其余自研特性（SukiSU / SUSFS / KPM / WSF）之一。
 
 为了区分 A 和 B，构建了**纯 ACK 裸内核**（`plain=true`，零自研特性，
-run **47985814885**）。它刷上去若仍起不来 ⇒ **A**；若能开机 ⇒ **B**，
+run **47989922994**，CI 里编译成功）。它刷上去若仍起不来 ⇒ **A**；若能开机 ⇒ **B**，
 破坏者在 SukiSU / SUSFS / KPM / WSF 之中，再按同样方式二分。
 
 ## 11.5 V2 已经是可用的内核
@@ -890,10 +890,20 @@ V2 = 厂商底座忠实复刻 + lz4kd（zram 内建）+ zstd 压缩等级参数
 —— 官方 KernelSU 没有 KPM 实现（`struct ksu_kpm_cmd` 只存在于 SukiSU 的
 `supercall.h`），而管理器需要 KPM。
 
-⇒ 已在 `scripts/20_apply_sukisu_susfs.sh` 里实现：vendor 底座 + `use_kpm=true`
-时用 SukiSU-Nova 替换树自带的 KernelSU（SUSFS 的 fs 侧代码保留树里那份，
-不重复打 susfs4ksu 补丁），并新增 `config/vendor-sukisu.config` 打开 `CONFIG_KPM`。
-全特性构建：run **47985765151**（vendor + lz4kd + zstd 负等级 + WSF + KPM）。
+⇒ **但整目录替换不可行**：厂商树的内核代码
+（`security/selinux/hooks.c`、`security/selinux/selinuxfs.c`）调用
+`security_context_to_sid_with_policy()` 等三个函数，而这三个函数被小米从
+`security/selinux/ss/services.c` 搬进了树自带 KernelSU 的
+`feature/selinux_hide.c`；上游 SukiSU 带的是自己那份 `static` 副本，
+所以一替换就 `undefined symbol: security_context_to_sid_with_policy`。
+⇒ 改为**把 KPM 移植进树自带实现**
+（`patches/vendor/0008-kernelsu-kpm-extension-and-uapi6.patch`），
+并补上 SukiSU-Nova 的统一 extension ioctl（`KSU_IOCTL_EXTENSION`）、
+UAPI 6、以及对 SukiSU-Nova 管理器的识别（包名 + 签名表）。
+完整说明见 [KPM.md](KPM.md)。
+
+全特性构建：run **48058463474**（vendor + KPM 移植 + lz4kd + zstd 负等级 + WSF），
+CI 编译成功；带管理器认证的最终构建：run **48151590738**。
 
 ---
 
