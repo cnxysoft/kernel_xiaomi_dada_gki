@@ -297,13 +297,78 @@ CI 新增输入 `kernel_source`：
 
 - `00_fetch_kernel.sh`：克隆厂商树；树自带 git 仓库，release 串自动带上 `-g<hash>`；
 - `20_apply_sukisu_susfs.sh`：**跳过** —— 厂商树自带 KernelSU(tiann) + SUSFS，重复 graft 会冲突；
-- `40_apply_patches.sh`：**跳过** —— 0001/0002 是按 ACK 树写的，厂商树有自己的一套模块/KMI 处理
-  （`CONFIG_APEX_RELAX_GKI_MODULE_KMI`），要在厂商树上单独移植；
-- `50_config.sh`：**只改版本串**（`CONFIG_LOCALVERSION="-android15-8-4k"`），厂商自带的配置原样保留
-  —— 这正是「和原厂模块对齐」的关键；
-- `72_check_vendor_symbols.sh`（新增）：构建完检查 `config/vendor-symbols.txt` 里那批
-  厂商符号**是否真的被导出**，vendor 模式下缺一个就**直接让构建失败**。
-  这样「底座选错」不会再悄悄溜过去。
+- `40_apply_patches.sh`：**只应用 0001（跳过符号 CRC 比对）** —— 0001 改的是
+  `kernel/module/version.c`，厂商树里这个函数和 ACK 一模一样，补丁能干净应用；
+  0002/0003/0004 是按 ACK 树写的，另行移植；
+- `50_config.sh`：`config/vendor.config` —— **只改版本串 + 打开高通平台驱动**，
+  厂商自带的其它配置原样保留；
+- `72_check_vendor_symbols.sh`：构建完把导出表和 1844 个 OEM 符号做数量对比，
+  报告写进产物 `vendor-symbol-report.txt`。
+
+### 7.3.1 关键：光换底座是不够的（实测）
+
+第一次用厂商底座编译（CI run 47955488208，产物 `vendor-symbol-report.txt`）：
+
+```
+exported symbols in this kernel: 17269
+OEM module symbols present: 15 / 1844
+vendor private symbols    : 0 / 8 present
+MISSING  ipc_log_string
+MISSING  ipc_log_context_create
+MISSING  ipc_log_context_destroy
+MISSING  ipc_log_extract
+MISSING  qcom_smem_get
+...
+```
+
+⇒ **厂商底座本身仍然只导出 15/1844 个 OEM 需要的符号**，
+和 ACK 底座一样，235 个模块照样加载不了。
+
+原因：厂商树**有**这些驱动的源码
+（`kernel/trace/ipc_logging.c`、`ipc_logging_cdev.c`、`drivers/soc/qcom/smem.c`、
+`altmode-glink.c`、`llcc-qcom.c` …），
+但它自己的 `gki_defconfig` **没有打开它们**：
+
+| 符号 | Kconfig | 在厂商 defconfig 里 |
+|---|---|---|
+| `ipc_log_string` / `ipc_log_context_*` | `CONFIG_IPC_LOGGING` | 没开（tristate，默认 n） |
+| `cdev_tevent_*` | `CONFIG_IPC_LOGGING_CDEV` | 没开 |
+| `qcom_smem_get` | `CONFIG_QCOM_SMEM` | 没开 |
+| `altmode_*` | `CONFIG_QTI_ALTMODE_GLINK` | 没开 |
+| `llcc_*` | `CONFIG_QCOM_LLCC` | 没开 |
+| `pmic_glink_*` | `CONFIG_QTI_PMIC_GLINK` | 没开 |
+| `qmi_*` | `CONFIG_QCOM_QMI_HELPERS` | 没开 |
+
+⇒ **修法**：`config/vendor.config` 里把这几个打开，
+让我们的内核和原厂内核导出**同一批**符号。
+
+### 7.3.2 为什么 3aTup0k 的内核能开机
+
+他们的树对 `kernel/module/gki_module.c` 打了一个补丁（`CONFIG_APEX_RELAX_GKI_MODULE_KMI`）：
+
+```c
+ bool gki_is_module_unprotected_symbol(const char *name)
+ {
+ #ifdef CONFIG_APEX_RELAX_GKI_MODULE_KMI
++	/* Relaxed on purpose ...
++	 * The stock modules here are built for 6.6.118 and import symbols the
++	 * 6.6.139 KMI list no longer carries. Refusing them leaves a permanent
++	 * tail of modprobe failures in the boot log ... */
++	return true;
+ #else
+```
+
+`gki_is_module_unprotected_symbol()` 是 Android GKI 里
+**「未签名（vendor）模块能用哪些内核符号」**的闸门
+（`kernel/module/main.c`：`is_vendor_module && !gki_is_module_unprotected_symbol(name)`
+→ `-EACCES`）。
+他们把这条闸门整个放开，所以原厂模块就算引用了 KMI 列表之外的符号也不会被拒。
+
+我们这边**不需要**这个补丁：ACK 的 `kernel/module/Makefile` 在
+`CONFIG_UNUSED_KSYMS_WHITELIST` 没设置时生成的 KMI 符号表是空的，
+`gki_is_module_unprotected_symbol()` 直接返回 true（什么都能用），
+`50_config.sh` 还会显式断言这一点。
+**我们的问题不是「被闸门拦住」，而是「内核根本没有这个符号」。**
 
 ## 7.4 仍需真机确认
 
