@@ -275,14 +275,24 @@ fastboot reboot
 
 | 产物 | 相对基线多出的变量 | 期望得到的信息 |
 |---|---|---|
-| `vendortrace-faithful` | 无（基线） | 已知可开机 |
-| `vendortrace-zstdneg` | zstd 压缩等级补丁 | 若也能开机 → zstd 无罪 |
-| `vendortrace-lz4kd` | zram 内建 + lz4kd + 模块黑名单改动 | 若起不来 → 破坏者在 zram/lz4kd 这一侧 |
-| `vendortrace-lz4kd-nobl` | 同上，但去掉模块黑名单改动 | 若能开机 → 破坏者就是黑名单改动 |
+| `V0-faithful-baseline.img` | 无（基线） | 已知可开机 |
+| `V1-zstd-negative-level.img` | zstd 压缩等级补丁 | 若也能开机 → zstd 无罪 |
+| `V2-lz4kd-with-blacklist.img` | zram 内建 + lz4kd + **模块黑名单** | 起不来 ⇒ 命中黑名单假设 |
+| `V3-lz4kd-without-blacklist.img` | 同 V2，但**摘掉黑名单那一段** | 能开机 ⇒ **确认凶手就是黑名单** |
+| `V4-zram-builtin-no-lz4kd.img` | 只把 zram 内建（压缩器仍是 lzo-rle） | 能开机 ⇒ zram 内建本身无害，问题在 lz4kd 压缩器或黑名单 |
 
 **每次只刷一个，不要叠加**。刷完先看能不能进系统，再看
-`dmesg | grep -Ei 'Unknown symbol|version magic|disagrees|blacklisted'`
-和 `/sys/module/zsmalloc`、`/sys/module/zram` 是否加载成功。
+`dmesg | grep -Ei 'blacklisted|Unknown symbol|version magic'`
+和 `/sys/module/zsmalloc`、`/sys/module/zram` 是否存在。
+
+判读矩阵：
+
+| V2 | V3 | V4 | 结论 |
+|---|---|---|---|
+| 失败 | 成功 | 成功 | **黑名单改动是凶手**（最可能） |
+| 失败 | 失败 | 成功 | lz4kd 压缩器本身有問題 |
+| 失败 | 失败 | 失败 | zram 内建本身就有問題 |
+| 成功 | — | — | zram/lz4kd 全都无罪，破坏者在别处（KPM / SUSFS / WSF / ACK 底座） |
 
 ## 7. 模块符号体检（定位「Unknown symbol」）
 

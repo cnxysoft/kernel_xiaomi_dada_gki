@@ -779,6 +779,27 @@ zram、zswap、`dm-zsmalloc`、以及大量用到 zsmalloc 的文件系统与 bi
 这两个事实合起来，等于「V2 产物会在启动时按名字拒绝这两个模块」已经成立，
 剩下的就只是真机验证它是否致命。
 
+## 10.10 五个对照产物都已就绪
+
+| 产物 | CI run | 相对基线多出的变量 | `kernel.config` 实测 | Image 里的黑名单字面量 |
+|---|---|---|---|---|
+| V0 | 47966851865 | 无（基线） | `CONFIG_ZRAM=m` | 无 |
+| V1 | 47972387067 | zstd 压缩等级补丁 | `CONFIG_ZRAM=m` | 无 |
+| V2 | 47973670625 | zram 内建 + lz4kd + 黑名单 | `ZRAM=y` `ZSMALLOC=y` `CRYPTO_LZ4KD=y` `ZRAM_DEF_COMP="lz4kd"` | `zram`×2 `zsmalloc`×1 `lzo_rle`×1 |
+| V3 | 47975847930 | 同 V2，**摘掉黑名单** | 同 V2 | `zram`×2（只剩 zram 驱动自己的） |
+| V4 | 47976263749 | 只把 zram 内建（lzo-rle） | `ZRAM=y` `ZSMALLOC=y` `CRYPTO_LZO=y` `ZRAM_DEF_COMP="lzo-rle"` | `zram`×2 |
+
+V3 的 `zsmalloc` 与 `lzo_rle` 字面量消失，就是黑名单被成功摘掉的直接证据；
+`zram` 剩下的两处来自 zram 驱动自身（V4 同样有两处，但 V4 根本没有 lz4kd 补丁）。
+
+五个可刷镜像统一放在
+`.worktrees/bootfix/artifacts/bisect-2026-12-08/`，
+全部是**原厂 header + 我们的内核**（用 `scripts/mkbootimg.py --stock` 重打包），
+刷法与真机验证过的那次完全一致。
+
+真正的判读要等真机结果，判读矩阵见 `docs/FLASHING.md` 第 6.1 节。
+
+
 
 
 
