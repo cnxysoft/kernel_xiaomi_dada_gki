@@ -36,9 +36,9 @@ on:
         type: boolean
         default: false
       vendor_zstd_neg:
-        description: "Vendor base only: also apply the zstd negative compression level patch (0002)"
+        description: "Vendor base only: also apply the zstd negative compression level patch (0002). The patch only replaces the hard coded level 3 with a clamped module parameter, so the default behaviour is the same as the stock kernel"
         type: boolean
-        default: false
+        default: true
       vendor_zram_builtin:
         description: "Vendor base only: build zram and zsmalloc into the kernel (the stock kernel ships them as modules). Used to isolate whether the built-in zram alone breaks the device"
         type: boolean

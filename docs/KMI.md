@@ -716,8 +716,8 @@ zstd compression level parameter: present
 唯一的新东西是一个可调参数和 `READ_ONCE()` 读取。除非它引入了编译期之外的运行期问题
 （可能性很低），它不是上一轮起不来的原因。产物在 `artifacts/vendortrace-zstdneg/`。
 
-> 厂商底座上这个补丁是**可选**的（工作流输入 `vendor_zstd_neg`，默认关）；
-> ACK 底座本来就带它。
+> 厂商底座上这个补丁由工作流输入 `vendor_zstd_neg` 控制，**默认开**；
+> 二分那一阵子曾经默认关过（用来隔离变量），主线底座定下来之后改回默认开。
 
 ## 10.7 找到直接证据：设备上确实有 `zsmalloc.ko` 和 `zram.ko`
 

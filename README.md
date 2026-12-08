@@ -70,7 +70,7 @@
 | **SUSFS**（root 隐藏） | ✅ 树自带的 **v2.3.0** | ✅ `gitlab.com/simonpunk/susfs4ksu` `gki-android15-6.6`，固定 `8224c73` |
 | **KPM** | ✅ **移植**进树自带实现（`patches/vendor/0008-*.patch`），含 SukiSU-Nova 的统一 extension ioctl 与 UAPI 6 | ✅ 上游 SukiSU-Nova 自带 |
 | **纯 lz4kd zram** | ✅ 默认开（zram 编进内核，默认压缩器 `lz4kd`） | ✅ 默认开 |
-| **zstd 负压缩等级** | ⚠️ **默认关**，要开得传 `vendor_zstd_neg=true` | ✅ 默认开 |
+| **zstd 负压缩等级** | ✅ 默认开（补丁 `0002` 只把写死的 level 3 换成带 clamp 的 module param，**默认行为与原厂一致**） | ✅ 默认开 |
 | **WSF 防降级锁** | ⚠️ 实验性、默认关（见下表） | ⚠️ 实验性、默认关（见下表） |
 | 内核 release | `6.6.144-android15-8-4k` | `6.6.118-android15-8-4k` |
 | 原厂 OEM 模块 | ✅ 原样加载（树带 `CONFIG_APEX_RELAX_GKI_MODULE_KMI`） | ❌ 加载不了（缺厂商私有符号） |
@@ -116,7 +116,7 @@
 | `use_susfs` | `true` | 是否集成 SUSFS（`kernel_source=vendor` 时树里已自带） |
 | `use_kpm` | `true` | 是否启用 KPM |
 | `use_lz4kd` | `true` | 是否集成 lz4kd |
-| `vendor_zstd_neg` | `false` | **只对厂商底座生效**：是否再打 zstd 负压缩等级补丁（`0002`）。ACK 底座本来就带这个补丁 |
+| `vendor_zstd_neg` | `true` | **只对厂商底座生效**：是否再打 zstd 负压缩等级补丁（`0002`）。该补丁只把写死的 level 3 换成带 clamp 的 module param，**默认行为与原厂一致**，已实测基本可排除嫌疑 |
 | `vendor_zram_builtin` | `false` | **只对厂商底座生效**：把 zram/zsmalloc 编进内核。**与 `use_lz4kd=true` 互斥**（两者要的默认压缩器不同） |
 | `vendor_platform_drivers` | `false` | **只对厂商底座生效**：是否打开高通平台驱动。原厂内核也不导出那些符号，忠实复刻时保持关闭 |
 | `lz4kd_module_blacklist` | `true` | lz4kd 补丁里改写模块黑名单的那一段。真机实测**从未被触发**，保留是为了与原厂配置一致 |
