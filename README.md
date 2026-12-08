@@ -16,27 +16,28 @@
 > 与原厂 `vendor_dlkm` / `system_dlkm` 模块的兼容性是这个仓库最核心的部分，
 > 做法和原因都写在 [docs/KMI.md](docs/KMI.md)，**改动配置前请先读一遍**。
 
-> ### ⚠️ 已知问题：2026-12 真机启动失败 —— **根因仍未最终锁定，但已排除大半**
+> ### ✅ 2026-12-08 更新：厂商底座产物**已在真机上开机成功**
 >
-> 上一轮产物在真机上**起不来**：刷 AnyKernel3 包卡在第一屏无震动，直接
-> `fastboot flash boot boot.img` 反复重启。设备未变砖（刷回原厂 boot 正常）。
+> 上一次「起不来」的产物是**纯 ACK 底座** + 自研特性。换成厂商底座
+> （`kernel_source=vendor`，`3aTup0k/android_kernel_qcom_sm8750 @ lineage-23.2`）后：
 >
-> **已排除**（源码 + 原厂数据双重依据）：
+> - **忠实复刻**（run 47966851865）→ 真机开机成功，`uname -r` = `6.6.144-android15-8-4k`；
+> - **V2 = 忠实复刻 + zram 内建 + lz4kd**（run 47973670625）→ 真机开机成功，
+>   `comp_algorithm` 显示 `[lz4kd]`，zram0 已 swap on（16 GB），609 个模块全部加载，
+>   `dmesg` 无任何模块加载失败。
+>
+> **已排除**（源码 + 原厂数据 + 真机三重依据）：
 >
 > - 内核代际不匹配、vermagic/release 串、模块签名与 AVB、符号 CRC；
-> - **打包方式**：原厂 `boot_a.img` = header v4 + raw kernel + **ramdisk 0 + dtb 0**，
->   boot 分区确实只有内核，我们从零合成的做法是对的；
-> - **符号缺口**：用原厂内核自己的符号集（从裸 Image 里提取 kallsyms）做同样的
->   模块可加载性分析，**原厂内核也是 160/395**，与我们完全一致 ——
->   那 235 个模块在原厂设备上同样加载不了，设备照样正常开机。
+> - **打包方式**：原厂 `boot_a.img` = header v4 + raw kernel + **ramdisk 0 + dtb 0**；
+> - **符号缺口**：原厂内核自己的符号集做同样分析也是 160/395，与我们一致；
+> - **zram 内建 / lz4kd 压缩器 / 模块黑名单**：V2 真机证明三者都无害
+>   （黑名单那段代码从未被触发，因为 zram 内建后系统根本不再加载 OEM 的 `zram.ko`）。
 >
-> **剩下的两条线**：① 我们自研的补丁/配置（zram 我们编进内核、原厂是模块；
-> lz4kd / zstd 负等级 / SukiSU / WSF）；② 我们和原厂的配置差异
-> （原厂内核带 `CONFIG_IKCONFIG_PROC=y`，整份配置能提取出来，只差 56 项）。
->
-> **当前推荐**：先用 `kernel_source=vendor` 的**忠实复刻**产物
-> （等价于那个已知能进系统的内核）验证流水线，再逐项加回我们的特性做二分。
-> 完整记录见 [docs/KMI.md 第 8 节](docs/KMI.md#8-结论更正2026-12-08用户提供原厂-bootimg-与-system_dlkm-之后)。
+> **剩下的范围**：破坏者在**纯 ACK 底座本身**（缺高通/小米私有实现），
+> 或 ACK 底座 + 其余自研特性（SukiSU / SUSFS / KPM / WSF）。
+> 正在用**纯 ACK 裸内核**（run 47985814885）区分这两者。
+> 完整记录见 [docs/KMI.md 第 9-11 节](docs/KMI.md)。
 
 ---
 
@@ -104,12 +105,12 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 ## 刷入方法
 
 > **先备份原厂 `boot.img`**：`fastboot fetch boot boot_stock.img`（见 [docs/FLASHING.md](docs/FLASHING.md)）。
-> 刷坏变砖责任自负；本仓库的内核**在真机上启动失败过一次**，
-> 根因（底座缺厂商符号，原厂模块加载失败）见
-> [docs/KMI.md 第 7 节](docs/KMI.md#7-2026-12-根因结论底座错了不是补丁错了)。
+> 刷坏变砖责任自负。
 >
 > **刷之前请确认产物是 `kernel_source=vendor` 编出来的**（artifact 名字里带 `vendor`）。
-> 纯 ACK 底座的产物**大概率仍然起不来**——它导出的符号不足以加载原厂显示/触摸/震动模块。
+> 厂商底座的产物（忠实复刻、以及加了 lz4kd 的 V2）**已在真机上验证开机成功**；
+> 纯 ACK 底座的产物**尚未在真机上验证过**，2026-12 那次失败用的就是它，
+> 记录见 [docs/KMI.md 第 9-11 节](docs/KMI.md)。
 
 ### 方式零：用原厂 boot.img 重打包（**当前最推荐**）
 
@@ -249,10 +250,11 @@ docs/WSF.md                          WSF 防降级锁说明
 
 **未验证**
 
-- ⚠️ **真机启动失败过一次**（2026-12）：AnyKernel3 与 `fastboot flash boot` 两种刷法都起不来。
-  根因**尚未定位**，剩余候选与验证顺序见 [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)；
-- 原厂 `boot.img` 的实际布局（有没有 ramdisk、有没有附加设备树）**尚未在真机上确认**，
-  请按 [docs/FLASHING.md](docs/FLASHING.md) 抓一份原厂镜像再看；
+- ⚠️ **纯 ACK 底座的产物尚未在真机上验证过**：2026-12 那次失败用的就是它
+  （AnyKernel3 与 `fastboot flash boot` 两种刷法都起不来）。
+  厂商底座的产物已经验证开机成功，详见 [docs/KMI.md 第 9-11 节](docs/KMI.md)；
+- 全特性产物（vendor 底座 + SukiSU-Nova/KPM + lz4kd + zstd 负等级 + WSF）
+  **正在构建中**（run 47985765151），尚未真机验证；
 - AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同），
   但这台机器实测本来就能接受未签名的第三方内核，**大概率不需要**；
 - WSF 防降级锁是**实验性功能，默认不编译**（工作流 `use_wsf=false`）。即使手动打开，它也是本仓库自研、无公开上游、没有真机验证的代码，见 [docs/WSF.md](docs/WSF.md)；
