@@ -19,6 +19,13 @@ BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
 
 export PATH="${CLANG_DIR}/bin:${PATH}"
 export LIBCLANG_PATH="${CLANG_DIR}/lib"
+# LLVM=1 selects the clang/LLVM toolchain; LLVM_IAS=1 makes the assembler
+# use the integrated one.  CROSS_COMPILE is set because a few Makefiles
+# still reference the aarch64 prefixed tools even with LLVM=1.
+export ARCH=arm64
+export LLVM=1
+export LLVM_IAS=1
+export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 # Keep the build reproducible and quiet.
 export KBUILD_BUILD_TIMESTAMP="${KBUILD_BUILD_TIMESTAMP:-$(date -u '+%a %b %e %T UTC %Y')}"
 export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-cnxysoft}"
