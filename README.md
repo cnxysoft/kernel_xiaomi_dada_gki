@@ -56,6 +56,19 @@
 > 与 **UAPI 6** —— 当前 `ksud` 只有这一条路能访问 KPM，
 > 而且它对 UAPI 版本做**精确相等**比较（`kernel=5, ksud=6` 直接拒绝）。
 > 细节见 [docs/KPM.md](docs/KPM.md)。
+>
+> ### ✅ 2026-12-09 更新：主线底座定为厂商树
+>
+> `kernel_source` 的默认值从 `ack` 改成 **`vendor`**：
+> **厂商底座是主线，纯 ACK 降为可选项**（留给二分与对照，方便回退）。
+> 其它随之而来的变化：
+>
+> - 工作流默认输入 = 厂商树 + SUSFS + KPM + lz4kd + zstd 负等级，
+>   **WSF 仍是实验性、默认不编译**；
+> - 特性表改成**按底座分列**（两条底座的 root 实现、SUSFS、KPM 来源都不同）；
+> - 文档里那条被推翻的因果链（「底座缺厂商符号 → 卡第一屏」）已统一改成历史记录；
+> - `memcomp` **不进主线**（实验分支 `feat/memcomp-experiment`），
+>   评估与难点见 [docs/MEMCOMP.md（实验分支）](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/blob/feat/memcomp-experiment/docs/MEMCOMP.md)。
 
 ---
 
