@@ -242,7 +242,7 @@ A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是�
 
 | 结论 | 状态 | 依据 |
 |---|---|---|
-| **主因：底座缺少厂商私有实现，原厂模块大量加载失败** | ✅ 已确认 | 我们的 ACK 构建导出表里**没有** `ipc_log_string` 等符号（本地实测：17116 个导出符号里一个都没有）；原厂 `msm_drm.ko` / `xiaomi_touch.ko` / `qcom-hv-haptics.ko` / `cnss2.ko` 都 import 这些符号 → 这些模块**加载即失败** → 显示/触摸/震动/WiFi 全起不来 → **卡第一屏、无震动**；模块加载失败引发的看门狗重启 → **反复重启**。两个症状同一个原因。 |
+| **主因：底座缺少厂商私有实现，原厂模块大量加载失败** | ✅ **已量化确认** | 用 `scripts/check_module_loadability.py` 做了完整分析（395 个原厂 `.ko`、4454 个导入符号）：**只有 160/395 个模块能在我们的 ACK 内核上加载，235 个因为缺符号被拒**。被拒的里面就有 **`msm_drm.ko`（显示）**、**`xiaomi_touch.ko`（触摸）**、**`qcom-hv-haptics.ko` / `swr_haptics_dlkm.ko`（震动）**、`cnss2.ko` / `icnss2.ko`（WiFi）、`adsp_loader_dlkm.ko`（音频）、`pci-msm-drv.ko`、`frpc-adsprpc.ko`。⇒ **显示/触摸/震动/WiFi 全部起不来 → 卡第一屏、无震动；系统起不来 → 反复重启。两个症状同一个原因。** |
 | **底座换成厂商树后，厂商实现才在** | ✅ 已确认（源码级） | 厂商树里**有**高通实现源码：`kernel/trace/ipc_logging.c`（`ipc_log_string` / `ipc_log_context_create` / `ipc_log_context_destroy` 都是 `EXPORT_SYMBOL`）、`drivers/soc/qcom/altmode-glink.c`、`llcc-qcom.c`、`smem.c`（`qcom_smem_get`）、`qcom_glink_ssr.c` …；ACK 官方树里逐个 grep 都是 `NOT-IN-ACK`。**注意**：这些驱动在厂商树里是 `tristate`，编进内核还是编成模块取决于配置（厂商 `gki_defconfig` 里 `CONFIG_IPC_LOGGING` / `CONFIG_QCOM_SMEM` 并没有显式打开），所以「符号最终由谁提供」要看编译结果 —— 仓库里的 `scripts/72_check_vendor_symbols.sh` 会把导出表和 1844 个 OEM 符号做数量对比，报告写进产物 `vendor-symbol-report.txt` |
 | **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ⚠️ **次因嫌疑，未排除** | 之前的 `boot.img` 是**从零合成**的（header v3、只有内核），从未核对过原厂 boot 分区里到底有没有 ramdisk / 附加设备树。本仓库现在提供 `mkbootimg.py --stock`（原厂镜像逐字节保留、只换内核 payload）和 `inspect_bootimg.py`（读原厂镜像），但**还没有原厂 boot.img 可验证** |
 | 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ 嫌疑已降低 | CI 里 `use_*` 全关的纯 ACK 6.6.118 构建（run 47951999163）能编出来；但它同样缺厂商符号，所以**编译成功 ≠ 能开机**，这条证据不足以把补丁摘干净 |
@@ -253,6 +253,36 @@ A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是�
 `zesshiru/android_kernel_xiaomi_sm8750` 是纯 ACK 6.6.139，**同样没有**那些厂商私有符号。
 它「能开机」只能说明它至少没有在**更早的阶段**挂掉；它是否真的把显示/触摸/震动全部带起来，
 没有证据。而用户手里**确定能用**的那份内核，底座是厂商树 —— 这条证据的权重更高。
+
+### 6.x → 7.x：模块可加载性的完整分析
+
+`scripts/check_module_loadability.py`（仓库内，可复现）做了三件事：
+
+1. **vermagic 检查**：读每个 `.ko` 有没有 `__versions` 段。
+   **395 个模块全部有 `__versions`** → 内核的 `same_magic()` 会**跳过 release 串**，
+   只比后面的 token → **vermagic 这一条彻底排除**（和前面的源码分析一致）。
+2. **符号检查**：每个模块的未定义符号，逐一对照我们内核的 17116 个导出符号。
+3. **不动点**：一个加载不了的模块也提供不了符号，所以要迭代到收敛为止。
+
+结论：
+
+| 指标 | 数值 |
+|---|---|
+| 原厂模块总数 | 395 |
+| 导入符号总数（去重） | 4454 |
+| 我们内核导出符号 | 17116 |
+| **能在我们内核上加载** | **160 / 395** |
+| **因为缺符号被拒** | **235 / 395** |
+| 因为 vermagic 被拒 | **0** |
+
+被拒模块的缺失符号就是那批高通平台符号：
+`ipc_log_*`、`cdev_tevent_*`、`altmode_*`、`llcc_*`、`qcom_smem_*`、`mca_*`、
+`qmi_*`、`gpr_*`、`pdr_*`、`spf_*`、`__traceiter_*` …
+
+> ⚠️ **这份分析只覆盖 `/vendor/lib/modules`**。
+> 设备上还有 `/system_dlkm/lib/modules`（原厂 GKI 模块），
+> 它们在原厂内核里会提供其中一部分符号。
+> **要拿到完整答案，需要把 `/system_dlkm/lib/modules` 也拉下来一起分析**（见 7.4）。
 
 ## 7.3 修复方案：底座换成厂商树（`kernel_source=vendor`）
 
