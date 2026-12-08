@@ -27,7 +27,25 @@ USE_KPM="${USE_KPM:-true}"
 # A bare ACK build (no root, no SUSFS, no KPM) is the reference point when a
 # boot failure has to be bisected.
 USE_SUKISU="${USE_SUKISU:-true}"
-KSU_REF="${KSU_REF:-6c5603f0}"
+# The two bases need different SukiSU revisions:
+#
+#   ACK    6c5603f0 pairs with susfs4ksu 8224c73 (both pinned, the ACK tree
+#          has no SUSFS of its own, so the susfs4ksu patch is applied to it).
+#   vendor 4bec532 is the "builtin" branch head of 2026-11-15.  The vendor
+#          tree already ships SUSFS v2.3.0, and that SUSFS calls
+#          ksu_handle_post_execveat_sucompat(), which only the newer SukiSU
+#          provides (kernel/feature/sucompat.c).  The older 6c5603f0 does not
+#          have it, so the link step fails with "undefined symbol".
+KSU_REF_ACK="${KSU_REF_ACK:-6c5603f0}"
+KSU_REF_VENDOR="${KSU_REF_VENDOR:-4bec532dd447e2852aa8932afa768255350c103a}"
+KSU_REF="${KSU_REF:-}"
+if [ -z "${KSU_REF}" ]; then
+	if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
+		KSU_REF="${KSU_REF_VENDOR}"
+	else
+		KSU_REF="${KSU_REF_ACK}"
+	fi
+fi
 KSU_REPOS=(
 	"${KSU_REPO:-https://github.com/SukiSU-Nova/SukiSU-Nova.git}"
 	"https://github.com/SukiSU-Ultra/SukiSU-Ultra.git"
