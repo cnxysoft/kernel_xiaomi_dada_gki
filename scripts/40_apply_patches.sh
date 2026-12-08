@@ -22,23 +22,44 @@ USE_WSF="${USE_WSF:-true}"
 KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
 
 if [ "${KERNEL_SOURCE}" = "vendor" ]; then
-	# Only the CRC skip is ported to the vendor tree.  It patches
-	# kernel/module/version.c, and the vendor tree carries the very same
-	# function, so it applies cleanly there.
+	# Ported to the vendor tree:
+	#   0001  skip the symbol CRC comparison - it patches
+	#         kernel/module/version.c, and the vendor tree carries the very
+	#         same function, so it applies cleanly there.
+	#   0002  zstd: runtime tunable compression level - it patches
+	#         crypto/zstd.c, which is generic and applies as well.
+	#         Optional, because the vendor tree is the baseline that is known
+	#         to boot on the device (2026-12-08: the faithful reproduction
+	#         booted into the system).
 	#
-	# The other patches are written against the ACK tree (0002 crypto/zstd,
-	# 0004 the ashmem shim) or are the experimental WSF lock (0003); they
-	# are re-implemented against the vendor tree separately.
-	log "vendor base: applying only the CRC skip (0001)"
-	p="${PATCH_DIR}/0001-kernel-module-skip-symbol-crc-compare.patch"
-	require_file "${p}" "the CRC skip patch"
-	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${p}" >/dev/null \
-		|| die "the CRC skip patch does not apply to the vendor tree"
-	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${p}" >/dev/null \
-		|| die "the CRC skip patch failed to apply"
+	# Not ported:
+	#   0003  the experimental WSF lock - separate work.
+	#   0004  the memfd ashmem shim - the vendor tree does not need it.
+	log "vendor base: applying the CRC skip (0001)"
+	for p in "${PATCH_DIR}"/0001-*.patch; do
+		require_file "${p}" "the CRC skip patch"
+		patch -p1 -d "${KDIR}" --dry-run -F 3 <"${p}" >/dev/null \
+			|| die "the CRC skip patch does not apply to the vendor tree"
+		patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${p}" >/dev/null \
+			|| die "the CRC skip patch failed to apply"
+		log "  ${p##*/} applied"
+	done
 	grep -q 'vendor-module CRC parity\|skip the symbol CRC comparison' "${KDIR}/kernel/module/version.c" \
 		|| die "the CRC skip patch did not stub check_version()"
-	log "  0001 applied"
+
+	if [ "${VENDOR_ZSTD_NEG:-false}" = "true" ]; then
+		log "vendor base: applying the zstd negative level patch (0002)"
+		for p in "${PATCH_DIR}"/0002-*.patch; do
+			require_file "${p}" "the zstd patch"
+			patch -p1 -d "${KDIR}" --dry-run -F 3 <"${p}" >/dev/null \
+				|| die "the zstd patch does not apply to the vendor tree"
+			patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${p}" >/dev/null \
+				|| die "the zstd patch failed to apply"
+			log "  ${p##*/} applied"
+		done
+		grep -q 'zstd_comp_level' "${KDIR}/crypto/zstd.c" \
+			|| die "the zstd patch did not add the compression level parameter"
+	fi
 	exit 0
 fi
 

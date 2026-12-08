@@ -35,6 +35,10 @@ on:
         description: "Vendor base only: also enable the Qualcomm platform drivers (ipc_logging, smem, altmode, llcc, pmic glink, qmi). The stock kernel does not export those symbols either, so keep it off for a faithful reproduction"
         type: boolean
         default: false
+      vendor_zstd_neg:
+        description: "Vendor base only: also apply the zstd negative compression level patch (0002)"
+        type: boolean
+        default: false
       use_susfs:
         description: "SUSFS root hiding"
         type: boolean
@@ -150,6 +154,7 @@ jobs:
         env:
           PATCH_DIR: ${{ github.workspace }}/patches
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
+          VENDOR_ZSTD_NEG: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zstd_neg || false }}
         run: bash ./scripts/40_apply_patches.sh
 
       - name: Apply the configuration
