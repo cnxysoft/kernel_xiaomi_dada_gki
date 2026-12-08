@@ -1,0 +1,55 @@
+diff --git a/kernel/include/uapi/supercall.h b/kernel/include/uapi/supercall.h
+index 817d090..ac24414 100644
+--- a/kernel/include/uapi/supercall.h
++++ b/kernel/include/uapi/supercall.h
+@@ -222,6 +222,7 @@ DECLARE(__u32, KSU_IOCTL_SET_INIT_PGRP, _IO('K', 19));
+ DECLARE(__u32, KSU_IOCTL_GET_SULOG_FD, _IOW('K', 20, struct ksu_get_sulog_fd_cmd));
+ DECLARE(__u32, KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT, _IO('K', 21));
+ DECLARE(__u32, KSU_IOCTL_LOOKUP_SYMBOLS, _IOW('K', 22, struct ksu_lookup_symbols_cmd));
++DECLARE(__u32, KSU_IOCTL_WSF_UNLOCK, _IO('K', 201));
+ // Other IOCTL command definitions
+ DECLARE(__u32, KSU_IOCTL_GET_FULL_VERSION, _IOC(_IOC_READ, 'K', 100, 0));
+ DECLARE(__u32, KSU_IOCTL_HOOK_TYPE, _IOC(_IOC_READ, 'K', 101, 0));
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index 8e9f13d..00acda6 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -1,3 +1,23 @@
++#ifdef CONFIG_WSF_ANTIDOWNGRADE
++extern int wsf_antidowngrade_unlock(void);
++
++// Release the WSF anti-downgrade lock.  The lock is what keeps a flashed
++// older kernel from booting, so the way out has to be reachable only for
++// the manager (or for root), never for an ordinary app.
++static int do_wsf_unlock(void __user *arg)
++{
++	int ret;
++
++	(void)arg;
++	ret = wsf_antidowngrade_unlock();
++	if (ret)
++		pr_warn("wsf: unlock through the supercall failed: %d\n", ret);
++	else
++		pr_info("wsf: the anti-downgrade lock was released\n");
++	return ret;
++}
++#endif
++
+ static int do_grant_root(void __user *arg)
+ {
+     int ret;
+@@ -1026,6 +1046,14 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
+         .handler = do_extension,
+         .perm_check = manager_or_root 
+     },
++#ifdef CONFIG_WSF_ANTIDOWNGRADE
++    {
++        .cmd = KSU_IOCTL_WSF_UNLOCK,
++        .name = "WSF_UNLOCK",
++        .handler = do_wsf_unlock,
++        .perm_check = manager_or_root
++    },
++#endif
+     {
+         .cmd = 0,
+         .name = NULL,

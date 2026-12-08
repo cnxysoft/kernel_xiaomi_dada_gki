@@ -71,6 +71,17 @@ if [ "${KERNEL_SOURCE}" = "vendor" ]; then
 		python3 "${HERE}/extract_new_file.py" "${WSF_PATCH}" "${KDIR}/drivers/misc" \
 			|| die "cannot take the WSF driver out of ${WSF_PATCH##*/}"
 		require_file "${KDIR}/drivers/misc/wsf_antidowngrade.c" "the WSF driver"
+		# The runtime unlock (patch 0006) is a follow-up on the file that
+		# 0003 creates, so it is applied right after it.
+		WSF_UNLOCK_PATCH="$(ls "${PATCH_DIR}"/0006-*.patch | head -n1)"
+		require_file "${WSF_UNLOCK_PATCH}" "the WSF runtime unlock patch"
+		patch -p1 -d "${KDIR}" --dry-run -F 3 <"${WSF_UNLOCK_PATCH}" >/dev/null \
+			|| die "the WSF runtime unlock patch does not apply"
+		patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${WSF_UNLOCK_PATCH}" >/dev/null \
+			|| die "the WSF runtime unlock patch failed to apply"
+		grep -q 'wsf_antidowngrade_unlock' "${KDIR}/drivers/misc/wsf_antidowngrade.c" \
+			|| die "the WSF runtime unlock function is missing"
+		log "  0006 applied"
 		if ! grep -q 'wsf_antidowngrade.o' "${KDIR}/drivers/misc/Makefile"; then
 			printf '\nobj-$(CONFIG_WSF_ANTIDOWNGRADE)\t+= wsf_antidowngrade.o\n' \
 				>>"${KDIR}/drivers/misc/Makefile"

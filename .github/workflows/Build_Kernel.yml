@@ -189,6 +189,7 @@ jobs:
 
       - name: Verify the kernel
         env:
+          USE_SUKISU: ${{ !inputs.plain }}
           USE_SUSFS: ${{ !inputs.plain && inputs.use_susfs || false }}
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}

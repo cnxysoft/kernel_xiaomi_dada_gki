@@ -59,17 +59,27 @@ check_symbol() {
 }
 
 log "checking the features that are built into the image"
-if [ "${KERNEL_SOURCE}" = "vendor" ]; then
-	# The vendor tree always carries a root implementation: either the
-	# KernelSU it ships with, or SukiSU-Nova that replaces it.
-	check_symbol '(^| )ksu_|kernelsu' 'KernelSU'
-else
-	# A plain ACK build (plain=true) has no root implementation at all.
-	if [ "${USE_SUKISU:-true}" = "true" ]; then
-		check_symbol '(^| )ksu_|kernelsu' 'SukiSU'
+
+# Is there a root implementation in this kernel at all?  A plain build
+# (plain=true) has none: the root driver is neither fetched nor configured.
+ROOT_BUILT=true
+if [ "${USE_SUKISU:-true}" != "true" ]; then
+	ROOT_BUILT=false
+fi
+if [ "${KSU_SHA:-}" = "none" ]; then
+	ROOT_BUILT=false
+fi
+
+if [ "${ROOT_BUILT}" = "true" ]; then
+	if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+		# The vendor tree always carries a root implementation: either the
+		# KernelSU it ships with, or SukiSU-Nova that replaces it.
+		check_symbol '(^| )ksu_|kernelsu' 'KernelSU'
 	else
-		log "  SukiSU: not built (plain build)"
+		check_symbol '(^| )ksu_|kernelsu' 'SukiSU'
 	fi
+else
+	log "  no root implementation in this kernel (plain build)"
 fi
 check_symbol 'zstd_' 'zstd'
 if [ "${USE_SUSFS:-true}" = "true" ]; then

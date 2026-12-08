@@ -1,0 +1,61 @@
+--- a/drivers/misc/wsf_antidowngrade.c
++++ b/drivers/misc/wsf_antidowngrade.c
+@@ -196,3 +196,58 @@
+ 	return 0;
+ }
+ late_initcall(wsf_antidowngrade_init);
++
++/*
++ * Release the lock at runtime.
++ *
++ * The lock keeps a flashed older kernel from booting, so the way out has to
++ * be reachable only for the manager (or for root) and never for an ordinary
++ * app.  The KernelSU supercall command KSU_IOCTL_WSF_UNLOCK calls this
++ * function (see patches/0005); the "wsf.unlock=1" kernel command line stays
++ * available as the way out for a kernel that cannot boot into the manager.
++ */
++int wsf_antidowngrade_unlock(void)
++{
++	struct wsf_lock_record rec;
++	struct file *f;
++	void *buf;
++	loff_t off = WSF_LOCK_OFFSET;
++	loff_t read_len;
++	int ret;
++
++	if (!wsf_lock_dev || !*wsf_lock_dev) {
++		pr_warn("wsf: no lock device configured, nothing to unlock\n");
++		return -ENODEV;
++	}
++
++	buf = kzalloc(WSF_RECORD_SIZE, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	f = filp_open(wsf_lock_dev, O_RDWR, 0);
++	if (IS_ERR(f)) {
++		pr_err("wsf: cannot open %s: %pe\n", wsf_lock_dev, f);
++		kfree(buf);
++		return -ENODEV;
++	}
++
++	read_len = kernel_read(f, buf, WSF_RECORD_SIZE, &off);
++	if (read_len != WSF_RECORD_SIZE) {
++		pr_err("wsf: cannot read the lock record from %s (%lld)\n",
++		       wsf_lock_dev, read_len);
++		filp_close(f, NULL);
++		kfree(buf);
++		return -EIO;
++	}
++
++	memcpy(&rec, buf, sizeof(rec));
++	memset(&rec, 0, sizeof(rec));
++	ret = wsf_write_record(f, &rec);
++	if (!ret)
++		pr_warn("wsf: the lock record has been cleared\n");
++
++	filp_close(f, NULL);
++	kfree(buf);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(wsf_antidowngrade_unlock);

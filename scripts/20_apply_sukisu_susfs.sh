@@ -195,6 +195,21 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	log "vendor base: replacing the tree's KernelSU with SukiSU-Nova (KPM support)"
 	clone_sukisu
 
+	# The local patches for the SukiSU tree itself (they are kept out of
+	# the kernel tree patch directory, because they patch the SukiSU
+	# sources and not the kernel).
+	SUKISU_PATCHES="${HERE}/../patches/sukisu"
+	if [ -d "${SUKISU_PATCHES}" ]; then
+		for p in "${SUKISU_PATCHES}"/*.patch; do
+			[ -f "${p}" ] || continue
+			log "applying the SukiSU patch ${p##*/}"
+			patch -p1 -d "${KSU_DIR}" --dry-run -F 3 <"${p}" >/dev/null \
+				|| die "the SukiSU patch ${p##*/} does not apply"
+			patch -p1 -d "${KSU_DIR}" --no-backup-if-mismatch -F 3 <"${p}" >/dev/null \
+				|| die "the SukiSU patch ${p##*/} failed to apply"
+		done
+	fi
+
 	if [ "${USE_SUSFS}" = "true" ]; then
 		apply_susfs
 	else
