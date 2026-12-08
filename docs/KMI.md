@@ -895,6 +895,89 @@ V2 = 厂商底座忠实复刻 + lz4kd（zram 内建）+ zstd 压缩等级参数
 不重复打 susfs4ksu 补丁），并新增 `config/vendor-sukisu.config` 打开 `CONFIG_KPM`。
 全特性构建：run **47985765151**（vendor + lz4kd + zstd 负等级 + WSF + KPM）。
 
+---
+
+# 12. 把厂商树的官方 KernelSU 换成 SukiSU-Nova
+
+## 12.1 为什么必须换
+
+厂商底座自带的是**官方 KernelSU（tiann）**，`drivers/kernelsu/` 的目录结构是
+`core/ feature/ hook/ include/ manager/ policy/ runtime/ selinux/ supercall/ tools/` ——
+**没有 `kpm/`**，也没有 KPM 的命令结构。
+
+而 SukiSU 的 `supercall.h` 里才有 KPM 的命令结构：
+
+```c
+struct ksu_kpm_cmd {
+	__aligned_u64 __user control_code;
+	__aligned_u64 __user arg1;
+	...
+};
+DECLARE(__u32, KSU_IOCTL_KPM, _IOC(_IOC_READ | _IOC_WRITE, 'K', 200, 0));
+```
+
+官方 KernelSU 里既没有这个结构，也没有 `KSU_IOCTL_KPM`，
+所以**官方 KernelSU 根本没法承载 KPM** —— 管理器要 KPM，就必须换成 SukiSU-Nova。
+
+## 12.2 换的过程中踩到的坑
+
+第一次换用仓库原来 pin 的 SukiSU `6c5603f0`，编译直接失败：
+
+```
+ld.lld: error: undefined symbol: ksu_handle_post_execveat_sucompat
+```
+
+原因：厂商树自带的 **SUSFS v2.3.0**（`include/linux/susfs.h` 里写着 `#define SUSFS_VERSION "v2.3.0"`）
+在 `fs/exec.c` 里调用了 `ksu_handle_post_execveat_sucompat()`：
+
+```c
+// fs/exec.c:1939
+extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, ...);
+// fs/exec.c:2040
+(void)ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval);
+```
+
+这个 hook 是**官方 KernelSU** 提供的（树里 `drivers/kernelsu/feature/sucompat.c`），
+而 SukiSU `6c5603f0` 还没有它 —— 仓库原来的 pin 是配 `susfs4ksu 8224c73` 的，
+那个版本的 SUSFS 不需要这个 hook。
+
+**解决**：改用 SukiSU-Nova `builtin` 分支的较新提交
+**`4bec532dd447e2852aa8932afa768255350c103a`**（2026-11-15），
+它的 `kernel/feature/sucompat.c` 里已经实现了这个 hook：
+
+```c
+int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, ...)
+```
+
+而且这个版本的 **KPM 实现搬到了 `kernel/extension/kpm/`**（不再在 `kernel/kpm/`），
+Kconfig 里仍然有 `config KPM`，默认 `n`，由 `config/vendor-sukisu.config` 打开。
+
+⇒ 现在两个底座用不同的 SukiSU 提交：
+
+| 底座 | SukiSU | SUSFS | KPM |
+|---|---|---|---|
+| ACK | `6c5603f0` | susfs4ksu `8224c73`（打进 ACK 树） | ✅ |
+| vendor | `4bec532`（builtin head） | 树自带 v2.3.0（**不重复打补丁**） | ✅ |
+
+## 12.3 WSF 的解锁改走 KSU supercall
+
+需求确认：「内核侧不做新的防改写层，保留版本降级锁；解锁开关用 KSU supercall」。
+
+实现分两半：
+
+| 补丁 | 作用 |
+|---|---|
+| `patches/0006-misc-wsf-export-the-runtime-unlock.patch` | 给 `drivers/misc/wsf_antidowngrade.c` 追加 `wsf_antidowngrade_unlock()` 并 `EXPORT_SYMBOL_GPL`，可以**运行时**清掉锁记录 |
+| `patches/sukisu/0005-sukisu-wsf-unlock-through-the-supercall.patch` | 给 SukiSU-Nova 的 ioctl 表加 `KSU_IOCTL_WSF_UNLOCK`（`_IO('K', 201)`），权限检查 `manager_or_root` |
+
+调用链：管理器 → supercall ioctl `0x4BC9` → `do_wsf_unlock()` →
+`wsf_antidowngrade_unlock()` → 清零锁记录。
+内核命令行 `wsf.unlock=1` 仍然保留，作为「内核进不去系统、没法调 supercall」时的兜底。
+
+> SukiSU 补丁放在 `patches/sukisu/` 而不是 `patches/` 顶层：
+> 顶层是 `0*.patch` 会被打进**内核树**，而这个补丁要打在 **SukiSU 源码**上。
+
+
 
 
 
