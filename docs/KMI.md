@@ -799,6 +799,103 @@ V3 的 `zsmalloc` 与 `lzo_rle` 字面量消失，就是黑名单被成功摘掉
 
 真正的判读要等真机结果，判读矩阵见 `docs/FLASHING.md` 第 6.1 节。
 
+---
+
+# 11. V2 真机结果：zram 内建 + lz4kd **完全正常**
+
+2026-12-08，用户把 `V2-lz4kd-with-blacklist.img` 刷进设备，**开机成功**。
+设备上的实测数据（`adb shell`，su 已授权）：
+
+```
+uname -r            6.6.144-android15-8-4k
+编译时间             Tue Dec 8 02:48:54 UTC 2026   ← 与 V2 的构建时间完全一致
+```
+
+## 11.1 lz4kd 真的在工作
+
+```
+/sys/block/zram0/comp_algorithm:
+    lzo lzo-rle lz4 lz4hc [lz4kd] deflate zstd
+                            ^^^^^^^ 被选中的压缩器
+
+/proc/swaps:
+    /dev/block/zram0   partition   16777212   3165888   -2
+
+/sys/block/zram0/mm_stat: 3242356736 1188209342 1249591296 0 1324089344 ...
+```
+
+zram0 已注册、已被 swap on（16 GB，已用约 3 GB），
+压缩算法确实是 `lz4kd`（不是 lzo-rle、也不是其它）。
+
+## 11.2 模块全部正常加载
+
+```
+已加载模块总数        609
+msm_drm.ko            LOADED     （显示）
+xiaomi_touch.ko       LOADED     （触摸）
+swr_haptics_dlkm.ko   LOADED     （震动）
+qcom_hv_haptics.ko    LOADED
+mca_qcom_smem.ko      LOADED
+mca_charge_mievent.ko LOADED
+cnss2.ko              LOADED     （WiFi）
+adsp_loader_dlkm.ko   LOADED     （音频）
+dump_display.ko       LOADED
+mac80211.ko           LOADED
+```
+
+`dmesg` 里**没有**任何 `Unknown symbol` / `version magic` / `disagrees` /
+`Failed to load module`（只有一条无关的 `cnss: Failed to load Soft SKU License`）。
+
+> 顺带更正一处旧结论：之前的静态符号分析说 `msm_drm` / `xiaomi_touch` 等模块
+> 「缺 `cdev_tevent_*` 会被拒绝」，那是**分析方法的缺陷** ——
+> `cdev_tevent_*` 由设备上的 `mem_hooks.ko` 之类 OEM 模块在运行时提供，
+> 静态分析只看了内核导出的符号表。实测这些模块**全部加载成功**。
+
+## 11.3 黑名单**从未被触发**
+
+`/proc/modules` 里没有 `zsmalloc` / `zram` / `lzo` 这几个名字
+（它们是**内建**的，内建模块不出现在 `/proc/modules`）；
+`dmesg` 里也没有一条 `Module zsmalloc is blacklisted`。
+
+原因很直接：`/system/etc/init/hw/init.rc` 直接操作 `/sys/block/zram0/idle`、
+`/sys/block/zram0/writeback` 这些节点 —— 只有 **zram 已经内建**（或已被加载）时
+这些节点才存在。系统因此**根本没有再去加载** OEM 的 `zram.ko` / `zsmalloc.ko`，
+黑名单那套逻辑自然一次都没跑。
+
+## 11.4 结论修正
+
+| 假设 | 判定 |
+|---|---|
+| 「zram 内建 + lz4kd 黑名单会拒绝 `zram.ko`/`zsmalloc.ko` 并导致起不来」 | **被推翻**：黑名单从未触发，且 lz4kd 工作正常 |
+| 「zram 内建本身有副作用」 | **被推翻**：609 个模块照常加载，swap 正常 |
+| 「lz4kd 压缩器有副作用」 | **被推翻**：压缩器被选中并在真实负载下工作 |
+| 「上一轮起不来是因为 ACK 底座 + 自研补丁」 | **收窄为**：破坏者在 **ACK 底座本身**（缺高通/小米私有实现），而不是 zram/lz4kd/zstd 这条线 |
+
+⇒ 剩下的解释只有两个，二分已经排除了 zram/lz4kd：
+
+- **A**：纯 ACK 底座本身就起不来（缺高通私有实现：`ipc_logging`、`smem`、
+  `altmode`、`qmi`、SMI/SSR 等，文档第 7 节的符号表就是证据）；
+- **B**：ACK 底座 + 其余自研特性（SukiSU / SUSFS / KPM / WSF）之一。
+
+为了区分 A 和 B，构建了**纯 ACK 裸内核**（`plain=true`，零自研特性，
+run **47985814885**）。它刷上去若仍起不来 ⇒ **A**；若能开机 ⇒ **B**，
+破坏者在 SukiSU / SUSFS / KPM / WSF 之中，再按同样方式二分。
+
+## 11.5 V2 已经是可用的内核
+
+V2 = 厂商底座忠实复刻 + lz4kd（zram 内建）+ zstd 压缩等级参数
+（KMI 代际、KPM、WSF 见下一节），真机验证可用。
+
+**用户已确认的方向**：把厂商树自带的官方 KernelSU 换成 **SukiSU-Nova**
+—— 官方 KernelSU 没有 KPM 实现（`struct ksu_kpm_cmd` 只存在于 SukiSU 的
+`supercall.h`），而管理器需要 KPM。
+
+⇒ 已在 `scripts/20_apply_sukisu_susfs.sh` 里实现：vendor 底座 + `use_kpm=true`
+时用 SukiSU-Nova 替换树自带的 KernelSU（SUSFS 的 fs 侧代码保留树里那份，
+不重复打 susfs4ksu 补丁），并新增 `config/vendor-sukisu.config` 打开 `CONFIG_KPM`。
+全特性构建：run **47985765151**（vendor + lz4kd + zstd 负等级 + WSF + KPM）。
+
+
 
 
 
