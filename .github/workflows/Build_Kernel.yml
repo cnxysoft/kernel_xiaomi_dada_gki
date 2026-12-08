@@ -160,6 +160,8 @@ jobs:
           USE_KPM: ${{ !inputs.plain && inputs.use_kpm || false }}
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
+          # The modules are only built for the symbol audit (Module.symvers).
+          BUILD_MODULES: ${{ inputs.kernel_source == 'vendor' && 'true' || 'false' }}
         run: bash ./scripts/60_build.sh
 
       - name: Verify the kernel

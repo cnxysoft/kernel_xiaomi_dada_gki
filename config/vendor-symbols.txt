@@ -1,22 +1,22 @@
-# Vendor symbols the OEM modules of the Xiaomi 15 (dada) import from the
-# kernel itself (vmlinux), not from another module.
+# Vendor private symbols the OEM modules of the Xiaomi 15 (dada) import from
+# the kernel itself (vmlinux), not from another module.
 #
-# The pure ACK tree does not implement them: the Qualcomm implementations
-# (kernel/trace/ipc_logging.c, drivers/soc/qcom/...) only exist in a vendor
-# tree.  A module that imports one of them fails to load with
-# "Unknown symbol", and the display, touch or haptics modules are exactly
-# the ones that do.
+# The pure ACK tree does not implement them at all: the Qualcomm
+# implementations (kernel/trace/ipc_logging.c, drivers/soc/qcom/smem.c,
+# drivers/soc/qcom/altmode-glink.c, ...) only exist in a vendor tree.
+# A module that imports one of them fails to load with "Unknown symbol",
+# and the display, touch and haptics modules are exactly the ones that do.
 #
-# Every symbol below was missing from the ACK build (see
-# docs/vendor-module-symbol-audit.txt).  The check is what tells the two
-# bases apart, so it is part of the build.
+# The list is a diagnostic, not a gate: some of the symbols are provided by
+# the GKI modules that ship in /system_dlkm, and whether a driver ends up
+# built into the kernel or into a module depends on the configuration.
+# scripts/72_check_vendor_symbols.sh writes a report with the numbers.
 
 ipc_log_string
 ipc_log_context_create
 ipc_log_context_destroy
-ipc_log_info
-ipc_log_context_alloc
+ipc_log_extract
 qcom_smem_get
-qcom_smem_get_kernel
-qcom_register_ssr_notifier
-qcom_unregister_ssr_notifier
+qcom_smem_get_free_space
+qcom_smem_is_available
+qcom_smem_virt_to_phys

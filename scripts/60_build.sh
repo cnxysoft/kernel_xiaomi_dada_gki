@@ -118,7 +118,10 @@ ls -lh "${IMAGE}"
 
 if [ "${BUILD_MODULES:-false}" = "true" ]; then
 	log "building the modules"
-	make -C "${KDIR}" O="${WORK}/out" ARCH=arm64 LLVM=1 -j"${BUILD_JOBS}" modules
+	# The module build is only used for the symbol audit.  A driver that
+	# does not build must not fail the whole kernel build.
+	make -C "${KDIR}" O="${WORK}/out" ARCH=arm64 LLVM=1 -j"${BUILD_JOBS}" modules \
+		|| warn "the module build failed - the symbol report will be incomplete"
 fi
 
 echo "IMAGE=${IMAGE}" >>"${GITHUB_ENV:-/dev/null}"

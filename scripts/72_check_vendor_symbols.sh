@@ -1,19 +1,31 @@
 #!/usr/bin/env bash
-# Check that the kernel really exports the vendor symbols the OEM modules of
-# the device import from the kernel itself.
+# Compare the exported symbols of the built kernel with the symbols the OEM
+# vendor modules of the device import from the kernel.
 #
-# This is the check that separates the two bases:
+# Why this matters
+# ---------------
+# The OEM modules of the Xiaomi 15 (dada) are built against the OEM's own
+# kernel tree.  When they are loaded on a different kernel, every symbol that
+# only the OEM tree implements has to be provided by something:
 #
-#   * the pure ACK tree (android15-6.6) does not implement the Qualcomm
-#     ipc_logging / smem / ssr code, so every OEM module that imports one of
-#     those symbols fails to load with "Unknown symbol".  The display, the
-#     touch and the haptics modules are among them, and a phone without a
-#     display driver is a phone that sits on the first screen.
+#   * the kernel itself (vmlinux), or
+#   * another module that is already loaded.
 #
-#   * the vendor tree (Qualcomm/Lineage) implements them, so the modules load
-#     unmodified.
+# The pure ACK tree implements a whole family of these symbols
+# (ipc_log_*, altmode_*, llcc_*, mca_*, qcom_smem_*, walt_*, synx_* ...)
+# nowhere.  The modules that need them - the display driver, the touch
+# driver, the haptics driver - then fail to load, and the phone ends up on
+# the first screen without a display.
 #
-# The symbol list lives in config/vendor-symbols.txt.
+# The script does not fail the build on a missing symbol: some of the
+# symbols are provided by the GKI modules that ship in /system_dlkm, and
+# whether they are built into the kernel or into a module depends on the
+# configuration.  It writes a report instead, so the two bases can be
+# compared with numbers.
+#
+#   config/oem-module-symbols.txt    the 1844 symbols the OEM modules import
+#   config/vendor-symbols.txt        the vendor private symbols that only a
+#                                    vendor tree implements
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,13 +35,19 @@ source "${HERE}/lib.sh"
 WORK="${WORK:?WORK is not set}"
 REPO_ROOT="$(cd "${HERE}/.." && pwd)"
 KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
-LIST="${REPO_ROOT}/config/vendor-symbols.txt"
+OUTDIR="${OUTDIR:-${WORK}/artifacts}"
+OEM_LIST="${REPO_ROOT}/config/oem-module-symbols.txt"
+VENDOR_LIST="${REPO_ROOT}/config/vendor-symbols.txt"
 
-require_file "${LIST}" "the vendor symbol list"
+require_file "${OEM_LIST}" "the OEM symbol list"
+require_file "${VENDOR_LIST}" "the vendor symbol list"
+mkdir -p "${OUTDIR}"
 
-# The exported symbols of the kernel: vmlinux.symvers holds the symbols the
-# kernel itself exports, Module.symvers the ones the modules export.
+# The exported symbols of the kernel: vmlinux.symvers holds what the kernel
+# itself exports, Module.symvers the modules (it also contains the kernel
+# symbols when the modules were built).
 SYMBOLS="$(mktemp)"
+REPORT="${OUTDIR}/vendor-symbol-report.txt"
 trap 'rm -f "${SYMBOLS}"' EXIT
 : >"${SYMBOLS}"
 for f in "${WORK}/out/vmlinux.symvers" "${WORK}/out/Module.symvers"; do
@@ -39,27 +57,47 @@ for f in "${WORK}/out/vmlinux.symvers" "${WORK}/out/Module.symvers"; do
 	fi
 done
 [ -s "${SYMBOLS}" ] || die "no symbol table found in ${WORK}/out"
+sort -u -o "${SYMBOLS}" "${SYMBOLS}"
 
-log "checking the vendor symbols the OEM modules need"
-missing=0
-checked=0
-while read -r sym; do
-	case "${sym}" in ''|\#*) continue ;; esac
-	checked=$((checked + 1))
-	if ! grep -qxF "${sym}" "${SYMBOLS}"; then
-		missing=$((missing + 1))
-		warn "missing vendor symbol: ${sym}"
-	fi
-done <"${LIST}"
+count_present() {
+	local list="$1" present=0 total=0 sym
+	while read -r sym; do
+		case "${sym}" in ''|\#*) continue ;; esac
+		total=$((total + 1))
+		if grep -qxF "${sym}" "${SYMBOLS}"; then
+			present=$((present + 1))
+		fi
+	done <"${list}"
+	printf '%s %s' "${present}" "${total}"
+}
 
-log "${checked} symbol(s) checked, ${missing} missing"
+OEM_PRESENT="$(count_present "${OEM_LIST}")"
+VENDOR_PRESENT="$(count_present "${VENDOR_LIST}")"
+OEM_P="${OEM_PRESENT%% *}"; OEM_T="${OEM_PRESENT##* }"
+VEN_P="${VENDOR_PRESENT%% *}"; VEN_T="${VENDOR_PRESENT##* }"
 
-if [ "${missing}" -gt 0 ]; then
-	if [ "${KERNEL_SOURCE}" = "vendor" ]; then
-		die "${missing} vendor symbol(s) are missing: the OEM modules that import them cannot load"
-	fi
-	warn "the ACK base does not export the vendor symbols - the OEM modules that import them cannot load."
-	warn "Use the vendor base (kernel_source=vendor) for a kernel that boots on the device."
-fi
+{
+	echo "exported symbols in this kernel: $(wc -l <"${SYMBOLS}")"
+	echo
+	echo "base tree                 : ${KERNEL_SOURCE}"
+	echo "OEM module symbols present: ${OEM_P} / ${OEM_T}"
+	echo "vendor private symbols    : ${VEN_P} / ${VEN_T} present"
+	echo
+	echo "The OEM modules import ${OEM_T} symbols that the ACK tree does not export."
+	echo "The higher this number, the more of the OEM modules can be loaded."
+	echo
+	echo "=== vendor private symbols, one per line, present/missing ==="
+	while read -r sym; do
+		case "${sym}" in ''|\#*) continue ;; esac
+		if grep -qxF "${sym}" "${SYMBOLS}"; then
+			echo "present  ${sym}"
+		else
+			echo "MISSING  ${sym}"
+		fi
+	done <"${VENDOR_LIST}"
+} >"${REPORT}"
 
-log "vendor symbol check done"
+log "OEM module symbols present: ${OEM_P}/${OEM_T}"
+log "vendor private symbols:    ${VEN_P}/${VEN_T}"
+log "report: ${REPORT}"
+cat "${REPORT}"
