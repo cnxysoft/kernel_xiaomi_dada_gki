@@ -654,6 +654,44 @@ vermagic / 签名 / CRC / 打包 / 符号缺口全都无关。
 
 修正后的构建：run **47973670625**。
 
+## 10.5 厂商底座的配置与原厂几乎一致（CI 实测）
+
+run 47972387067（vendor + zstd 负等级）的构建日志给出了厂商底座的生效配置：
+
+```
+CONFIG_MODVERSIONS=y
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_PROTECT=y      ← 原厂也是 y
+CONFIG_ZRAM=m                    ← 原厂也是 m（模块），与我们的 ACK 版（y）相反
+CONFIG_ZRAM_WRITEBACK=y
+CONFIG_ZRAM_MULTI_COMP=y
+CONFIG_KSU=y
+CONFIG_KSU_SUSFS=y
+CONFIG_LOCALVERSION="-android15-8-4k"
+```
+
+也就是说：**厂商底座默认就把 zram 做成模块，和原厂一模一样**；
+上一轮出问题的 ACK 配置却把 `CONFIG_ZRAM` / `CONFIG_ZSMALLOC` 改成了内建（`y`）。
+内建 zram 会让 lz4kd 补丁里的 `custom_module_blacklist` 生效，
+从而在加载阶段直接拒绝设备自带的 `zram.ko` / `zsmalloc.ko` ——
+这条链路同时满足「在 ACK 侧」「在原厂侧不触发」「能解释多个模块加载失败」三个条件。
+
+⇒ 下一刀（run 47973670625）就是把 zram 内建 + lz4kd + 黑名单改动整套加到厂商底座上，
+看它是否复现上一轮的失败；若失败，再用 `lz4kd_module_blacklist=false` 把黑名单那一段单独摘掉。
+
+## 10.6 zstd 负等级：可以基本排除
+
+run 47972387067 构建成功，verify 步骤确认镜像里：
+
+```
+zstd compression level parameter: present
+```
+
+补丁本身把原来写死的 level 3 换成一个带 clamp 的 module param，**默认行为与原厂完全一致**，
+唯一的新东西是一个可调参数和 `READ_ONCE()` 读取。除非它引入了编译期之外的运行期问题
+（可能性很低），它不是上一轮起不来的原因。产物在 `artifacts/vendortrace-zstdneg/`。
+
+
 
 
 
