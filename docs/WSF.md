@@ -98,11 +98,21 @@ CONFIG_WSF_LOCK_DEVICE="/dev/block/by-name/<分区>"
 
 ### 解锁
 
-锁住以后想刷回旧内核，有两种办法：
+锁住以后想刷回旧内核，有三种办法：
 
-1. 用带 `wsf.unlock=1` 的内核启动一次：这条启动会**清空**锁记录并正常启动，
+1. **用 KernelSU supercall 解锁（推荐，不需要重启）**：
+   内核里有一个专用的 ioctl 命令 `KSU_IOCTL_WSF_UNLOCK`（`_IO('K', 201)`，即 `0x4BC9`），
+   只有**管理器**或 **root** 能调用它（权限检查是 `manager_or_root`），
+   调用后立刻清空锁记录，**不用重启**。
+   调用方是普通进程时返回 `-EPERM`。
+   > 这个命令在 `patches/sukisu/0005-sukisu-wsf-unlock-through-the-supercall.patch` 里
+   > 加进 SukiSU-Nova 的 ioctl 表，驱动侧的实现由
+   > `patches/0006-misc-wsf-export-the-runtime-unlock.patch` 导出
+   > （`wsf_antidowngrade_unlock()`）。
+2. 用带 `wsf.unlock=1` 的内核启动一次：这条启动会**清空**锁记录并正常启动，
    之后再刷旧内核，它就会按自己的版本重新上锁；
-2. 直接从系统里把那个分区的第 1 扇区清零（`dd`），效果一样。
+   （这是内核进不去系统、也没法调用 supercall 时的兜底手段。）
+3. 直接从系统里把那个分区的第 1 扇区清零（`dd`），效果一样。
 
 > ⚠️ 锁分区一定要选一个**不会被别的功能使用**、但**可写且持久**的分区。
 > 写错分区有变砖风险。仓库不预设任何默认分区，就是因为每台机器的分区布局不一样。
