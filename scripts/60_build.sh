@@ -85,6 +85,14 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	# on.  Do not force the ACK settings here.
 	assert_config CONFIG_KSU y
 	assert_config CONFIG_APEX_RELAX_GKI_MODULE_KMI y
+	if [ "${USE_LZ4KD:-true}" = "true" ]; then
+		# The lz4kd compressor has to be really compiled in, otherwise the
+		# build would be an exact copy of the baseline and the test on the
+		# device would prove nothing.
+		assert_config CONFIG_CRYPTO_LZ4KD y
+		assert_config CONFIG_ZRAM_DEF_COMP_LZ4KD y
+		assert_config CONFIG_ZRAM y
+	fi
 else
 	assert_config CONFIG_MODULE_SIG_PROTECT n
 	assert_config CONFIG_ZRAM y

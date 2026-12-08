@@ -240,6 +240,14 @@ AKSH
 fi
 
 # ------------------------------------------------------------- build info
+# The effective configuration, so that a tester can prove which features are
+# really in the image without having to rebuild it.
+CONFIG_FILE="${WORK}/out/.config"
+if [ -f "${CONFIG_FILE}" ]; then
+	cp -f "${CONFIG_FILE}" "${OUTDIR}/kernel.config"
+	log "config: ${OUTDIR}/kernel.config"
+fi
+
 # The feature list is built from what was actually enabled, so it never
 # claims something that is not in the image.
 KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"

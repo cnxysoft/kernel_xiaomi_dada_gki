@@ -24,6 +24,7 @@ _extract/
 # scratch: the throwaway analysis scripts
 tmp_*.sh
 tmp_*.py
+tmp_*.ps1
 
 # editors
 *.swp

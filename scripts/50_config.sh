@@ -33,8 +33,20 @@ else
 fi
 require_file "${FRAGMENT}" "the local configuration fragment"
 
-log "collecting the symbols of the local fragment"
-SYMBOLS="$(sed -n -E 's/^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*| is not set).*/\2/p' "${FRAGMENT}" | sort -u)"
+# The lz4kd compressor needs its own defconfig lines: the patch only adds
+# the Kconfig declarations, so without the fragment the compressor would
+# never be compiled in and the "lz4kd" build would be an exact copy of the
+# baseline.  Only the vendor base needs it - the ACK base gets the very same
+# symbols from config/dada.config.
+FRAGMENTS=("${FRAGMENT}")
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_LZ4KD:-true}" = "true" ]; then
+	LZ4KD_FRAGMENT="${REPO_ROOT}/config/vendor-lz4kd.config"
+	require_file "${LZ4KD_FRAGMENT}" "the vendor lz4kd configuration"
+	FRAGMENTS+=("${LZ4KD_FRAGMENT}")
+fi
+
+log "collecting the symbols of the local fragments"
+SYMBOLS="$(cat "${FRAGMENTS[@]}" | sed -n -E 's/^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*| is not set).*/\2/p' | sort -u)"
 [ -n "${SYMBOLS}" ] || die "the fragment does not define any symbol"
 
 log "removing the upstream values of those symbols"
@@ -72,6 +84,12 @@ else
 	# the fragment must not mention it in this case.
 	log "dropping the WSF symbols from the fragment (WSF disabled)"
 	grep -v '^CONFIG_WSF_' "${FRAGMENT}" >>"${DEFCONFIG}"
+fi
+
+# The lz4kd compressor on the vendor base.
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_LZ4KD:-true}" = "true" ]; then
+	printf '\n# --- lz4kd zram for the vendor base ---\n' >>"${DEFCONFIG}"
+	cat "${LZ4KD_FRAGMENT}" >>"${DEFCONFIG}"
 fi
 
 # The Qualcomm platform drivers are optional: the stock kernel of the device
