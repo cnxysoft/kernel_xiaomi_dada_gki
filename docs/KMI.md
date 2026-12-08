@@ -243,9 +243,10 @@ A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是�
 | 结论 | 状态 | 依据 |
 |---|---|---|
 | **主因：底座缺少厂商私有实现，原厂模块大量加载失败** | ✅ 已确认 | 我们的 ACK 构建导出表里**没有** `ipc_log_string` 等符号（本地实测：17116 个导出符号里一个都没有）；原厂 `msm_drm.ko` / `xiaomi_touch.ko` / `qcom-hv-haptics.ko` / `cnss2.ko` 都 import 这些符号 → 这些模块**加载即失败** → 显示/触摸/震动/WiFi 全起不来 → **卡第一屏、无震动**；模块加载失败引发的看门狗重启 → **反复重启**。两个症状同一个原因。 |
-| **底座换成厂商树后符号就齐了** | ✅ 已确认（源码级） | 厂商树里**有** `kernel/trace/ipc_logging.c`（高通 `ipc_log_string` 的实现）、`drivers/soc/qcom/altmode-glink.c`、`llcc-qcom.c` 等；ACK 官方树里逐个 grep 都是 `NOT-IN-ACK` |
+| **底座换成厂商树后，厂商实现才在** | ✅ 已确认（源码级） | 厂商树里**有**高通实现源码：`kernel/trace/ipc_logging.c`（`ipc_log_string` / `ipc_log_context_create` / `ipc_log_context_destroy` 都是 `EXPORT_SYMBOL`）、`drivers/soc/qcom/altmode-glink.c`、`llcc-qcom.c`、`smem.c`（`qcom_smem_get`）、`qcom_glink_ssr.c` …；ACK 官方树里逐个 grep 都是 `NOT-IN-ACK`。**注意**：这些驱动在厂商树里是 `tristate`，编进内核还是编成模块取决于配置（厂商 `gki_defconfig` 里 `CONFIG_IPC_LOGGING` / `CONFIG_QCOM_SMEM` 并没有显式打开），所以「符号最终由谁提供」要看编译结果 —— 仓库里的 `scripts/72_check_vendor_symbols.sh` 会把导出表和 1844 个 OEM 符号做数量对比，报告写进产物 `vendor-symbol-report.txt` |
 | **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ⚠️ **次因嫌疑，未排除** | 之前的 `boot.img` 是**从零合成**的（header v3、只有内核），从未核对过原厂 boot 分区里到底有没有 ramdisk / 附加设备树。本仓库现在提供 `mkbootimg.py --stock`（原厂镜像逐字节保留、只换内核 payload）和 `inspect_bootimg.py`（读原厂镜像），但**还没有原厂 boot.img 可验证** |
 | 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ 嫌疑已降低 | CI 里 `use_*` 全关的纯 ACK 6.6.118 构建（run 47951999163）能编出来；但它同样缺厂商符号，所以**编译成功 ≠ 能开机**，这条证据不足以把补丁摘干净 |
+| **E. SELinux 强制模式** | ⚠️ 次因嫌疑 | 能开机的那个内核 `gki_defconfig` 里带着 `CONFIG_SECURITY_SELINUX_DEVELOP=y`（**开机阶段先 permissive，之后才 enforce**），并在注释里写明「keep SELinux in permissive/develop mode after boot」。纯 ACK 树默认是 enforce。开机阶段 SELinux 处于 enforce 时，`vendor_dlkm` 里那些模块可能被策略拒绝加载 → 显示/震动模块起不来 → 同样是「卡第一屏无震动」。厂商底座自带这个设置，ACK 底座没有 |
 
 ### 为什么「社区纯 ACK 树能开机」不再是反证
 

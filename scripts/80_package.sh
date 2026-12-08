@@ -176,11 +176,12 @@ if has anykernel; then
 
 properties() { '
 kernel.string=${KERNEL_NAME} ${RELEASE} (${AK3_FEATURES})
-do.devicecheck=1
+do.devicecheck=0
 do.modules=0
 do.systemless=0
 do.cleanup=1
 do.cleanuponabort=0
+do.check_boot_version=0
 device.name1=dada
 device.name2=Xiaomi 15
 device.name3=23127PN0CC
