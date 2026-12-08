@@ -169,6 +169,7 @@ jobs:
       - name: Apply the configuration
         env:
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
+          USE_KPM: ${{ !inputs.plain && inputs.use_kpm || false }}
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           VENDOR_PLATFORM_DRIVERS: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_platform_drivers || false }}
           VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}

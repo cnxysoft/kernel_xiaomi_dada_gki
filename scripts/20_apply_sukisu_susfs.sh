@@ -48,78 +48,78 @@ SUSFS_REPOS=(
 [ -d "${KDIR}/drivers" ] || die "expected the kernel tree at ${KDIR}"
 KSU_DIR="${WORK}/KernelSU"
 
-if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
-	# The vendor tree already vendors KernelSU (tiann) with SUSFS grafted
-	# in.  Grafting SukiSU on top of it would collide with that tree, so
-	# the vendor base keeps the root implementation it ships with.
-	log "vendor base: the tree already ships KernelSU with SUSFS, skipping SukiSU"
-	echo "KSU_SHA=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
-	echo "SUSFS_VERSION=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
-	exit 0
-fi
-
-if [ "${USE_SUKISU}" != "true" ]; then
-	log "SukiSU disabled: building a bare ACK kernel (no root, no SUSFS, no KPM)"
-	echo "KSU_SHA=none" >>"${GITHUB_ENV:-/dev/null}"
-	echo "SUSFS_VERSION=none" >>"${GITHUB_ENV:-/dev/null}"
-	exit 0
-fi
-
 # ------------------------------------------------------------------- SukiSU
-if [ ! -d "${KSU_DIR}/.git" ]; then
-	cloned=0
-	for repo in "${KSU_REPOS[@]}"; do
-		log "cloning SukiSU from ${repo}"
-		rm -rf "${KSU_DIR}.tmp"
-		if git clone --quiet --filter=blob:none --no-tags "${repo}" "${KSU_DIR}.tmp"; then
-			rm -rf "${KSU_DIR}"
-			mv "${KSU_DIR}.tmp" "${KSU_DIR}"
-			cloned=1
-			break
-		fi
-		warn "clone failed: ${repo}"
-		rm -rf "${KSU_DIR}.tmp"
-	done
-	[ "${cloned}" = "1" ] || die "unable to clone SukiSU from any mirror"
-fi
+#
+# Clone the pinned SukiSU revision and wire its driver into the kernel build
+# system, exactly like the upstream kernel/setup.sh does (symlink + Makefile
+# + Kconfig).
+clone_sukisu() {
+	if [ ! -d "${KSU_DIR}/.git" ]; then
+		cloned=0
+		for repo in "${KSU_REPOS[@]}"; do
+			log "cloning SukiSU from ${repo}"
+			rm -rf "${KSU_DIR}.tmp"
+			if git clone --quiet --filter=blob:none --no-tags "${repo}" "${KSU_DIR}.tmp"; then
+				rm -rf "${KSU_DIR}"
+				mv "${KSU_DIR}.tmp" "${KSU_DIR}"
+				cloned=1
+				break
+			fi
+			warn "clone failed: ${repo}"
+			rm -rf "${KSU_DIR}.tmp"
+		done
+		[ "${cloned}" = "1" ] || die "unable to clone SukiSU from any mirror"
+	fi
 
-log "checking out SukiSU ${KSU_REF}"
-git -C "${KSU_DIR}" fetch --quiet --filter=blob:none origin "${KSU_REF}" 2>/dev/null \
-	|| git -C "${KSU_DIR}" fetch --quiet origin
-git -C "${KSU_DIR}" cat-file -e "${KSU_REF}^{commit}" 2>/dev/null \
-	|| die "the pinned SukiSU revision ${KSU_REF} is not in this clone"
-git -C "${KSU_DIR}" checkout --quiet --detach "${KSU_REF}"
-KSU_SHA="$(git -C "${KSU_DIR}" rev-parse HEAD)"
-log "SukiSU revision: ${KSU_SHA}"
+	log "checking out SukiSU ${KSU_REF}"
+	git -C "${KSU_DIR}" fetch --quiet --filter=blob:none origin "${KSU_REF}" 2>/dev/null \
+		|| git -C "${KSU_DIR}" fetch --quiet origin
+	git -C "${KSU_DIR}" cat-file -e "${KSU_REF}^{commit}" 2>/dev/null \
+		|| die "the pinned SukiSU revision ${KSU_REF} is not in this clone"
+	git -C "${KSU_DIR}" checkout --quiet --detach "${KSU_REF}"
+	KSU_SHA="$(git -C "${KSU_DIR}" rev-parse HEAD)"
+	log "SukiSU revision: ${KSU_SHA}"
 
-[ -f "${KSU_DIR}/kernel/Kconfig" ] || die "SukiSU tree is broken: no kernel/Kconfig"
+	[ -f "${KSU_DIR}/kernel/Kconfig" ] || die "SukiSU tree is broken: no kernel/Kconfig"
 
-# Wire the driver into the kernel build system, exactly like the upstream
-# kernel/setup.sh does (symlink + Makefile + Kconfig).
-rm -rf "${KDIR}/drivers/kernelsu"
-ln -sfn "${KSU_DIR}/kernel" "${KDIR}/drivers/kernelsu"
-grep -q 'obj-$(CONFIG_KSU) += kernelsu/' "${KDIR}/drivers/Makefile" \
-	|| printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >>"${KDIR}/drivers/Makefile"
-grep -q 'source "drivers/kernelsu/Kconfig"' "${KDIR}/drivers/Kconfig" \
-	|| sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "${KDIR}/drivers/Kconfig"
+	# Wire the driver into the kernel build system.
+	rm -rf "${KDIR}/drivers/kernelsu"
+	ln -sfn "${KSU_DIR}/kernel" "${KDIR}/drivers/kernelsu"
+	grep -q 'obj-$(CONFIG_KSU) += kernelsu/' "${KDIR}/drivers/Makefile" \
+		|| printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >>"${KDIR}/drivers/Makefile"
+	grep -q 'source "drivers/kernelsu/Kconfig"' "${KDIR}/drivers/Kconfig" \
+		|| sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "${KDIR}/drivers/Kconfig"
 
-grep -q 'kernelsu' "${KDIR}/drivers/Makefile" || die "drivers/Makefile not wired"
-grep -q 'drivers/kernelsu/Kconfig' "${KDIR}/drivers/Kconfig" || die "drivers/Kconfig not wired"
-log "root driver wired: $(readlink "${KDIR}/drivers/kernelsu")"
+	grep -q 'kernelsu' "${KDIR}/drivers/Makefile" || die "drivers/Makefile not wired"
+	grep -q 'drivers/kernelsu/Kconfig' "${KDIR}/drivers/Kconfig" || die "drivers/Kconfig not wired"
+	log "root driver wired: $(readlink "${KDIR}/drivers/kernelsu")"
 
-# The SukiSU tree must provide the SUSFS symbols, otherwise kconfig silently
-# drops every CONFIG_KSU_SUSFS* line we add later.
-if [ "${USE_SUSFS}" = "true" ]; then
-	grep -q 'KSU_SUSFS' "${KSU_DIR}/kernel/Kconfig" \
-		|| die "the SukiSU revision has no KSU_SUSFS symbols (wrong branch?)"
-	log "SukiSU provides the KSU_SUSFS symbols"
-fi
-grep -q 'config KPM' "${KSU_DIR}/kernel/Kconfig" \
-	|| die "the SukiSU revision has no CONFIG_KPM"
-log "KPM support present"
+	# The SukiSU tree must provide the SUSFS symbols, otherwise kconfig
+	# silently drops every CONFIG_KSU_SUSFS* line we add later.
+	if [ "${USE_SUSFS}" = "true" ]; then
+		grep -q 'KSU_SUSFS' "${KSU_DIR}/kernel/Kconfig" \
+			|| die "the SukiSU revision has no KSU_SUSFS symbols (wrong branch?)"
+		log "SukiSU provides the KSU_SUSFS symbols"
+	fi
+	grep -q 'config KPM' "${KSU_DIR}/kernel/Kconfig" \
+		|| die "the SukiSU revision has no CONFIG_KPM"
+	log "KPM support present"
+}
 
 # -------------------------------------------------------------------- SUSFS
-if [ "${USE_SUSFS}" = "true" ]; then
+#
+# The SUSFS file system side: the new files plus the patch that hooks them
+# into the VFS.  When the tree already carries SUSFS (the vendor tree ships it
+# grafted in), the patch is not applied a second time.
+apply_susfs() {
+	if [ -f "${KDIR}/include/linux/susfs.h" ]; then
+		log "the tree already carries SUSFS, not applying the SUSFS patch again"
+		SUSFS_VER="$(sed -n -E 's/^#define SUSFS_VERSION[[:space:]]+"(.*)"/\1/p' \
+			"${KDIR}/include/linux/susfs.h" | head -n1 || true)"
+		log "SUSFS version (from the tree): ${SUSFS_VER:-unknown}"
+		return 0
+	fi
+
 	SUS="${WORK}/susfs4ksu"
 	if [ ! -d "${SUS}/.git" ]; then
 		cloned=0
@@ -148,8 +148,6 @@ if [ "${USE_SUSFS}" = "true" ]; then
 	SUSFS_VER="$(grep -m1 'SUSFS_VERSION' "${SUS}/kernel_patches/include/linux/susfs.h" | cut -d'"' -f2)"
 	log "SUSFS version: ${SUSFS_VER}"
 
-	# The kernel side of SUSFS: the new files first, then the patch that
-	# hooks them into the VFS.
 	log "copying the SUSFS kernel files"
 	cp -r "${SUS}/kernel_patches/fs/." "${KDIR}/fs/"
 	cp -r "${SUS}/kernel_patches/include/linux/." "${KDIR}/include/linux/"
@@ -158,6 +156,54 @@ if [ "${USE_SUSFS}" = "true" ]; then
 	require_file "${KPATCH}" "the SUSFS kernel patch"
 	log "applying ${KPATCH##*/}"
 	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${KPATCH}"
+}
+
+# --------------------------------------------------------------- vendor base
+if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
+	if [ "${USE_KPM:-true}" != "true" ]; then
+		# The vendor tree ships the official KernelSU (tiann) with SUSFS
+		# grafted in.  The official KernelSU has no KPM support and the
+		# manager that matters here needs it, so the tree's root
+		# implementation is only kept when KPM is not wanted.
+		log "vendor base: the tree ships KernelSU with SUSFS, keeping it (KPM disabled)"
+		echo "KSU_SHA=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
+		echo "SUSFS_VERSION=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
+		exit 0
+	fi
+
+	# Replace the tree's root implementation with SukiSU-Nova: it carries
+	# the KPM implementation (the KPM command structure lives in its
+	# supercall.h, the official KernelSU does not have it).
+	log "vendor base: replacing the tree's KernelSU with SukiSU-Nova (KPM support)"
+	clone_sukisu
+
+	if [ "${USE_SUSFS}" = "true" ]; then
+		apply_susfs
+	else
+		log "SUSFS disabled"
+	fi
+
+	{
+		echo "KSU_SHA=${KSU_SHA}"
+		echo "SUSFS_VERSION=${SUSFS_VER:-vendor-tree}"
+	} >>"${GITHUB_ENV:-/dev/null}"
+
+	log "root integration done (KSU=${KSU_SHA}, susfs=${USE_SUSFS}, kpm=${USE_KPM})"
+	exit 0
+fi
+
+# ----------------------------------------------------------------- ACK base
+if [ "${USE_SUKISU}" != "true" ]; then
+	log "SukiSU disabled: building a bare ACK kernel (no root, no SUSFS, no KPM)"
+	echo "KSU_SHA=none" >>"${GITHUB_ENV:-/dev/null}"
+	echo "SUSFS_VERSION=none" >>"${GITHUB_ENV:-/dev/null}"
+	exit 0
+fi
+
+clone_sukisu
+
+if [ "${USE_SUSFS}" = "true" ]; then
+	apply_susfs
 else
 	log "SUSFS disabled"
 fi

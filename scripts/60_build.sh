@@ -98,6 +98,14 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 		assert_config CONFIG_ZSMALLOC y
 		assert_config CONFIG_ZRAM_DEF_COMP_LZORLE y
 	fi
+	if [ "${USE_WSF:-false}" = "true" ]; then
+		assert_config CONFIG_WSF_ANTIDOWNGRADE y
+	fi
+	if [ "${USE_KPM:-true}" = "true" ]; then
+		# SukiSU-Nova carries the KPM implementation; without this the
+		# manager cannot load any KPM module.
+		assert_config CONFIG_KPM y
+	fi
 else
 	assert_config CONFIG_MODULE_SIG_PROTECT n
 	assert_config CONFIG_ZRAM y

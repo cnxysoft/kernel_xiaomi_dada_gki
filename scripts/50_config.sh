@@ -52,6 +52,18 @@ if [ "${KSU_IN_TREE}" = "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]
 	require_file "${ZRAM_FRAGMENT}" "the vendor built-in zram configuration"
 	FRAGMENTS+=("${ZRAM_FRAGMENT}")
 fi
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_WSF:-false}" = "true" ]; then
+	WSF_FRAGMENT="${REPO_ROOT}/config/vendor-wsf.config"
+	require_file "${WSF_FRAGMENT}" "the vendor WSF configuration"
+	FRAGMENTS+=("${WSF_FRAGMENT}")
+fi
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_KPM:-true}" = "true" ]; then
+	# SukiSU-Nova carries the KPM implementation, but its Kconfig defaults
+	# CONFIG_KPM to "n".
+	SUKISU_FRAGMENT="${REPO_ROOT}/config/vendor-sukisu.config"
+	require_file "${SUKISU_FRAGMENT}" "the vendor root configuration"
+	FRAGMENTS+=("${SUKISU_FRAGMENT}")
+fi
 
 log "collecting the symbols of the local fragments"
 SYMBOLS="$(cat "${FRAGMENTS[@]}" | sed -n -E 's/^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*| is not set).*/\2/p' | sort -u)"
@@ -104,6 +116,18 @@ fi
 if [ "${KSU_IN_TREE}" = "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
 	printf '\n# --- built-in zram for the vendor base ---\n' >>"${DEFCONFIG}"
 	cat "${ZRAM_FRAGMENT}" >>"${DEFCONFIG}"
+fi
+
+# The WSF anti-downgrade lock on the vendor base.
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_WSF:-false}" = "true" ]; then
+	printf '\n# --- WSF anti-downgrade lock ---\n' >>"${DEFCONFIG}"
+	cat "${WSF_FRAGMENT}" >>"${DEFCONFIG}"
+fi
+
+# The root configuration (KPM) on the vendor base.
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_KPM:-true}" = "true" ]; then
+	printf '\n# --- SukiSU-Nova with KPM ---\n' >>"${DEFCONFIG}"
+	cat "${SUKISU_FRAGMENT}" >>"${DEFCONFIG}"
 fi
 
 # The Qualcomm platform drivers are optional: the stock kernel of the device
