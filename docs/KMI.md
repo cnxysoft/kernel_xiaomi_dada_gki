@@ -216,4 +216,71 @@ Android GKI 对「受保护符号」有一套机制（`kernel/module/gki_module.
 A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是不是根因，
 用原厂镜像重打包都是更安全的做法**。
 
+---
+
+# 7. 2026-12 根因结论：底座错了，不是补丁错了
+
+## 7.1 新情报
+
+用户补充了一条决定性线索：
+
+> `https://github.com/3aTup0k/kernel_qcom_sm8750_build` 这个仓库的 release 内核**可以进系统**。
+
+查这个仓库后，事实链如下：
+
+| 事实 | 出处 |
+|---|---|
+| 它的内核源不是 ACK，而是 `3aTup0k/android_kernel_qcom_sm8750` 分支 `lineage-23.2` | 该仓库 `.github/workflows/build.yml` 的 `KERNEL_REPO` / `KERNEL_REF` |
+| 那是一棵 **Lineage/OGKI 风格的完整厂商树**（3.4 GB，含 `apex-patches/`、`Android.bp`、`drivers/kernelsu`），内核版本 **6.6.144** | `Makefile`（`SUBLEVEL = 144`）、仓库文件树 |
+| 它用 `make O=out gki_defconfig && make Image` 构建，**用的是树自带的 `arch/arm64/configs/gki_defconfig`** | 该仓库 README「How it builds」 |
+| 它的 `gki_defconfig` 里带着 `CONFIG_APEX_RELAX_GKI_MODULE_KMI=y`（= 它自称的 "KMI module restrictions lifted"）、`CONFIG_MODULE_SIG_PROTECT=y`、`CONFIG_TRIM_UNUSED_KSYMS` 未设置、`CONFIG_LTO_NONE=y`、`CONFIG_SECURITY_SELINUX_DEVELOP=y` | 该仓库的 `arch/arm64/configs/gki_defconfig` |
+| 它的安装包是 AnyKernel3，`block=boot`、`split_boot` 后走 `flash_boot`/`write_boot` | 该仓库 `anykernel/anykernel.sh` |
+
+也就是说：**用户能开机的那个内核，底座根本不是纯 ACK 树，而是一棵带高通厂商实现的树。**
+
+## 7.2 根因判断
+
+| 结论 | 状态 | 依据 |
+|---|---|---|
+| **主因：底座缺少厂商私有实现，原厂模块大量加载失败** | ✅ 已确认 | 我们的 ACK 构建导出表里**没有** `ipc_log_string` 等符号（本地实测：17116 个导出符号里一个都没有）；原厂 `msm_drm.ko` / `xiaomi_touch.ko` / `qcom-hv-haptics.ko` / `cnss2.ko` 都 import 这些符号 → 这些模块**加载即失败** → 显示/触摸/震动/WiFi 全起不来 → **卡第一屏、无震动**；模块加载失败引发的看门狗重启 → **反复重启**。两个症状同一个原因。 |
+| **底座换成厂商树后符号就齐了** | ✅ 已确认（源码级） | 厂商树里**有** `kernel/trace/ipc_logging.c`（高通 `ipc_log_string` 的实现）、`drivers/soc/qcom/altmode-glink.c`、`llcc-qcom.c` 等；ACK 官方树里逐个 grep 都是 `NOT-IN-ACK` |
+| **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ⚠️ **次因嫌疑，未排除** | 之前的 `boot.img` 是**从零合成**的（header v3、只有内核），从未核对过原厂 boot 分区里到底有没有 ramdisk / 附加设备树。本仓库现在提供 `mkbootimg.py --stock`（原厂镜像逐字节保留、只换内核 payload）和 `inspect_bootimg.py`（读原厂镜像），但**还没有原厂 boot.img 可验证** |
+| 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ 嫌疑已降低 | CI 里 `use_*` 全关的纯 ACK 6.6.118 构建（run 47951999163）能编出来；但它同样缺厂商符号，所以**编译成功 ≠ 能开机**，这条证据不足以把补丁摘干净 |
+
+### 为什么「社区纯 ACK 树能开机」不再是反证
+
+`zesshiru/android_kernel_xiaomi_sm8750` 是纯 ACK 6.6.139，**同样没有**那些厂商私有符号。
+它「能开机」只能说明它至少没有在**更早的阶段**挂掉；它是否真的把显示/触摸/震动全部带起来，
+没有证据。而用户手里**确定能用**的那份内核，底座是厂商树 —— 这条证据的权重更高。
+
+## 7.3 修复方案：底座换成厂商树（`kernel_source=vendor`）
+
+CI 新增输入 `kernel_source`：
+
+| 取值 | 底座 | 状态 |
+|---|---|---|
+| `ack` | 纯 AOSP common（`android15-6.6-*` tag） | 作为二分对照组保留，**不保证能开机** |
+| `vendor` | `3aTup0k/android_kernel_qcom_sm8750` @ `lineage-23.2`（6.6.144，厂商树） | **新的主底座** |
+
+`vendor` 模式下的行为：
+
+- `00_fetch_kernel.sh`：克隆厂商树；树自带 git 仓库，release 串自动带上 `-g<hash>`；
+- `20_apply_sukisu_susfs.sh`：**跳过** —— 厂商树自带 KernelSU(tiann) + SUSFS，重复 graft 会冲突；
+- `40_apply_patches.sh`：**跳过** —— 0001/0002 是按 ACK 树写的，厂商树有自己的一套模块/KMI 处理
+  （`CONFIG_APEX_RELAX_GKI_MODULE_KMI`），要在厂商树上单独移植；
+- `50_config.sh`：**只改版本串**（`CONFIG_LOCALVERSION="-android15-8-4k"`），厂商自带的配置原样保留
+  —— 这正是「和原厂模块对齐」的关键；
+- `72_check_vendor_symbols.sh`（新增）：构建完检查 `config/vendor-symbols.txt` 里那批
+  厂商符号**是否真的被导出**，vendor 模式下缺一个就**直接让构建失败**。
+  这样「底座选错」不会再悄悄溜过去。
+
+## 7.4 仍需真机确认
+
+1. **原厂 `boot.img`**（`fastboot fetch boot boot_stock.img`）——
+   用来核对 ramdisk / 附加 DTB / 压缩格式，并用 `mkbootimg.py --stock` 重打包，
+   彻底排除次因「打包方式」。
+2. **`adb shell ls /system_dlkm/lib/modules`** —— 确认 GKI 模块是否也提供 `drm_dp_*` 之类符号。
+3. **刷 vendor 底座的产物后**，看 `dmesg | grep -i "unknown symbol"` 是否为空，
+   以及 `lsmod` 里有没有 `msm_drm` / `xiaomi_touch`。
+
 

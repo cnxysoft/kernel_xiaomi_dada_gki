@@ -3,6 +3,11 @@
 本文只讲**怎么把内核刷进去、怎么安全回退、以及刷完怎么确认模块加载是否恢复**。
 刷不起来的根因分析见 [docs/KMI.md](KMI.md)。
 
+> ⚠️ **刷之前先看这一条**：2026-12 那次「卡第一屏 / 反复重启」的根因已经定位 ——
+> **底座用了纯 ACK 树，导出的符号不足以加载原厂的显示 / 触摸 / 震动模块**。
+> 请用 **`kernel_source=vendor`**（厂商树 6.6.144）编出来的产物，
+> artifact 名字里带 `vendor`。详见 [docs/KMI.md 第 7 节](KMI.md#7-2026-12-根因结论底座错了不是补丁错了)。
+
 ---
 
 ## 0. 先备份原厂 boot（必做，2 分钟）
@@ -225,15 +230,20 @@ adb shell dumpsys display 2>/dev/null | grep -i 'mDisplayId\|device' | head
 
 按这个顺序做，每一步只改一个变量：
 
+0. **先确认产物是哪个底座编的**：artifact 名字里必须带 `vendor`。
+   纯 ACK 底座（artifact 名字里带 `ack`）**导出的符号不足以加载原厂显示/触摸/震动模块**，
+   刷上去的表现就是「卡第一屏、无震动 / 反复重启」——
+   这是 2026-12 那次失败的**主因**，不是打包问题。
 1. **先确认是内核还是打包**：`fastboot flash boot boot_stock.img` 能开机 → 打包/内核问题；
    不能开机 → 与本仓库无关（分区或固件问题）。
 2. **换成用原厂 boot 重打包的镜像**（第 1 节）。如果这样能开机 → 之前是 boot.img 缺
    ramdisk / 设备树，不是内核的问题。
 3. **关掉所有自研特性再试**：CI 里把 `use_susfs`、`use_kpm`、`use_lz4kd`、`use_wsf`
-   全部设为 false，只留最纯的 ACK 内核（+SukiSU）。能开机 → 某个自研补丁的问题；
+   全部设为 false，只留最纯的内核。能开机 → 某个自研补丁的问题；
    仍不能开机 → 与自研补丁无关。
-4. **换基线**：把 `kernel_tag` 换成更接近原厂构建时间的 android15-6.6 tag
-   （例如 6.6.139 一代），原厂内核是 2026-08 构建的，2026-01 的 r37 偏旧。
+4. **换基线**：如果用的是 `kernel_source=ack`，换成 `kernel_source=vendor`
+   （厂商树 6.6.144）。厂商树带 `CONFIG_APEX_RELAX_GKI_MODULE_KMI`，
+   原厂模块可以原样加载。
 5. **拿日志**：`adb shell dmesg`（如果能进系统）或从 ramoops 里取：
 
 ```bash

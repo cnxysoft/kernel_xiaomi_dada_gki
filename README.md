@@ -5,30 +5,36 @@
 | 项目 | 值 |
 |---|---|
 | 机型 | 小米 15 / dada / SM8750 |
-| 基线 | Google 官方 ACK `android15-6.6` |
-| 内核版本 | **6.6.118** |
-| KMI | **android15-8**（`6.6.118-android15-8`） |
+| 基线 | **厂商底座**（Lineage/OGKI 风格完整树，6.6.144）或纯 ACK `android15-6.6` |
+| 内核版本 | **6.6.144**（厂商底座）/ 6.6.118（纯 ACK 对照组） |
+| KMI | **android15-8** |
 | 页面大小 | 4K（`CONFIG_ARM64_4K_PAGES`，与原厂一致） |
 | 编译器 | AOSP 官方 clang `r510928`（与该 tag 发布时一致） |
-| 源码 tag | `android15-6.6-2026-01_r37`（可切换，见下） |
+| 底座切换 | CI 输入 `kernel_source`：`vendor`（主）/ `ack`（对照组） |
 | 构建方式 | 原生 `make`（不用 Bazel/Kleaf），几分钟出镜像 |
 
 > 与原厂 `vendor_dlkm` / `system_dlkm` 模块的兼容性是这个仓库最核心的部分，
 > 做法和原因都写在 [docs/KMI.md](docs/KMI.md)，**改动配置前请先读一遍**。
 
-> ### ⚠️ 已知问题：2026-12 真机启动失败（尚未定位到唯一根因）
+> ### ⚠️ 已知问题：2026-12 真机启动失败 —— **根因已定位：底座不对**
 >
 > 上一轮产物在真机上**起不来**：刷 AnyKernel3 包卡在第一屏无震动，直接
 > `fastboot flash boot boot.img` 反复重启。设备未变砖（刷回原厂 boot 正常）。
 >
-> 已用源码和原厂模块逐条排查，**已排除**：内核代际不匹配、vermagic/release 串、
-> 模块签名与 AVB、符号 CRC。**仍未定位**，剩余候选与验证顺序见
-> [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)。
+> **根因**：底座用的是**纯 ACK 树**，它不包含高通厂商私有实现
+> （`ipc_log_*`、`mca_*`、`qcom_smem_*`、`altmode_*` …）。
+> 原厂 `msm_drm.ko`（显示）、`xiaomi_touch.ko`（触摸）、
+> `qcom-hv-haptics.ko`（震动）、`cnss2.ko`（WiFi）都 import 这些符号，
+> 加载即失败 → **显示/触摸/震动/WiFi 全起不来 → 卡第一屏、无震动**，
+> 随后看门狗重启 → **反复重启**。两个症状同一个原因。
 >
-> **在定位之前，请按 [docs/FLASHING.md](docs/FLASHING.md) 的流程操作**：
-> 先 `fastboot fetch boot` 备份原厂镜像，再用
-> `scripts/mkbootimg.py --stock boot_stock.img` 重打包后刷。
-> 之前从零合成的 boot.img 依赖「boot 分区只有内核」这个**从未在真机上验证过**的假设。
+> 已排除：内核代际不匹配、vermagic/release 串、模块签名与 AVB、符号 CRC。
+> 完整证据链见 [docs/KMI.md 第 7 节](docs/KMI.md#7-2026-12-根因结论底座错了不是补丁错了)。
+>
+> **修法**：改用**厂商底座**（CI 输入 `kernel_source=vendor`），
+> 它带 `CONFIG_APEX_RELAX_GKI_MODULE_KMI`，原厂模块可以原样加载。
+> 另外，**优先用原厂 `boot.img` 重打包**再刷（见
+> [docs/FLASHING.md](docs/FLASHING.md)），彻底排除打包方式这个次因。
 
 ---
 
@@ -59,8 +65,9 @@
 
 | 输入 | 默认 | 说明 |
 |---|---|---|
-| `kernel_tag` | `android15-6.6-2026-01_r37` | 源码 tag。`r37`/`r38`/`r1` **都是 6.6.118**，只是回补的补丁数量不同；`r37` 的代码最接近原厂固件的构建日期 |
-| `use_susfs` | `true` | 是否集成 SUSFS |
+| `kernel_source` | `ack` | **底座**：`vendor` = 厂商树（6.6.144，原厂模块能原样加载，**主用**）；`ack` = 纯 AOSP common（对照组，**不保证能开机**） |
+| `kernel_tag` | `android15-6.6-2026-01_r37` | 源码 tag（`kernel_source=ack` 时才用）。`r37`/`r38`/`r1` **都是 6.6.118**，只是回补的补丁数量不同；`r37` 的代码最接近原厂固件的构建日期 |
+| `use_susfs` | `true` | 是否集成 SUSFS（`kernel_source=vendor` 时树里已自带） |
 | `use_kpm` | `true` | 是否启用 KPM |
 | `use_lz4kd` | `true` | 是否集成 lz4kd |
 | `use_wsf` | `false` | 实验性 WSF 防降级锁（自研、无上游、默认**不编译**）。见 [docs/WSF.md](docs/WSF.md) |
@@ -71,8 +78,9 @@
 也可以在本地直接触发：
 
 ```bash
+# 厂商底座（推荐）
 gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
-  -f kernel_tag=android15-6.6-2026-01_r37 -f publish_release=true
+  -f kernel_source=vendor -f kernel_name=Mi15-Dada-Vendor -f publish_release=false
 ```
 
 ---
@@ -94,8 +102,12 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 ## 刷入方法
 
 > **先备份原厂 `boot.img`**：`fastboot fetch boot boot_stock.img`（见 [docs/FLASHING.md](docs/FLASHING.md)）。
-> 刷坏变砖责任自负；本仓库的内核**在真机上启动失败过一次**，根因排查见
-> [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)。
+> 刷坏变砖责任自负；本仓库的内核**在真机上启动失败过一次**，
+> 根因（底座缺厂商符号，原厂模块加载失败）见
+> [docs/KMI.md 第 7 节](docs/KMI.md#7-2026-12-根因结论底座错了不是补丁错了)。
+>
+> **刷之前请确认产物是 `kernel_source=vendor` 编出来的**（artifact 名字里带 `vendor`）。
+> 纯 ACK 底座的产物**大概率仍然起不来**——它导出的符号不足以加载原厂显示/触摸/震动模块。
 
 ### 方式零：用原厂 boot.img 重打包（**当前最推荐**）
 
