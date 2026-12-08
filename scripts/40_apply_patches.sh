@@ -19,6 +19,16 @@ WORK="${WORK:?WORK is not set}"
 KDIR="${WORK}/common"
 PATCH_DIR="${PATCH_DIR:?PATCH_DIR is not set}"
 USE_WSF="${USE_WSF:-true}"
+KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
+
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	# The local patches are written against the ACK tree.  The vendor tree
+	# carries its own module/KMI handling (CONFIG_APEX_RELAX_GKI_MODULE_KMI)
+	# and its own versions of the touched files, so the patches do not apply
+	# there.  They are re-implemented against the vendor tree separately.
+	log "vendor base: skipping the local ACK patches"
+	exit 0
+fi
 
 for p in "${PATCH_DIR}"/0*.patch; do
 	[ -f "${p}" ] || continue

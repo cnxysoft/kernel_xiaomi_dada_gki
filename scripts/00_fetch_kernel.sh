@@ -29,6 +29,18 @@ KERNEL_BRANCH="${KERNEL_BRANCH:-android15-6.6-2026-01}"
 EXPECTED_SUBLEVEL="${EXPECTED_SUBLEVEL-118}"
 EXPECTED_KMI="${EXPECTED_KMI:-8}"
 
+# ---------------------------------------------------------------- base tree
+#
+#   ack     the pure AOSP common tree (android15-6.6).  It is the "official"
+#           GKI, but it does not contain the vendor implementations that the
+#           OEM modules of the device import, so a large part of them cannot
+#           be loaded at all (see docs/KMI.md).
+#   vendor  a full vendor tree (Qualcomm/Lineage) that carries those
+#           implementations.  This is the base that actually boots.
+KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
+VENDOR_REPO="${VENDOR_REPO:-https://github.com/3aTup0k/android_kernel_qcom_sm8750.git}"
+VENDOR_REF="${VENDOR_REF:-lineage-23.2}"
+
 KDIR="${WORK}/common"
 EXTRACT="${WORK}/extract"
 DOWNLOADS="${WORK}/downloads"
@@ -38,6 +50,23 @@ TARBALL="${DOWNLOADS}/kernel-${KERNEL_TAG}.tar.gz"
 mkdir -p "${WORK}"
 rm -rf "${KDIR}" "${EXTRACT}"
 mkdir -p "${EXTRACT}"
+
+# ------------------------------------------------------------- vendor tree
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	log "fetching the vendor tree: ${VENDOR_REPO} @ ${VENDOR_REF}"
+	git clone --quiet --depth=1 --single-branch --branch "${VENDOR_REF}" \
+		"${VENDOR_REPO}" "${KDIR}" \
+		|| die "unable to clone the vendor tree ${VENDOR_REPO} (branch ${VENDOR_REF})"
+	SUBLEVEL="$(sed -n 's/^SUBLEVEL = //p' "${KDIR}/Makefile" | head -n1 || true)"
+	[ -n "${SUBLEVEL}" ] || die "cannot read SUBLEVEL from the vendor Makefile"
+	log "vendor tree ready: ${KDIR} (sublevel ${SUBLEVEL})"
+	require_file "${KDIR}/arch/arm64/configs/gki_defconfig" "the vendor gki_defconfig"
+	# The vendor tree is a git checkout, so the release string gets the usual
+	# "-g<hash>" suffix.  That is also what the kleaf build of the OEM does.
+	log "vendor commit: $(git -C "${KDIR}" rev-parse --short=12 HEAD)"
+	echo "KERNEL_SOURCE=vendor" >>"${GITHUB_ENV:-/dev/null}"
+	exit 0
+fi
 
 OFFICIAL_TAG="https://android.googlesource.com/kernel/common/+archive/refs/tags/${KERNEL_TAG}.tar.gz"
 MIRROR_TAG="https://github.com/midori01/gki_ksu_workflow/releases/download/source-6.6/${KERNEL_TAG}.tar.gz"

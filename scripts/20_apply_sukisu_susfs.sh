@@ -48,6 +48,16 @@ SUSFS_REPOS=(
 [ -d "${KDIR}/drivers" ] || die "expected the kernel tree at ${KDIR}"
 KSU_DIR="${WORK}/KernelSU"
 
+if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
+	# The vendor tree already vendors KernelSU (tiann) with SUSFS grafted
+	# in.  Grafting SukiSU on top of it would collide with that tree, so
+	# the vendor base keeps the root implementation it ships with.
+	log "vendor base: the tree already ships KernelSU with SUSFS, skipping SukiSU"
+	echo "KSU_SHA=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
+	echo "SUSFS_VERSION=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
+	exit 0
+fi
+
 if [ "${USE_SUKISU}" != "true" ]; then
 	log "SukiSU disabled: building a bare ACK kernel (no root, no SUSFS, no KPM)"
 	echo "KSU_SHA=none" >>"${GITHUB_ENV:-/dev/null}"

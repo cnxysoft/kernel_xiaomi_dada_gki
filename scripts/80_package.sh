@@ -164,12 +164,18 @@ if has anykernel; then
 	rm -rf "${AK3_WORK}/.git"
 	cp -f "${IMAGE}" "${AK3_WORK}/Image"
 
+	if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
+		AK3_FEATURES="KernelSU + SUSFS, vendor base (KMI restrictions lifted)"
+	else
+		AK3_FEATURES="SukiSU + SUSFS + KPM, lz4kd zram"
+	fi
+
 	cat >"${AK3_WORK}/anykernel.sh" <<AKSH
 ### AnyKernel3 Ramdisk Mod Script
 ## ${KERNEL_NAME} for Xiaomi 15 (dada) - GKI android15-6.6 / KMI android15-8
 
 properties() { '
-kernel.string=${KERNEL_NAME} ${RELEASE} (SukiSU + SUSFS + KPM, lz4kd zram)
+kernel.string=${KERNEL_NAME} ${RELEASE} (${AK3_FEATURES})
 do.devicecheck=1
 do.modules=0
 do.systemless=0
@@ -235,11 +241,22 @@ fi
 # ------------------------------------------------------------- build info
 # The feature list is built from what was actually enabled, so it never
 # claims something that is not in the image.
-FEATURES="SukiSU"
-[ "${USE_SUSFS:-true}" = "true" ] && FEATURES="${FEATURES} + SUSFS"
-[ "${USE_KPM:-true}" = "true" ] && FEATURES="${FEATURES} + KPM"
-[ "${USE_LZ4KD:-true}" = "true" ] && FEATURES="${FEATURES} + lz4kd zram"
-FEATURES="${FEATURES} + zstd negative levels"
+KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	FEATURES="KernelSU (vendor tree) + SUSFS"
+	[ "${USE_LZ4KD:-true}" = "true" ] && FEATURES="${FEATURES} + lz4kd zram"
+	FEATURES="${FEATURES} + APEX_RELAX_GKI_MODULE_KMI (vendor modules load unmodified)"
+	SOURCE_LINE="source: vendor tree ${VENDOR_REPO:-https://github.com/3aTup0k/android_kernel_qcom_sm8750.git} @ ${VENDOR_REF:-lineage-23.2}"
+	KMI_LINE="KMI: android15-8 (vendor base, kernel 6.6.x)"
+else
+	FEATURES="SukiSU"
+	[ "${USE_SUSFS:-true}" = "true" ] && FEATURES="${FEATURES} + SUSFS"
+	[ "${USE_KPM:-true}" = "true" ] && FEATURES="${FEATURES} + KPM"
+	[ "${USE_LZ4KD:-true}" = "true" ] && FEATURES="${FEATURES} + lz4kd zram"
+	FEATURES="${FEATURES} + zstd negative levels"
+	SOURCE_LINE="source tag: ${KERNEL_TAG:-unknown}"
+	KMI_LINE="KMI: android15-8 (kernel 6.6.118)"
+fi
 if [ "${USE_WSF:-false}" = "true" ]; then
 	# WSF is experimental, has no upstream and was never actually deployed.
 	FEATURES="${FEATURES} + WSF anti-downgrade lock (EXPERIMENTAL, no upstream)"
@@ -250,9 +267,9 @@ fi
 {
 	echo "kernel: ${KERNEL_NAME}"
 	echo "release: ${RELEASE}"
-	echo "source tag: ${KERNEL_TAG:-unknown}"
-	echo "KMI: android15-8 (kernel 6.6.118)"
-	echo "root: SukiSU ${KSU_SHA:-unknown}"
+	echo "${SOURCE_LINE}"
+	echo "${KMI_LINE}"
+	echo "root: ${KSU_SHA:-unknown}"
 	echo "susfs: ${SUSFS_VERSION:-none}"
 	echo "features: ${FEATURES}"
 	echo "note: the WSF anti-downgrade lock is an experimental, repository-local"

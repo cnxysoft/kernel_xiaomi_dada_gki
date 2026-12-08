@@ -24,6 +24,13 @@ on:
           - android15-6.6-2026-07
           - android15-6.6-lts
         default: android15-6.6-2026-01_r37
+      kernel_source:
+        description: "Base tree: 'ack' = pure AOSP common (no vendor symbols, the OEM modules cannot load), 'vendor' = Qualcomm/Lineage vendor tree (the OEM modules load unmodified)"
+        type: choice
+        options:
+          - ack
+          - vendor
+        default: ack
       use_susfs:
         description: "SUSFS root hiding"
         type: boolean
@@ -63,6 +70,11 @@ env:
   EXPECTED_SUBLEVEL: "118"
   EXPECTED_KMI: "8"
   CLANG_VERSION: r510928
+  # Which base tree is built.  "ack" is the pure AOSP common tree, "vendor"
+  # is a full Qualcomm/Lineage vendor tree.
+  KERNEL_SOURCE: ${{ inputs.kernel_source }}
+  VENDOR_REPO: https://github.com/3aTup0k/android_kernel_qcom_sm8750.git
+  VENDOR_REF: lineage-23.2
 
 jobs:
   build:
@@ -157,6 +169,9 @@ jobs:
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
         run: bash ./scripts/70_verify.sh
 
+      - name: Check the vendor symbols
+        run: bash ./scripts/72_check_vendor_symbols.sh
+
       - name: Package the artifacts
         env:
           IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
@@ -173,7 +188,7 @@ jobs:
       - name: Upload the artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Mi15-Dada-${{ inputs.kernel_tag }}-${{ inputs.plain && 'plain' || inputs.use_susfs && 'susfs' || 'nosusfs' }}
+          name: Mi15-Dada-${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.plain && 'plain' || inputs.use_susfs && 'susfs' || 'nosusfs' }}
           path: /home/runner/gki-work/artifacts/*
           if-no-files-found: error
           retention-days: 30
@@ -189,7 +204,7 @@ jobs:
 
             | | |
             |---|---|
-            | Source tag | `${{ inputs.kernel_tag }}` (6.6.118, KMI android15-8) |
+            | Base tree | `${{ inputs.kernel_source }}` |
             | Root | SukiSU (SUSFS: `${{ inputs.use_susfs }}`, KPM: `${{ inputs.use_kpm }}`) |
             | zram | lz4kd (`${{ inputs.use_lz4kd }}`) |
             | WSF anti-downgrade lock (experimental) | `${{ inputs.use_wsf }}` |

@@ -69,26 +69,35 @@ assert_config() {
 log "checking the effective configuration"
 assert_config CONFIG_MODVERSIONS y
 assert_config CONFIG_MODULE_SIG y
-assert_config CONFIG_MODULE_SIG_PROTECT n
 assert_config CONFIG_TRIM_UNUSED_KSYMS n
 assert_config CONFIG_RANDSTRUCT n
-assert_config CONFIG_ZRAM y
-assert_config CONFIG_CRYPTO_ZSTD y
-if [ "${USE_SUKISU:-true}" = "true" ]; then
+if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
+	# The vendor tree keeps the module handling of the OEM build:
+	# CONFIG_APEX_RELAX_GKI_MODULE_KMI relaxes the KMI restrictions so the
+	# vendor modules load unmodified, and CONFIG_MODULE_SIG_PROTECT stays
+	# on.  Do not force the ACK settings here.
 	assert_config CONFIG_KSU y
-fi
-if [ "${USE_KPM:-true}" = "true" ]; then
-	assert_config CONFIG_KPM y
-fi
-if [ "${USE_SUSFS:-true}" = "true" ]; then
-	assert_config CONFIG_KSU_SUSFS y
-fi
-if [ "${USE_LZ4KD:-true}" = "true" ]; then
-	assert_config CONFIG_CRYPTO_LZ4KD y
-	assert_config CONFIG_ZRAM_DEF_COMP_LZ4KD y
-fi
-if [ "${USE_WSF:-true}" = "true" ]; then
-	assert_config CONFIG_WSF_ANTIDOWNGRADE y
+	assert_config CONFIG_APEX_RELAX_GKI_MODULE_KMI y
+else
+	assert_config CONFIG_MODULE_SIG_PROTECT n
+	assert_config CONFIG_ZRAM y
+	assert_config CONFIG_CRYPTO_ZSTD y
+	if [ "${USE_SUKISU:-true}" = "true" ]; then
+		assert_config CONFIG_KSU y
+	fi
+	if [ "${USE_KPM:-true}" = "true" ]; then
+		assert_config CONFIG_KPM y
+	fi
+	if [ "${USE_SUSFS:-true}" = "true" ]; then
+		assert_config CONFIG_KSU_SUSFS y
+	fi
+	if [ "${USE_LZ4KD:-true}" = "true" ]; then
+		assert_config CONFIG_CRYPTO_LZ4KD y
+		assert_config CONFIG_ZRAM_DEF_COMP_LZ4KD y
+	fi
+	if [ "${USE_WSF:-true}" = "true" ]; then
+		assert_config CONFIG_WSF_ANTIDOWNGRADE y
+	fi
 fi
 
 log "building the kernel image (-j${BUILD_JOBS})"

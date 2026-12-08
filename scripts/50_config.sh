@@ -15,11 +15,22 @@ source "${HERE}/lib.sh"
 WORK="${WORK:?WORK is not set}"
 KDIR="${WORK}/common"
 REPO_ROOT="$(cd "${HERE}/.." && pwd)"
-FRAGMENT="${REPO_ROOT}/config/dada.config"
 USE_WSF="${USE_WSF:-false}"
+KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
 
 DEFCONFIG="${KDIR}/arch/arm64/configs/gki_defconfig"
 require_file "${DEFCONFIG}" "the GKI defconfig"
+
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	# The vendor tree brings its own configuration.  Only the version string
+	# is changed, everything else is left exactly as the vendor ships it:
+	# the whole point of this base is that it matches the OEM modules.
+	FRAGMENT="${REPO_ROOT}/config/vendor.config"
+	KSU_IN_TREE=true
+else
+	FRAGMENT="${REPO_ROOT}/config/dada.config"
+	KSU_IN_TREE=false
+fi
 require_file "${FRAGMENT}" "the local configuration fragment"
 
 log "collecting the symbols of the local fragment"
@@ -52,8 +63,8 @@ print("    removed %d upstream lines" % len(removed))
 PY
 
 log "appending the local configuration fragment"
-printf '\n# --- Xiaomi 15 (dada) local configuration (config/dada.config) ---\n' >>"${DEFCONFIG}"
-if [ "${USE_WSF}" = "true" ]; then
+printf '\n# --- Xiaomi 15 (dada) local configuration (%s) ---\n' "${FRAGMENT##*/}" >>"${DEFCONFIG}"
+if [ "${USE_WSF}" = "true" ] && [ "${KSU_IN_TREE}" = "false" ]; then
 	cat "${FRAGMENT}" >>"${DEFCONFIG}"
 else
 	# The WSF anti-downgrade lock is experimental and disabled by default.
@@ -66,8 +77,12 @@ fi
 # The protected export list only matters when CONFIG_MODULE_SIG_PROTECT is on
 # (it is off here).  Removing it makes the intent explicit and keeps the
 # module loader from ever consulting it.
+#
+# The vendor tree is the exception: it enables
+# CONFIG_APEX_RELAX_GKI_MODULE_KMI and ships the matching symbol list, so
+# the list stays where it is.
 PROTECTED="${KDIR}/android/abi_gki_protected_exports_aarch64"
-if [ -f "${PROTECTED}" ]; then
+if [ -f "${PROTECTED}" ] && [ "${KSU_IN_TREE}" = "false" ]; then
 	rm -f "${PROTECTED}"
 	log "removed android/abi_gki_protected_exports_aarch64"
 fi
@@ -78,7 +93,10 @@ fi
 # accessible" (see kernel/module/gki_module.c).
 log "checking that no KMI symbol whitelist is configured"
 if grep -q '^CONFIG_UNUSED_KSYMS_WHITELIST' "${DEFCONFIG}"; then
-	die "CONFIG_UNUSED_KSYMS_WHITELIST is set: it would restrict the symbols the OEM modules may use"
+	if [ "${KSU_IN_TREE}" = "false" ]; then
+		die "CONFIG_UNUSED_KSYMS_WHITELIST is set: it would restrict the symbols the OEM modules may use"
+	fi
+	warn "CONFIG_UNUSED_KSYMS_WHITELIST is set (vendor tree), keeping the vendor setting"
 fi
 
 log "configuration applied"

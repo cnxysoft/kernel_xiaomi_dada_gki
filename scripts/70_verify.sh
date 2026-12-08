@@ -18,6 +18,7 @@ WORK="${WORK:?WORK is not set}"
 IMAGE="${IMAGE:-${WORK}/out/arch/arm64/boot/Image}"
 SYSTEM_MAP="${WORK}/out/System.map"
 USE_WSF="${USE_WSF:-false}"
+KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
 
 require_file "${IMAGE}" "the kernel image"
 [ -f "${SYSTEM_MAP}" ] || SYSTEM_MAP=""
@@ -33,10 +34,17 @@ strings_dump "${IMAGE}" "${STRINGS}"
 RELEASE="$(grep -m1 -oE 'Linux version [0-9][^ ]*' "${STRINGS}" | head -n1 | cut -d' ' -f3 || true)"
 [ -n "${RELEASE}" ] || die "cannot read the kernel release string from the image"
 log "kernel release: ${RELEASE}"
-case "${RELEASE}" in
-6.6.118-android15-8*) : ;;
-*) die "unexpected kernel release '${RELEASE}' (expected 6.6.118-android15-8*)" ;;
-esac
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	case "${RELEASE}" in
+	6.6.*-android15-8*) : ;;
+	*) die "unexpected kernel release '${RELEASE}' (expected 6.6.*-android15-8*)" ;;
+	esac
+else
+	case "${RELEASE}" in
+	6.6.118-android15-8*) : ;;
+	*) die "unexpected kernel release '${RELEASE}' (expected 6.6.118-android15-8*)" ;;
+	esac
+fi
 
 # --------------------------------------------------------------- symbol table
 check_symbol() {
@@ -51,7 +59,11 @@ check_symbol() {
 }
 
 log "checking the features that are built into the image"
-check_symbol '(^| )ksu_|kernelsu' 'SukiSU'
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	check_symbol '(^| )ksu_|kernelsu' 'KernelSU'
+else
+	check_symbol '(^| )ksu_|kernelsu' 'SukiSU'
+fi
 check_symbol 'zstd_' 'zstd'
 if [ "${USE_SUSFS:-true}" = "true" ]; then
 	check_symbol 'susfs_' 'SUSFS'
@@ -61,8 +73,15 @@ if [ "${USE_LZ4KD:-true}" = "true" ]; then
 fi
 
 # The zstd compression level is a module parameter, so it only shows up as a
-# string in the image.
-if grep -q 'comp_level' "${STRINGS}"; then
+# string in the image.  It comes from the local patch 0002, which only
+# applies to the ACK tree.
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	if grep -q 'comp_level' "${STRINGS}"; then
+		log "  zstd compression level parameter: present"
+	else
+		warn "the zstd compression level parameter is missing (expected: the vendor tree has no patch 0002)"
+	fi
+elif grep -q 'comp_level' "${STRINGS}"; then
 	log "  zstd compression level parameter: present"
 else
 	die "the zstd compression level parameter is missing from the image"
@@ -80,7 +99,11 @@ fi
 # The OEM modules are matched against the vermagic of the running kernel.
 # Every token after the release string has to match the stock kernel.
 log "checking the vermagic tokens"
-VERMAGIC="$(grep -m1 -oE '6\.6\.118-android15-8[^ ]* [A-Za-z0-9_ ]*modversions[^ ]*' "${STRINGS}" || true)"
+if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+	VERMAGIC="$(grep -m1 -oE '6\.6\.[0-9]+-android15-8[^ ]* [A-Za-z0-9_ ]*modversions[^ ]*' "${STRINGS}" || true)"
+else
+	VERMAGIC="$(grep -m1 -oE '6\.6\.118-android15-8[^ ]* [A-Za-z0-9_ ]*modversions[^ ]*' "${STRINGS}" || true)"
+fi
 if [ -z "${VERMAGIC}" ]; then
 	# Fall back to a looser check: the modversions token has to be there.
 	grep -q 'modversions' "${STRINGS}" \
