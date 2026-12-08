@@ -232,8 +232,11 @@ adb shell dumpsys display 2>/dev/null | grep -i 'mDisplayId\|device' | head
 
 0. **先确认产物是哪个底座编的**：artifact 名字里必须带 `vendor`。
    纯 ACK 底座（artifact 名字里带 `ack`）**导出的符号不足以加载原厂显示/触摸/震动模块**，
-   刷上去的表现就是「卡第一屏、无震动 / 反复重启」——
-   这是 2026-12 那次失败的**主因**，不是打包问题。
+   刷上去的表现就是「卡第一屏、无震动 / 反复重启」。
+   > 2026-12 更正：这里原先写的是「这是那次失败的主因」，**已被推翻**。
+   > 厂商底座的「忠实复刻」内核导出的符号和原厂一样少（162/395 vs 原厂 160/395），
+   > 却能正常开机 —— 所以「符号缺口」只是现象，不是原因。
+   > 真正的破坏者在「ACK 底座 + 自研补丁/配置」这一侧，正在用二分法定位（见 `docs/KMI.md` 第 10 节）。
 1. **先确认是内核还是打包**：`fastboot flash boot boot_stock.img` 能开机 → 打包/内核问题；
    不能开机 → 与本仓库无关（分区或固件问题）。
 2. **换成用原厂 boot 重打包的镜像**（第 1 节）。如果这样能开机 → 之前是 boot.img 缺
@@ -253,6 +256,33 @@ adb shell su -c 'cat /sys/fs/pstore/console-ramoops-0 2>/dev/null | tail -100'
 期望：能看到上一次启动的内核日志（panic / oops / 模块加载失败原因）。
 
 ---
+
+## 6.1 二分对照刷法（当前主线）
+
+基线是**厂商底座忠实复刻**，已经确认能开机。每个对照产物都只相对基线多一个变量，
+用同一个方法刷（**原厂 header + 我们的内核**）：
+
+```bash
+# 用原厂 boot.img 的头部重打包，只换内核
+python3 scripts/mkbootimg.py \
+    --kernel  Image-Mi15-Dada-Vendor-<release> \
+    --stock  /path/to/原厂/boot_a.img \
+    --out    boot-stockheader.img
+
+fastboot flash boot boot-stockheader.img
+fastboot reboot
+```
+
+| 产物 | 相对基线多出的变量 | 期望得到的信息 |
+|---|---|---|
+| `vendortrace-faithful` | 无（基线） | 已知可开机 |
+| `vendortrace-zstdneg` | zstd 压缩等级补丁 | 若也能开机 → zstd 无罪 |
+| `vendortrace-lz4kd` | zram 内建 + lz4kd + 模块黑名单改动 | 若起不来 → 破坏者在 zram/lz4kd 这一侧 |
+| `vendortrace-lz4kd-nobl` | 同上，但去掉模块黑名单改动 | 若能开机 → 破坏者就是黑名单改动 |
+
+**每次只刷一个，不要叠加**。刷完先看能不能进系统，再看
+`dmesg | grep -Ei 'Unknown symbol|version magic|disagrees|blacklisted'`
+和 `/sys/module/zsmalloc`、`/sys/module/zram` 是否加载成功。
 
 ## 7. 模块符号体检（定位「Unknown symbol」）
 
