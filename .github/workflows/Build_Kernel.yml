@@ -39,6 +39,10 @@ on:
         description: "Vendor base only: also apply the zstd negative compression level patch (0002)"
         type: boolean
         default: false
+      vendor_zram_builtin:
+        description: "Vendor base only: build zram and zsmalloc into the kernel (the stock kernel ships them as modules). Used to isolate whether the built-in zram alone breaks the device"
+        type: boolean
+        default: false
       use_susfs:
         description: "SUSFS root hiding"
         type: boolean
@@ -49,6 +53,10 @@ on:
         default: true
       use_lz4kd:
         description: "lz4kd zram compressor"
+        type: boolean
+        default: true
+      lz4kd_module_blacklist:
+        description: "lz4kd only: keep the module blacklist change of the lz4kd patch. It refuses the stock zram.ko/zsmalloc.ko by name when they are built in, so it is the prime suspect when the device does not boot"
         type: boolean
         default: true
       use_wsf:
@@ -148,6 +156,7 @@ jobs:
       - name: Integrate lz4kd
         env:
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
+          USE_LZ4KD_BLACKLIST: ${{ inputs.lz4kd_module_blacklist != false }}
         run: bash ./scripts/30_apply_lz4kd.sh
 
       - name: Apply the local patches
@@ -160,7 +169,9 @@ jobs:
       - name: Apply the configuration
         env:
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
+          USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           VENDOR_PLATFORM_DRIVERS: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_platform_drivers || false }}
+          VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
@@ -170,6 +181,7 @@ jobs:
           USE_KPM: ${{ !inputs.plain && inputs.use_kpm || false }}
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
+          VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
           # The modules are only built for the symbol audit (Module.symvers).
           BUILD_MODULES: ${{ inputs.kernel_source == 'vendor' && 'true' || 'false' }}
         run: bash ./scripts/60_build.sh

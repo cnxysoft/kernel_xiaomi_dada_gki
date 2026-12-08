@@ -93,6 +93,11 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 		assert_config CONFIG_ZRAM_DEF_COMP_LZ4KD y
 		assert_config CONFIG_ZRAM y
 	fi
+	if [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
+		assert_config CONFIG_ZRAM y
+		assert_config CONFIG_ZSMALLOC y
+		assert_config CONFIG_ZRAM_DEF_COMP_LZORLE y
+	fi
 else
 	assert_config CONFIG_MODULE_SIG_PROTECT n
 	assert_config CONFIG_ZRAM y

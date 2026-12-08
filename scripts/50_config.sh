@@ -44,6 +44,14 @@ if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_LZ4KD:-true}" = "true" ]; then
 	require_file "${LZ4KD_FRAGMENT}" "the vendor lz4kd configuration"
 	FRAGMENTS+=("${LZ4KD_FRAGMENT}")
 fi
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
+	if [ "${USE_LZ4KD:-true}" = "true" ]; then
+		die "VENDOR_ZRAM_BUILTIN and the lz4kd compressor want different default compressors"
+	fi
+	ZRAM_FRAGMENT="${REPO_ROOT}/config/vendor-zram-builtin.config"
+	require_file "${ZRAM_FRAGMENT}" "the vendor built-in zram configuration"
+	FRAGMENTS+=("${ZRAM_FRAGMENT}")
+fi
 
 log "collecting the symbols of the local fragments"
 SYMBOLS="$(cat "${FRAGMENTS[@]}" | sed -n -E 's/^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*| is not set).*/\2/p' | sort -u)"
@@ -90,6 +98,12 @@ fi
 if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_LZ4KD:-true}" = "true" ]; then
 	printf '\n# --- lz4kd zram for the vendor base ---\n' >>"${DEFCONFIG}"
 	cat "${LZ4KD_FRAGMENT}" >>"${DEFCONFIG}"
+fi
+
+# The built-in zram on the vendor base, without the lz4kd compressor.
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
+	printf '\n# --- built-in zram for the vendor base ---\n' >>"${DEFCONFIG}"
+	cat "${ZRAM_FRAGMENT}" >>"${DEFCONFIG}"
 fi
 
 # The Qualcomm platform drivers are optional: the stock kernel of the device

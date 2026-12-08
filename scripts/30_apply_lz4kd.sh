@@ -56,6 +56,37 @@ require_file "${LPATCH}" "the lz4kd kernel patch"
 log "applying ${LPATCH##*/}"
 patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${LPATCH}"
 
+# The patch also rewrites the module blacklist in kernel/module/main.c: it
+# blacklists "zram", "zsmalloc" and "lzo" by name when they are built into the
+# kernel, and it moves the blacklist check behind early_mod_check().  That is
+# the only part of the patch that touches the module loader, so it is the prime
+# suspect when a device that runs the stock kernel refuses to boot.
+#
+# USE_LZ4KD_BLACKLIST=false leaves the module loader exactly as the base tree
+# has it, which is what the bisect needs: everything else of the lz4kd feature
+# stays, only this one change is taken out.
+if [ "${USE_LZ4KD_BLACKLIST:-true}" != "true" ]; then
+	log "dropping the module blacklist change of the lz4kd patch"
+	SPLIT_DIR="$(mktemp -d)"
+	trap 'rm -rf "${SPLIT_DIR}"' EXIT
+	python3 "${HERE}/split_patch.py" "${LPATCH}" "${SPLIT_DIR}" >/dev/null \
+		|| die "cannot split ${LPATCH##*/}"
+	found=0
+	for part in "${SPLIT_DIR}"/part*.patch; do
+		if grep -q 'kernel/module/main.c' "${part}"; then
+			found=1
+			log "  reverting ${part##*/} (kernel/module/main.c)"
+			patch -p1 -d "${KDIR}" -R --no-backup-if-mismatch -F 3 <"${part}" >/dev/null \
+				|| die "cannot revert the module blacklist change"
+		fi
+	done
+	[ "${found}" = "1" ] || die "the lz4kd patch has no kernel/module/main.c part"
+	if grep -q 'custom_module_blacklist' "${KDIR}/kernel/module/main.c"; then
+		die "the module blacklist change is still in the tree"
+	fi
+	log "  the module loader is untouched"
+fi
+
 # Sanity: the Kconfig options and the crypto implementations must be there.
 for f in lib/Kconfig lib/Makefile crypto/Kconfig crypto/Makefile \
 	drivers/block/zram/Kconfig drivers/block/zram/zcomp.c kernel/module/main.c; do
