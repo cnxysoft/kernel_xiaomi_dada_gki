@@ -95,7 +95,27 @@ VEN_P="${VENDOR_PRESENT%% *}"; VEN_T="${VENDOR_PRESENT##* }"
 			echo "MISSING  ${sym}"
 		fi
 	done <"${VENDOR_LIST}"
+	echo
+	echo "=== every OEM module symbol, present/missing ==="
+	while read -r sym; do
+		case "${sym}" in ''|\#*) continue ;; esac
+		if grep -qxF "${sym}" "${SYMBOLS}"; then
+			echo "present  ${sym}"
+		else
+			echo "MISSING  ${sym}"
+		fi
+	done <"${OEM_LIST}"
 } >"${REPORT}"
+
+# The symbol tables themselves are part of the artifacts: with them the user
+# can run scripts/check_module_loadability.py against the real module set of
+# the device and see exactly which modules cannot be loaded.
+for f in "${WORK}/out/vmlinux.symvers" "${WORK}/out/Module.symvers"; do
+	if [ -f "${f}" ]; then
+		cp -f "${f}" "${OUTDIR}/$(basename "${f}")"
+		log "symbol table: ${OUTDIR}/$(basename "${f}")"
+	fi
+done
 
 log "OEM module symbols present: ${OEM_P}/${OEM_T}"
 log "vendor private symbols:    ${VEN_P}/${VEN_T}"
