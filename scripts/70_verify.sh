@@ -72,8 +72,8 @@ fi
 
 if [ "${ROOT_BUILT}" = "true" ]; then
 	if [ "${KERNEL_SOURCE}" = "vendor" ]; then
-		# The vendor tree always carries a root implementation: either the
-		# KernelSU it ships with, or SukiSU-Nova that replaces it.
+		# The vendor tree always carries a root implementation: the KernelSU
+		# it ships with, with the KPM feature ported into it.
 		check_symbol '(^| )ksu_|kernelsu' 'KernelSU'
 	else
 		check_symbol '(^| )ksu_|kernelsu' 'SukiSU'
@@ -84,6 +84,13 @@ fi
 check_symbol 'zstd_' 'zstd'
 if [ "${USE_SUSFS:-true}" = "true" ]; then
 	check_symbol 'susfs_' 'SUSFS'
+fi
+if [ "${USE_KPM:-true}" = "true" ]; then
+	# The manager reaches KPM through the unified extension ioctl of
+	# SukiSU-Nova, so both the dispatcher and the KPM implementation have to
+	# be in the image.
+	check_symbol 'ksu_extension_ioctl' 'the extension ioctl'
+	check_symbol 'do_kpm|sukisu_kpm_bridge' 'the KPM implementation'
 fi
 if [ "${USE_LZ4KD:-true}" = "true" ]; then
 	check_symbol 'lz4kd' 'lz4kd compressor'
