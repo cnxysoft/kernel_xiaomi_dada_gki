@@ -38,6 +38,22 @@
 > 或 ACK 底座 + 其余自研特性（SukiSU / SUSFS / KPM / WSF）。
 > 正在用**纯 ACK 裸内核**（run 47985814885）区分这两者。
 > 完整记录见 [docs/KMI.md 第 9-11 节](docs/KMI.md)。
+>
+> ### ✅ 2026-12-08 更新：KPM 移植完成，厂商底座保留自带实现
+>
+> 用户反馈「KSU 管理器没有 KPM 支持」，要换成 SukiSU-Nova。
+> 结论是**不能整目录换**：厂商树的内核代码
+> （`security/selinux/hooks.c`、`selinuxfs.c`）调用
+> `security_context_to_sid_with_policy()` 等三个函数，
+> 而这三个函数在树自带 KernelSU 的 `feature/selinux_hide.c` 里
+> （小米定制的 selinux hide 把它们从 `ss/services.c` 搬走了），
+> 换掉就 `undefined symbol`。
+>
+> 所以改成**把 KPM 移植进树自带实现**，并补上 SukiSU-Nova 的
+> 统一 extension ioctl（`KSU_IOCTL_EXTENSION`，`'K' 300`）
+> 与 **UAPI 6** —— 当前 `ksud` 只有这一条路能访问 KPM，
+> 而且它对 UAPI 版本做**精确相等**比较（`kernel=5, ksud=6` 直接拒绝）。
+> 细节见 [docs/KPM.md](docs/KPM.md)。
 
 ---
 
@@ -45,9 +61,10 @@
 
 | 特性 | 状态 | 说明 |
 |---|---|---|
-| **SukiSU**（root） | ✅ 内置 | `SukiSU-Nova/SukiSU-Nova` 的 `builtin` 分支，固定到 `6c5603f0` |
-| **SUSFS**（root 隐藏） | ✅ 内置 | `gitlab.com/simonpunk/susfs4ksu`，分支 `gki-android15-6.6`，固定到 `8224c73`（与 SukiSU `6c5603f0` 配套） |
-| **KPM** | ✅ 内置 | `CONFIG_KPM=y`，随 SukiSU `builtin` 分支提供 |
+| **SukiSU 系 root**（厂商底座） | ✅ 内置 | 厂商树**自带**的实现（官方 KernelSU 内核 + SukiSU supercall 布局 + 小米 selinux hide）。**不能**整目录换成上游 SukiSU-Nova：树的内核代码依赖树自带实现里的 SELinux 函数，换掉就链接失败。详见 [docs/KPM.md](docs/KPM.md) |
+| **SukiSU**（纯 ACK 对照组） | ✅ 内置 | `SukiSU-Nova/SukiSU-Nova` 的 `builtin` 分支，固定到 `6c5603f0` |
+| **SUSFS**（root 隐藏） | ✅ 内置 | 厂商底座用树自带的 **v2.3.0**；纯 ACK 用 `gitlab.com/simonpunk/susfs4ksu`，分支 `gki-android15-6.6`，固定到 `8224c73` |
+| **KPM** | ✅ 内置 | 厂商底座：从 SukiSU-Nova 移植进树自带实现（`patches/vendor/0008-*.patch`），并补上 SukiSU-Nova 的统一 extension ioctl（`KSU_IOCTL_EXTENSION`）与 UAPI 6 —— 管理器只走这条路访问 KPM |
 | **zstd 负压缩等级** | ✅ 内置 | `crypto/zstd.c` 增加 `comp_level` 模块参数，支持 `-1`、`-2` 等负等级 |
 | **纯 lz4kd zram** | ✅ 内置 | zram 编进内核，默认压缩算法 `lz4kd`，不启用其它算法 |
 | 内存/压缩调优 | ✅ | 内存规整、KSM、LRU_GEN、THP、zram writeback 等常规项 |
@@ -218,6 +235,7 @@ scripts/mkbootimg.py                 boot image 打包器（支持 --stock 用�
 scripts/inspect_bootimg.py           boot image 解析器（头部、ramdisk、设备树、release 串）
 scripts/check_module_symbols.py      原厂模块 vs 我们内核的导出符号体检
 docs/KMI.md                          模块兼容性与 KMI 说明（含真机启动失败排查记录）
+docs/KPM.md                          KPM 移植、统一 extension ioctl 与 UAPI 6 说明
 docs/FLASHING.md                     刷机、备份、回退与验证清单
 docs/WSF.md                          WSF 防降级锁说明
 ```
@@ -246,15 +264,26 @@ docs/WSF.md                          WSF 防降级锁说明
 - **原厂 `vendor/lib/modules` 的 395 个模块已逐个解析**，与本内核的完整导出符号表
   （17116 个符号）比对，缺失符号清单见 [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)；
 - `scripts/inspect_bootimg.py` / `mkbootimg.py --stock` / `check_module_symbols.py`
-  已在 395 个真实模块和真实 boot image 上跑通。
+  已在 395 个真实模块和真实 boot image 上跑通；
+- **KPM 移植在本地 WSL 上编译通过**，且补丁能从干净树复现：
+  `patches/vendor/0008-*.patch` 应用后与编译时的树状态逐字节一致；
+  新增的 handler 逐个在 `System.map` 里核对过
+  （`ksu_extension_ioctl`、`do_kpm`、`do_lookup_symbols`、`do_wsf_unlock`、
+  `sukisu_kpm_bridge`）；
+- 管理器侧的 ABI 已对着 `SukiSU-Nova/SukiSU-Nova` 的源码逐条核对：
+  `ksud` 的 KPM 入口只有 `extension_io(KSU_EXTENSION_KPM, ...)` 一条，
+  ABI 探测用 `KSU_EXTENSION_ABI`、处理器枚举用 `KSU_EXTENSION_ENUM`，
+  UAPI 版本是**精确相等**比较（kernel=5 / ksud=6 会直接拒绝）。
 
 **未验证**
 
 - ⚠️ **纯 ACK 底座的产物尚未在真机上验证过**：2026-12 那次失败用的就是它
   （AnyKernel3 与 `fastboot flash boot` 两种刷法都起不来）。
   厂商底座的产物已经验证开机成功，详见 [docs/KMI.md 第 9-11 节](docs/KMI.md)；
-- 全特性产物（vendor 底座 + SukiSU-Nova/KPM + lz4kd + zstd 负等级 + WSF）
-  **正在构建中**（run 47985765151），尚未真机验证；
+- 全特性产物（vendor 底座 + KPM + lz4kd + zstd 负等级 + WSF）
+  **内核侧已编译通过**（本地 WSL 上跑通，符号逐个核对过），
+  **管理器侧尚未在真机上验证**：需要刷上之后装**对应 UAPI 6 的 SukiSU-Nova 管理器**，
+  见 [docs/KPM.md](docs/KPM.md)；
 - AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同），
   但这台机器实测本来就能接受未签名的第三方内核，**大概率不需要**；
 - WSF 防降级锁是**实验性功能，默认不编译**（工作流 `use_wsf=false`）。即使手动打开，它也是本仓库自研、无公开上游、没有真机验证的代码，见 [docs/WSF.md](docs/WSF.md)；
