@@ -31,13 +31,14 @@ USE_SUKISU="${USE_SUKISU:-true}"
 #
 #   ACK    6c5603f0 pairs with susfs4ksu 8224c73 (both pinned, the ACK tree
 #          has no SUSFS of its own, so the susfs4ksu patch is applied to it).
-#   vendor 4bec532 is the "builtin" branch head of 2026-11-15.  The vendor
-#          tree already ships SUSFS v2.3.0, and that SUSFS calls
-#          ksu_handle_post_execveat_sucompat(), which only the newer SukiSU
-#          provides (kernel/feature/sucompat.c).  The older 6c5603f0 does not
-#          have it, so the link step fails with "undefined symbol".
+#
+# The vendor base does not use SukiSU-Nova at all: it keeps the root
+# implementation the vendor tree ships (it carries the SELinux glue that the
+# tree's security/selinux code calls) and gets the KPM feature from
+# patches/vendor/0008-kernelsu-kpm-extension-and-uapi6.patch.  The pin below
+# is only used when KERNEL_SOURCE is forced to something else.
 KSU_REF_ACK="${KSU_REF_ACK:-6c5603f0}"
-KSU_REF_VENDOR="${KSU_REF_VENDOR:-4bec532dd447e2852aa8932afa768255350c103a}"
+KSU_REF_VENDOR="${KSU_REF_VENDOR:-fbc67d004b3b68723e91dd86d50dead1120b4a9a}"
 KSU_REF="${KSU_REF:-}"
 if [ -z "${KSU_REF}" ]; then
 	if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
@@ -178,50 +179,48 @@ apply_susfs() {
 
 # --------------------------------------------------------------- vendor base
 if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
+	# The vendor tree ships its own root implementation: the official
+	# KernelSU core with the SukiSU supercall layout, SUSFS v2.3.0 and the
+	# Xiaomi specific "selinux hide".
+	#
+	# It cannot simply be replaced with an upstream SukiSU-Nova: the tree's
+	# security/selinux code calls security_context_to_sid_with_policy() and
+	# friends, and those functions live in the tree's KernelSU (they were
+	# moved out of security/selinux/ss/services.c so that the root
+	# implementation can hide the policy).  Upstream SukiSU carries its own,
+	# newer copy of them, so a wholesale replacement does not link:
+	#     undefined symbol: security_context_to_sid_with_policy
+	#
+	# So the tree's root implementation stays and the KPM feature is ported
+	# into it, together with the unified extension ioctl (KSU_IOCTL_EXTENSION)
+	# that the current manager uses to reach KPM.
 	if [ "${USE_KPM:-true}" != "true" ]; then
-		# The vendor tree ships the official KernelSU (tiann) with SUSFS
-		# grafted in.  The official KernelSU has no KPM support and the
-		# manager that matters here needs it, so the tree's root
-		# implementation is only kept when KPM is not wanted.
-		log "vendor base: the tree ships KernelSU with SUSFS, keeping it (KPM disabled)"
+		log "vendor base: the tree's KernelSU is kept as it is (KPM disabled)"
 		echo "KSU_SHA=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
 		echo "SUSFS_VERSION=vendor-tree" >>"${GITHUB_ENV:-/dev/null}"
 		exit 0
 	fi
 
-	# Replace the tree's root implementation with SukiSU-Nova: it carries
-	# the KPM implementation (the KPM command structure lives in its
-	# supercall.h, the official KernelSU does not have it).
-	log "vendor base: replacing the tree's KernelSU with SukiSU-Nova (KPM support)"
-	clone_sukisu
+	log "vendor base: porting the KPM feature into the tree's KernelSU"
+	KPM_PATCH="${HERE}/../patches/vendor/0008-kernelsu-kpm-extension-and-uapi6.patch"
+	require_file "${KPM_PATCH}" "the KPM port patch"
+	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${KPM_PATCH}" >/dev/null \
+		|| die "the KPM port patch does not apply to the vendor tree"
+	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${KPM_PATCH}" >/dev/null \
+		|| die "the KPM port patch failed to apply"
+	log "  the KPM feature, the extension ioctl and UAPI 6 are in"
 
-	# The local patches for the SukiSU tree itself (they are kept out of
-	# the kernel tree patch directory, because they patch the SukiSU
-	# sources and not the kernel).
-	SUKISU_PATCHES="${HERE}/../patches/sukisu"
-	if [ -d "${SUKISU_PATCHES}" ]; then
-		for p in "${SUKISU_PATCHES}"/*.patch; do
-			[ -f "${p}" ] || continue
-			log "applying the SukiSU patch ${p##*/}"
-			patch -p1 -d "${KSU_DIR}" --dry-run -F 3 <"${p}" >/dev/null \
-				|| die "the SukiSU patch ${p##*/} does not apply"
-			patch -p1 -d "${KSU_DIR}" --no-backup-if-mismatch -F 3 <"${p}" >/dev/null \
-				|| die "the SukiSU patch ${p##*/} failed to apply"
-		done
-	fi
-
-	if [ "${USE_SUSFS}" = "true" ]; then
-		apply_susfs
-	else
-		log "SUSFS disabled"
-	fi
+	# The tree brings its own SUSFS; there is nothing to fetch for it.
+	SUSFS_VER="$(sed -n -E 's/^#define SUSFS_VERSION[[:space:]]+"(.*)"/\1/p' \
+		"${KDIR}/include/linux/susfs.h" | head -n1 || true)"
+	log "SUSFS version (from the tree): ${SUSFS_VER:-unknown}"
 
 	{
-		echo "KSU_SHA=${KSU_SHA}"
+		echo "KSU_SHA=vendor-tree+kpm"
 		echo "SUSFS_VERSION=${SUSFS_VER:-vendor-tree}"
 	} >>"${GITHUB_ENV:-/dev/null}"
 
-	log "root integration done (KSU=${KSU_SHA}, susfs=${USE_SUSFS}, kpm=${USE_KPM})"
+	log "root integration done (KSU=vendor-tree+kpm, susfs=${SUSFS_VER:-vendor-tree}, kpm=true)"
 	exit 0
 fi
 

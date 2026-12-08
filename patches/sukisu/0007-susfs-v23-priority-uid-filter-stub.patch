@@ -1,0 +1,31 @@
+diff --git a/kernel/kernel_includes.h b/kernel/kernel_includes.h
+index 422fde3..6e5dedc 100644
+--- a/kernel/kernel_includes.h
++++ b/kernel/kernel_includes.h
+@@ -78,6 +78,26 @@
+ #ifdef CONFIG_KSU_SUSFS
+ #include <linux/susfs.h>
+ #include <linux/susfs_def.h>
++#ifndef CMD_SUSFS_SET_PRIORITY_UID_FILTER
++/*
++ * The vendor tree ships SUSFS v2.3.0, which does not have the "priority uid
++ * filter" of SUSFS v2.4.  The KernelSU side calls the two entry points
++ * unconditionally, so they are provided here as no-ops: the feature stays
++ * off instead of the build failing with "undefined symbol".
++ *
++ * The command number is only used to route the ioctl; the handler does
++ * nothing, so any free value would do.  0x60030 follows the 0x60010/0x60020
++ * of susfs_def.h.
++ */
++#define CMD_SUSFS_SET_PRIORITY_UID_FILTER 0x60030
++static inline void susfs_set_priority_uid_filter(void __user *arg)
++{
++	(void)arg;
++}
++static inline void susfs_parse_priority_app_strings(void)
++{
++}
++#endif
+ #endif
+ 
+ // versioned / conditional

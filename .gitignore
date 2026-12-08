@@ -25,6 +25,11 @@ _extract/
 tmp_*.sh
 tmp_*.py
 tmp_*.ps1
+tmp_kpmport/
+tmp_mgr/
+# scratch: the symbol lists a kernel build leaves behind
+Module.symvers
+vmlinux.symvers
 
 # editors
 *.swp

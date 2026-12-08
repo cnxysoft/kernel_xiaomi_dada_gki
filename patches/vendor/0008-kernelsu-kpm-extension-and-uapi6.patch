@@ -1,0 +1,1277 @@
+KPM and the unified extension ioctl for the vendor tree's KernelSU
+
+The vendor tree ships its own root implementation: the official KernelSU
+core with the SukiSU supercall layout, SUSFS v2.3.0 and the Xiaomi
+specific "selinux hide".  It cannot simply be replaced with an upstream
+SukiSU-Nova, because the tree's security/selinux code calls
+security_context_to_sid_with_policy() and friends and those functions
+live in the tree's KernelSU - they were moved out of
+security/selinux/ss/services.c so that the root implementation can hide
+the policy.  Upstream SukiSU carries its own, newer copy of them, so a
+wholesale replacement does not link:
+
+    undefined symbol: security_context_to_sid_with_policy
+
+So the KPM feature is ported into the tree's own root implementation
+instead.  The port has three parts:
+
+  1. the KPM implementation itself, taken from SukiSU-Nova
+     (kernel/extension/kpm/) and adapted to the tree: the symbol resolver
+     (infra/symbol_resolver.h) replaces the upstream one, the allow list
+     (policy/allowlist.h) provides ksu_is_allow_uid_for_current() and
+     ksu_uid_should_umount(), and the manager identity
+     (manager/manager_identity.h) provides is_manager() and
+     ksu_manager_appid();
+
+  2. the unified extension ioctl of SukiSU-Nova
+     (KSU_IOCTL_EXTENSION, 'K' 300) with the extension ABI from
+     uapi/extension.h.  The current manager reaches KPM only through it:
+     ksud calls extension_io(KSU_EXTENSION_KPM, ...) and the kernel
+     forwards the payload to do_kpm().  The dispatcher answers the ABI
+     probe, the handler enumeration, the per-extension GET and the IO
+     op; every extension id but KPM answers -EOPNOTSUPP;
+
+  3. UAPI version 6, which is what the current manager expects.  UAPI 6
+     is KSU_IOCTL_LOOKUP_SYMBOLS plus the KSU_GET_INFO_FLAG_PREINIT
+     flag; the lookup ioctl is implemented on top of the tree's symbol
+     resolver, and the preinit flag stays unset because the tree has no
+     preinit runner.
+
+The legacy KSU_IOCTL_KPM ('K' 200) is kept as well, so an older manager
+finds the feature too, and the WSF anti-downgrade lock gets its unlock
+through KSU_IOCTL_WSF_UNLOCK ('K' 201), which is manager_or_root only.
+
+The KPM sources come from SukiSU-Nova/SukiSU-Nova (GPL-2.0), the rest is
+written for this tree.
+diff --git a/drivers/kernelsu/Kbuild b/drivers/kernelsu/Kbuild
+index 726621fa5..b47ed529a 100644
+--- a/drivers/kernelsu/Kbuild
++++ b/drivers/kernelsu/Kbuild
+@@ -30,6 +30,14 @@ kernelsu-objs += selinux/selinux.o
+ kernelsu-objs += selinux/rules.o
+ kernelsu-objs += selinux/sepolicy.o
+ 
++kernelsu-objs += extension/extension.o
++
++ifdef CONFIG_KPM
++kernelsu-objs += kpm/kpm.o
++kernelsu-objs += kpm/compact.o
++kernelsu-objs += kpm/super_access.o
++endif
++
+ kernelsu-objs += sulog/event.o
+ kernelsu-objs += sulog/fd.o
+ 
+diff --git a/drivers/kernelsu/Kconfig b/drivers/kernelsu/Kconfig
+index fcb0e6645..6fb349578 100644
+--- a/drivers/kernelsu/Kconfig
++++ b/drivers/kernelsu/Kconfig
+@@ -129,3 +129,10 @@ config KSU_SUSFS_SUS_MAP
+ endmenu
+ 
+ endmenu
++
++config KPM
++	bool "Enable KernelSU KPM"
++	default n
++	help
++	  Enables the KPM (KernelPatch module) support, so that the manager
++	  can load KPM modules into the running kernel.
+diff --git a/drivers/kernelsu/extension/extension.c b/drivers/kernelsu/extension/extension.c
+new file mode 100755
+index 000000000..3e5cc21d3
+--- /dev/null
++++ b/drivers/kernelsu/extension/extension.c
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The unified extension ioctl (KSU_IOCTL_EXTENSION).
++ *
++ * The vendor tree ships a KernelSU core that predates the extension
++ * subsystem, so the dispatcher is written here from scratch against the
++ * ABI of SukiSU-Nova (uapi/extension.h).  It only registers the KPM
++ * handler; every other extension id answers -EOPNOTSUPP, which is what
++ * a handler-less id must answer anyway.
++ *
++ * The manager probes the kernel in this order:
++ *   1. KSU_EXTENSION_ABI   - "which ABI do you speak"
++ *   2. KSU_EXTENSION_ENUM  - "which handlers do you have"
++ *   3. KSU_EXTENSION_GET   - "is this one supported"
++ *   4. KSU_EXTENSION_IO    - the actual work
++ * All four are implemented here, so a current manager finds the KPM
++ * page and an older one still finds the legacy KSU_IOCTL_KPM.
++ */
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include "uapi/extension.h"
++#include "uapi/supercall.h"
++
++#ifdef CONFIG_KPM
++extern int do_kpm(void __user *arg);
++#endif
++
++struct ksu_extension_entry {
++	__u32 id;
++	const char *name;
++	__u32 caps;
++	__u32 min_api_version;
++};
++
++static const struct ksu_extension_entry ksu_extension_table[] = {
++#ifdef CONFIG_KPM
++	{
++		.id = KSU_EXTENSION_KPM,
++		.name = "KPM",
++		.caps = KSU_FEATURE_FLAG_SUPPORTED,
++		.min_api_version = 0,
++	},
++#endif
++};
++
++static const struct ksu_extension_entry *ksu_extension_find(__u32 id)
++{
++	size_t i;
++
++	for (i = 0; i < ARRAY_SIZE(ksu_extension_table); i++) {
++		if (ksu_extension_table[i].id == id)
++			return &ksu_extension_table[i];
++	}
++	return NULL;
++}
++
++int ksu_extension_ioctl(void __user *arg)
++{
++	struct ksu_extension_cmd cmd;
++	const struct ksu_extension_entry *entry;
++	int ret = 0;
++
++	if (copy_from_user(&cmd, arg, sizeof(cmd)))
++		return -EFAULT;
++
++	switch (cmd.op) {
++	case KSU_EXTENSION_ABI:
++		// The probe id is out of the id range, so a kernel that
++		// predates the probe rejects the call instead of
++		// misreading it as a regular GET.
++		if (cmd.id != KSU_EXTENSION_ABI_PROBE_ID)
++			return -EINVAL;
++		cmd.api_version = KSU_EXTENSION_API_VERSION;
++		cmd.supported = KSU_FEATURE_FLAG_SUPPORTED;
++		goto reply;
++
++	case KSU_EXTENSION_ENUM: {
++		struct ksu_extension_desc desc;
++
++		if (cmd.id != KSU_EXTENSION_ABI_PROBE_ID)
++			return -EINVAL;
++		if (cmd.value >= ARRAY_SIZE(ksu_extension_table))
++			return -ENOENT;
++
++		entry = &ksu_extension_table[cmd.value];
++		memset(&desc, 0, sizeof(desc));
++		desc.id = entry->id;
++		desc.caps = entry->caps;
++		desc.min_api_version = entry->min_api_version;
++		desc.forced = 0;
++		strscpy(desc.name, entry->name, sizeof(desc.name));
++		if (copy_to_user(u64_to_user_ptr(cmd.user_ptr), &desc, sizeof(desc)))
++			return -EFAULT;
++
++		cmd.id = entry->id;
++		cmd.supported = entry->caps;
++		cmd.api_version = KSU_EXTENSION_API_VERSION;
++		goto reply;
++	}
++
++	case KSU_EXTENSION_GET:
++	case KSU_EXTENSION_SET:
++	case KSU_EXTENSION_IO:
++	case KSU_EXTENSION_WIPE:
++		break;
++
++	default:
++		return -EINVAL;
++	}
++
++	entry = ksu_extension_find(cmd.id);
++	if (!entry)
++		return -EOPNOTSUPP;
++
++	switch (cmd.op) {
++	case KSU_EXTENSION_GET:
++		cmd.supported = entry->caps;
++		break;
++
++	case KSU_EXTENSION_SET:
++	case KSU_EXTENSION_WIPE:
++		// KPM has no sticky state and nothing to wipe.
++		ret = -EOPNOTSUPP;
++		break;
++
++	case KSU_EXTENSION_IO:
++#ifdef CONFIG_KPM
++		if (cmd.id == KSU_EXTENSION_KPM) {
++			ret = do_kpm(u64_to_user_ptr(cmd.user_ptr));
++			break;
++		}
++#endif
++		ret = -EOPNOTSUPP;
++		break;
++	}
++
++reply:
++	if (copy_to_user(arg, &cmd, sizeof(cmd)))
++		return -EFAULT;
++	return ret;
++}
+diff --git a/drivers/kernelsu/extension/extension.h b/drivers/kernelsu/extension/extension.h
+new file mode 100755
+index 000000000..669a54477
+--- /dev/null
++++ b/drivers/kernelsu/extension/extension.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_EXTENSION
++#define __KSU_H_EXTENSION_EXTENSION
++
++#include <linux/types.h>
++#include <linux/uaccess.h>
++
++/* The unified extension ioctl of SukiSU-Nova.  Only the KPM handler is
++ * registered, the other extension ids answer -EOPNOTSUPP. */
++int ksu_extension_ioctl(void __user *arg);
++
++#endif /* __KSU_H_EXTENSION_EXTENSION */
+diff --git a/drivers/kernelsu/kpm/Makefile b/drivers/kernelsu/kpm/Makefile
+new file mode 100644
+index 000000000..8f2c57b91
+--- /dev/null
++++ b/drivers/kernelsu/kpm/Makefile
+@@ -0,0 +1,3 @@
++obj-y += kpm.o
++obj-y += compact.o
++obj-y += super_access.o
+diff --git a/drivers/kernelsu/kpm/bridge.h b/drivers/kernelsu/kpm/bridge.h
+new file mode 100644
+index 000000000..d948005af
+--- /dev/null
++++ b/drivers/kernelsu/kpm/bridge.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _SUKISU_KPM_BRIDGE_H_
++#define _SUKISU_KPM_BRIDGE_H_
++
++/* Kernel-only ABI v2, mirrored in KernelPatch patch/sukisu/supercall.h.
++ * op 1..7 are the existing SUKISU_KPM_* extension operations. Op 8 is an
++ * optional event-aware file load for boot-stage modules.
++ * LOAD(path,args,user_reserved), UNLOAD(name,user_reserved), NUM(),
++ * LIST(kernel_buf,size), INFO(name,kernel_buf,size),
++ * CONTROL(name,args,user_output,size), VERSION(kernel_buf,size).
++ */
++/* Public framing tags: ALL must match. These are not authentication. */
++#define SUKISU_KPM_SUPERCALL_MAGIC 0x53554b504d000002UL
++#define SUKISU_KPM_SUPERCALL_MAGIC2 0x4b504d4252494447UL
++#define SUKISU_KPM_SUPERCALL_MAGIC3 0x53554b494e544552UL
++/* x6=magic2, x7=magic3, x8=ABI version; x9..x30 reserved (zero).
++ * Internal synthetic pt_regs only; the userspace extension ABI is unchanged.
++ * Event-aware loading is optional so newer ksud can fall back to LOAD on
++ * older KernelPatch builds that return -EOPNOTSUPP for op 8.
++ */
++#define SUKISU_KPM_ABI_VERSION 2
++#define SUKISU_KPM_PROBE 0
++#define SUKISU_KPM_OUTPUT_MAX 4096
++
++long sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long a2,
++                       unsigned long a3, unsigned long a4);
++#endif
+diff --git a/drivers/kernelsu/kpm/compact.c b/drivers/kernelsu/kpm/compact.c
+new file mode 100644
+index 000000000..c2639a015
+--- /dev/null
++++ b/drivers/kernelsu/kpm/compact.c
+@@ -0,0 +1,104 @@
++#include "../policy/allowlist.h"
++#include "../manager/manager_identity.h"
++#include "../infra/symbol_resolver.h"
++#include <linux/export.h>
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/fs.h>
++#include <linux/kernfs.h>
++#include <linux/file.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/uaccess.h>
++#include <linux/elf.h>
++#include <linux/kallsyms.h>
++#include <linux/version.h>
++#include <linux/list.h>
++#include <linux/spinlock.h>
++#include <linux/rcupdate.h>
++#include <asm/elf.h>
++#include <linux/vmalloc.h>
++#include <linux/mm.h>
++#include <linux/string.h>
++#include <asm/cacheflush.h>
++#include <linux/module.h>
++#include <linux/vmalloc.h>
++#include <linux/set_memory.h>
++#include <linux/version.h>
++#include <linux/export.h>
++#include <linux/slab.h>
++
++#include "kpm.h"
++#include "compact.h"
++
++static int sukisu_is_su_allow_uid(uid_t uid)
++{
++    return ksu_is_allow_uid_for_current(uid) ? 1 : 0;
++}
++
++static int sukisu_get_ap_mod_exclude(uid_t uid)
++{
++    return 0; /* Not supported */
++}
++
++static int sukisu_is_uid_should_umount(uid_t uid)
++{
++    return ksu_uid_should_umount(uid) ? 1 : 0;
++}
++
++static int sukisu_is_current_uid_manager(void)
++{
++    return is_manager();
++}
++
++static uid_t sukisu_get_manager_uid(void)
++{
++    return ksu_manager_appid;
++}
++
++static void sukisu_set_manager_uid(uid_t uid, int force)
++{
++    if (force || ksu_manager_appid == -1)
++        ksu_manager_appid = uid;
++}
++
++struct CompactAddressSymbol {
++    const char *symbol_name;
++    void *addr;
++};
++
++unsigned long sukisu_compact_find_symbol(const char *name);
++
++static struct CompactAddressSymbol address_symbol[] = {
++    { "kallsyms_lookup_name", &kallsyms_lookup_name },
++    { "compact_find_symbol", &sukisu_compact_find_symbol },
++    { "is_run_in_sukisu_ultra", (void *)1 },
++    { "is_su_allow_uid", &sukisu_is_su_allow_uid },
++    { "get_ap_mod_exclude", &sukisu_get_ap_mod_exclude },
++    { "is_uid_should_umount", &sukisu_is_uid_should_umount },
++    { "is_current_uid_manager", &sukisu_is_current_uid_manager },
++    { "get_manager_uid", &sukisu_get_manager_uid },
++    { "sukisu_set_manager_uid", &sukisu_set_manager_uid }
++};
++
++unsigned long sukisu_compact_find_symbol(const char *name)
++{
++    int i;
++    unsigned long addr;
++
++    for (i = 0;
++         i < (sizeof(address_symbol) / sizeof(struct CompactAddressSymbol));
++         i++) {
++        struct CompactAddressSymbol *symbol = &address_symbol[i];
++
++        if (strcmp(name, symbol->symbol_name) == 0)
++            return (unsigned long)symbol->addr;
++    }
++
++    addr = find_kernel_symbol_exact(name);
++    if (addr)
++        return addr;
++
++    return 0;
++}
++EXPORT_SYMBOL(sukisu_compact_find_symbol);
+diff --git a/drivers/kernelsu/kpm/compact.h b/drivers/kernelsu/kpm/compact.h
+new file mode 100644
+index 000000000..c9f69dce4
+--- /dev/null
++++ b/drivers/kernelsu/kpm/compact.h
+@@ -0,0 +1,6 @@
++#ifndef __SUKISU_KPM_COMPACT_H
++#define __SUKISU_KPM_COMPACT_H
++
++extern unsigned long sukisu_compact_find_symbol(const char *name);
++
++#endif
+diff --git a/drivers/kernelsu/kpm/kpm.c b/drivers/kernelsu/kpm/kpm.c
+new file mode 100644
+index 000000000..35f12378a
+--- /dev/null
++++ b/drivers/kernelsu/kpm/kpm.c
+@@ -0,0 +1,191 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Both built-in and LKM modes use the same KernelPatch kernel-only bridge.
++ * The public extension ioctl and ksu_kpm_cmd layout are unchanged.
++ */
++#include <linux/errno.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/kernel.h>
++#ifdef CONFIG_ARM64
++#include <asm/ptrace.h>
++#endif
++#include "kpm.h"
++#include "compact.h"
++#include "bridge.h"
++#include "../infra/symbol_resolver.h"
++#include "../include/uapi/extension.h"
++
++#define KPM_NAME_LEN 32
++#define KPM_ARGS_LEN 1024
++#define KPM_PATH_LEN 1024
++#define KPM_EVENT_LEN 64
++/* Legacy INFO has no capacity argument. Existing ksud allocates 256 bytes. */
++#define KPM_INFO_LEN 256
++
++long __nocfi sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long a2,
++                              unsigned long a3, unsigned long a4)
++{
++#ifdef CONFIG_ARM64
++    typedef long (*handler_t)(const struct pt_regs *);
++    static handler_t handler;
++    struct pt_regs regs = { 0 };
++    handler_t fn = READ_ONCE(handler);
++
++    if (!fn) {
++        fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate");
++        if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi_jt");
++        if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi");
++        if (!fn) return -EOPNOTSUPP;
++        WRITE_ONCE(handler, fn);
++    }
++    regs.pstate = PSR_MODE_EL1h;
++    regs.regs[0] = SUKISU_KPM_SUPERCALL_MAGIC;
++    regs.regs[6] = SUKISU_KPM_SUPERCALL_MAGIC2;
++    regs.regs[7] = SUKISU_KPM_SUPERCALL_MAGIC3;
++    regs.regs[8] = SUKISU_KPM_ABI_VERSION;
++    regs.regs[1] = SUKISU_KPM_PROBE;
++    /* Without KP this is a real truncate handler: the magic is a non-userspace
++     * address and yields an error, not a function pointer. */
++    if (fn(&regs) != SUKISU_KPM_ABI_VERSION) return -EOPNOTSUPP;
++    regs.regs[1] = op;
++    regs.regs[2] = a1;
++    regs.regs[3] = a2;
++    regs.regs[4] = a3;
++    regs.regs[5] = a4;
++    return fn(&regs);
++#else
++    return -EOPNOTSUPP;
++#endif
++}
++
++static int copy_string(char *buf, const char __user *src, size_t size, bool optional)
++{
++    long len;
++    buf[0] = '\0';
++    if (!src) return optional ? 0 : -EINVAL;
++    len = strncpy_from_user(buf, src, size);
++    if (len < 0) return len;
++    if (len >= size) return -ENAMETOOLONG;
++    if (!optional && !len) return -EINVAL;
++    return 0;
++}
++
++static int copy_output(void __user *out, const char *buf, long len, size_t size)
++{
++    if (len < 0) return len;
++    if (len >= size) return -ENOBUFS;
++    return copy_to_user(out, buf, len + 1) ? -EFAULT : 0;
++}
++
++static int handle_kpm_load_event(const struct ksu_kpm_cmd *cmd)
++{
++    struct ksu_kpm_load_event_cmd load;
++    char *path, *args, *event;
++    int rc;
++
++    if (copy_from_user(&load, u64_to_user_ptr(cmd->arg2), sizeof(load))) return -EFAULT;
++
++    path = kzalloc(KPM_PATH_LEN, GFP_KERNEL);
++    args = kzalloc(KPM_ARGS_LEN, GFP_KERNEL);
++    event = kzalloc(KPM_EVENT_LEN, GFP_KERNEL);
++    if (!path || !args || !event) {
++        rc = -ENOMEM;
++        goto out;
++    }
++
++    rc = copy_string(path, u64_to_user_ptr(cmd->arg1), KPM_PATH_LEN, false);
++    if (!rc) rc = copy_string(args, u64_to_user_ptr(load.args), KPM_ARGS_LEN, true);
++    if (!rc) rc = copy_string(event, u64_to_user_ptr(load.event), KPM_EVENT_LEN, false);
++    if (!rc) {
++        rc = sukisu_kpm_bridge(SUKISU_KPM_LOAD_EVENT, (unsigned long)path,
++                               (unsigned long)args, (unsigned long)event, 0);
++    }
++
++out:
++    kfree(event);
++    kfree(args);
++    kfree(path);
++    return rc;
++}
++
++static int handle_kpm(const struct ksu_kpm_cmd *cmd)
++{
++    const char __user *arg1 = u64_to_user_ptr(cmd->arg1);
++    const char __user *arg2 = u64_to_user_ptr(cmd->arg2);
++    char *buf, *name, *args;
++    long rc;
++    size_t size;
++
++    if (cmd->control_code == SUKISU_KPM_NUM)
++        return sukisu_kpm_bridge(SUKISU_KPM_NUM, 0, 0, 0, 0);
++
++    if (cmd->control_code == SUKISU_KPM_LOAD_EVENT)
++        return handle_kpm_load_event(cmd);
++
++    if (cmd->control_code == SUKISU_KPM_LOAD ||
++        cmd->control_code == SUKISU_KPM_CONTROL) {
++        size = cmd->control_code == SUKISU_KPM_LOAD ? KPM_PATH_LEN : KPM_NAME_LEN;
++        buf = kzalloc(size + KPM_ARGS_LEN, GFP_KERNEL);
++        if (!buf) return -ENOMEM;
++        args = buf + size;
++        rc = copy_string(buf, arg1, size, false);
++        if (!rc) rc = copy_string(args, arg2, KPM_ARGS_LEN,
++                                  cmd->control_code == SUKISU_KPM_LOAD);
++        if (!rc) rc = sukisu_kpm_bridge(cmd->control_code, (unsigned long)buf,
++                                        (unsigned long)args, 0, 0);
++        kfree(buf);
++        return rc;
++    }
++    if (cmd->control_code == SUKISU_KPM_UNLOAD) {
++        name = kmalloc(KPM_NAME_LEN, GFP_KERNEL);
++        if (!name) return -ENOMEM;
++        rc = copy_string(name, arg1, KPM_NAME_LEN, false);
++        if (!rc) rc = sukisu_kpm_bridge(SUKISU_KPM_UNLOAD, (unsigned long)name, 0, 0, 0);
++        kfree(name);
++        return rc;
++    }
++    if (cmd->control_code == SUKISU_KPM_INFO) {
++        name = kmalloc(KPM_NAME_LEN + KPM_INFO_LEN, GFP_KERNEL);
++        if (!name) return -ENOMEM;
++        buf = name + KPM_NAME_LEN;
++        rc = copy_string(name, arg1, KPM_NAME_LEN, false);
++        if (!rc) {
++            rc = sukisu_kpm_bridge(SUKISU_KPM_INFO, (unsigned long)name,
++                                    (unsigned long)buf, KPM_INFO_LEN, 0);
++            rc = copy_output((void __user *)arg2, buf, rc, KPM_INFO_LEN);
++        }
++        kfree(name);
++        return rc;
++    }
++    if (cmd->control_code != SUKISU_KPM_LIST &&
++        cmd->control_code != SUKISU_KPM_VERSION) return -EOPNOTSUPP;
++    if (!cmd->arg2 || cmd->arg2 > SUKISU_KPM_OUTPUT_MAX) return -EINVAL;
++    size = cmd->arg2;
++    buf = kzalloc(size, GFP_KERNEL);
++    if (!buf) return -ENOMEM;
++    rc = sukisu_kpm_bridge(cmd->control_code, (unsigned long)buf, size, 0, 0);
++    if (rc >= 0) {
++        long length = rc;
++        rc = copy_output((void __user *)arg1, buf, length, size);
++        /* LIST historically returns its length; VERSION returns status. */
++        if (!rc && cmd->control_code == SUKISU_KPM_LIST) rc = length;
++    }
++    kfree(buf);
++    return rc;
++}
++
++int do_kpm(void __user *arg)
++{
++    struct ksu_kpm_cmd cmd;
++    int result;
++    /* Called only through the manager_or_root-authorized extension ioctl. */
++    if (copy_from_user(&cmd, arg, sizeof(cmd))) return -EFAULT;
++    if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;
++    result = handle_kpm(&cmd);
++    return copy_to_user(u64_to_user_ptr(cmd.result_code), &result, sizeof(result)) ? -EFAULT : 0;
++}
++
++/* The top-level extension.c registers the KPM extension handler; this
++ * file only implements the underlying KPM control surface. */
++
+diff --git a/drivers/kernelsu/kpm/kpm.h b/drivers/kernelsu/kpm/kpm.h
+new file mode 100644
+index 000000000..49ee1872c
+--- /dev/null
++++ b/drivers/kernelsu/kpm/kpm.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_KPM
++#define __KSU_H_EXTENSION_KPM
++
++/*
++ * KPM (Kernel Patch Module) extension.
++ *
++ * Sticky state (u64 bit 0): whether CONFIG_KPM and the runtime KP bridge are available.
++ * io op: forwards struct ksu_kpm_cmd to do_kpm().
++ *
++ * The actual KPM control surface (load / unload / list / info / control /
++ * num / version) lives in extension/kpm/kpm.c. This header exposes only
++ * the entry point that the extension glue (extension/kpm.c) needs.
++ */
++
++/* Dispatch a kpm control op from userspace. */
++int do_kpm(void __user *arg);
++
++#endif /* __KSU_H_EXTENSION_KPM */
+diff --git a/drivers/kernelsu/kpm/super_access.c b/drivers/kernelsu/kpm/super_access.c
+new file mode 100644
+index 000000000..9e3f8c07f
+--- /dev/null
++++ b/drivers/kernelsu/kpm/super_access.c
+@@ -0,0 +1,288 @@
++#include <linux/export.h>
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/fs.h>
++#include <linux/kernfs.h>
++#include <linux/file.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/uaccess.h>
++#include <linux/elf.h>
++#include <linux/kallsyms.h>
++#include <linux/version.h>
++#include <linux/list.h>
++#include <linux/spinlock.h>
++#include <linux/rcupdate.h>
++#include <asm/elf.h>
++#include <linux/vmalloc.h>
++#include <linux/mm.h>
++#include <linux/string.h>
++#include <asm/cacheflush.h>
++#include <linux/module.h>
++#include <linux/vmalloc.h>
++#include <linux/set_memory.h>
++#include <linux/version.h>
++#include <linux/export.h>
++#include <linux/slab.h>
++#include <linux/types.h>
++#include <linux/stddef.h>
++#include <linux/mount.h>
++#include <linux/kprobes.h>
++#include <linux/mm_types.h>
++#include <linux/netlink.h>
++#include <linux/sched.h>
++#include <../fs/mount.h>
++#include "kpm.h"
++#include "compact.h"
++
++struct DynamicStructMember {
++    const char *name;
++    size_t size;
++    size_t offset;
++};
++
++struct DynamicStructInfo {
++    const char *name;
++    size_t count;
++    size_t total_size;
++    struct DynamicStructMember *members;
++};
++
++#define DYNAMIC_STRUCT_BEGIN(struct_name)                                      \
++    static struct DynamicStructMember struct_name##_members[] = {
++#define DEFINE_MEMBER(struct_name, member)                                     \
++    { .name = #member,                                                         \
++      .size = sizeof(((struct struct_name *)0)->member),                       \
++      .offset = offsetof(struct struct_name, member) },
++
++#define DYNAMIC_STRUCT_END(struct_name)                                        \
++    }                                                                          \
++    ;                                                                          \
++    static struct DynamicStructInfo struct_name##_info = {                     \
++        .name = #struct_name,                                                  \
++        .count = sizeof(struct_name##_members) /                               \
++                 sizeof(struct DynamicStructMember),                           \
++        .total_size = sizeof(struct struct_name),                              \
++        .members = struct_name##_members                                       \
++    };
++
++DYNAMIC_STRUCT_BEGIN(mount)
++DEFINE_MEMBER(mount, mnt_parent)
++DEFINE_MEMBER(mount, mnt)
++DEFINE_MEMBER(mount, mnt_id)
++DEFINE_MEMBER(mount, mnt_group_id)
++DEFINE_MEMBER(mount, mnt_expiry_mark)
++DEFINE_MEMBER(mount, mnt_master)
++DEFINE_MEMBER(mount, mnt_devname)
++DYNAMIC_STRUCT_END(mount)
++
++DYNAMIC_STRUCT_BEGIN(vfsmount)
++DEFINE_MEMBER(vfsmount, mnt_root)
++DEFINE_MEMBER(vfsmount, mnt_sb)
++DEFINE_MEMBER(vfsmount, mnt_flags)
++DYNAMIC_STRUCT_END(vfsmount)
++
++DYNAMIC_STRUCT_BEGIN(mnt_namespace)
++DEFINE_MEMBER(mnt_namespace, ns)
++DEFINE_MEMBER(mnt_namespace, root)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
++DEFINE_MEMBER(mnt_namespace, seq)
++#endif
++DEFINE_MEMBER(mnt_namespace, mounts)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
++DEFINE_MEMBER(mnt_namespace, count)
++#endif
++DYNAMIC_STRUCT_END(mnt_namespace)
++
++#ifdef CONFIG_KPROBES
++DYNAMIC_STRUCT_BEGIN(kprobe)
++DEFINE_MEMBER(kprobe, addr)
++DEFINE_MEMBER(kprobe, symbol_name)
++DEFINE_MEMBER(kprobe, offset)
++DEFINE_MEMBER(kprobe, pre_handler)
++DEFINE_MEMBER(kprobe, post_handler)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
++DEFINE_MEMBER(kprobe, fault_handler)
++#endif
++DEFINE_MEMBER(kprobe, flags)
++DYNAMIC_STRUCT_END(kprobe)
++#endif
++
++DYNAMIC_STRUCT_BEGIN(vm_area_struct)
++DEFINE_MEMBER(vm_area_struct, vm_start)
++DEFINE_MEMBER(vm_area_struct, vm_end)
++DEFINE_MEMBER(vm_area_struct, vm_flags)
++DEFINE_MEMBER(vm_area_struct, anon_vma)
++DEFINE_MEMBER(vm_area_struct, vm_pgoff)
++DEFINE_MEMBER(vm_area_struct, vm_file)
++DEFINE_MEMBER(vm_area_struct, vm_private_data)
++#ifdef CONFIG_ANON_VMA_NAME
++DEFINE_MEMBER(vm_area_struct, anon_name)
++#endif
++DEFINE_MEMBER(vm_area_struct, vm_ops)
++DYNAMIC_STRUCT_END(vm_area_struct)
++
++DYNAMIC_STRUCT_BEGIN(vm_operations_struct)
++DEFINE_MEMBER(vm_operations_struct, open)
++DEFINE_MEMBER(vm_operations_struct, close)
++DEFINE_MEMBER(vm_operations_struct, name)
++DEFINE_MEMBER(vm_operations_struct, access)
++DYNAMIC_STRUCT_END(vm_operations_struct)
++
++DYNAMIC_STRUCT_BEGIN(netlink_kernel_cfg)
++DEFINE_MEMBER(netlink_kernel_cfg, groups)
++DEFINE_MEMBER(netlink_kernel_cfg, flags)
++DEFINE_MEMBER(netlink_kernel_cfg, input)
++#ifdef KSU_NETLINK_CFG_HAS_CB_MUTEX
++DEFINE_MEMBER(netlink_kernel_cfg, cb_mutex)
++#endif
++DEFINE_MEMBER(netlink_kernel_cfg, bind)
++DEFINE_MEMBER(netlink_kernel_cfg, unbind)
++#ifdef KSU_NETLINK_CFG_HAS_COMPARE
++DEFINE_MEMBER(netlink_kernel_cfg, compare)
++#endif
++DYNAMIC_STRUCT_END(netlink_kernel_cfg)
++
++DYNAMIC_STRUCT_BEGIN(task_struct)
++DEFINE_MEMBER(task_struct, pid)
++DEFINE_MEMBER(task_struct, tgid)
++DEFINE_MEMBER(task_struct, cred)
++DEFINE_MEMBER(task_struct, real_cred)
++DEFINE_MEMBER(task_struct, comm)
++DEFINE_MEMBER(task_struct, parent)
++DEFINE_MEMBER(task_struct, group_leader)
++DEFINE_MEMBER(task_struct, mm)
++DEFINE_MEMBER(task_struct, active_mm)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
++DEFINE_MEMBER(task_struct, pids[PIDTYPE_PID].pid)
++#else
++DEFINE_MEMBER(task_struct, thread_pid)
++#endif
++DEFINE_MEMBER(task_struct, files)
++DEFINE_MEMBER(task_struct, seccomp)
++#ifdef CONFIG_THREAD_INFO_IN_TASK
++DEFINE_MEMBER(task_struct, thread_info)
++#endif
++#ifdef CONFIG_CGROUPS
++DEFINE_MEMBER(task_struct, cgroups)
++#endif
++#ifdef CONFIG_SECURITY
++DEFINE_MEMBER(task_struct, security)
++#endif
++DEFINE_MEMBER(task_struct, thread)
++DYNAMIC_STRUCT_END(task_struct)
++
++#define STRUCT_INFO(name) &(name##_info)
++
++static struct DynamicStructInfo *dynamic_struct_infos[] = {
++    STRUCT_INFO(mount),
++    STRUCT_INFO(vfsmount),
++    STRUCT_INFO(mnt_namespace),
++#ifdef CONFIG_KPROBES
++    STRUCT_INFO(kprobe),
++#endif
++    STRUCT_INFO(vm_area_struct),
++    STRUCT_INFO(vm_operations_struct),
++    STRUCT_INFO(netlink_kernel_cfg),
++    STRUCT_INFO(task_struct)
++};
++
++/*
++ * return 0 if successful
++ * return -1 if struct not defined
++ */
++int sukisu_super_find_struct(const char *struct_name, size_t *out_size,
++                             int *out_members)
++{
++    for (size_t i = 0;
++         i < (sizeof(dynamic_struct_infos) / sizeof(dynamic_struct_infos[0]));
++         i++) {
++        struct DynamicStructInfo *info = dynamic_struct_infos[i];
++
++        if (strcmp(struct_name, info->name) == 0) {
++            if (out_size)
++                *out_size = info->total_size;
++
++            if (out_members)
++                *out_members = info->count;
++
++            return 0;
++        }
++    }
++
++    return -1;
++}
++EXPORT_SYMBOL(sukisu_super_find_struct);
++
++/*
++ * Dynamic access struct
++ * return 0 if successful
++ * return -1 if struct not defined
++ * return -2 if member not defined
++ */
++int sukisu_super_access(const char *struct_name, const char *member_name,
++                        size_t *out_offset, size_t *out_size)
++{
++    for (size_t i = 0;
++         i < (sizeof(dynamic_struct_infos) / sizeof(dynamic_struct_infos[0]));
++         i++) {
++        struct DynamicStructInfo *info = dynamic_struct_infos[i];
++
++        if (strcmp(struct_name, info->name) == 0) {
++            for (size_t i1 = 0; i1 < info->count; i1++) {
++                if (strcmp(info->members[i1].name, member_name) == 0) {
++                    if (out_offset)
++                        *out_offset = info->members[i1].offset;
++
++                    if (out_size)
++                        *out_size = info->members[i1].size;
++
++                    return 0;
++                }
++            }
++
++            return -2;
++        }
++    }
++
++    return -1;
++}
++EXPORT_SYMBOL(sukisu_super_access);
++
++#define DYNAMIC_CONTAINER_OF(offset, member_ptr)                               \
++    ({ (offset != (size_t)-1) ? (void *)((char *)(member_ptr)-offset) : NULL; })
++
++/*
++ * Dynamic container_of
++ * return 0 if success
++ * return -1 if current struct not defined
++ * return -2 if target member not defined
++ */
++int sukisu_super_container_of(const char *struct_name, const char *member_name,
++                              void *ptr, void **out_ptr)
++{
++    if (ptr == NULL)
++        return -3;
++
++    for (size_t i = 0;
++         i < (sizeof(dynamic_struct_infos) / sizeof(dynamic_struct_infos[0]));
++         i++) {
++        struct DynamicStructInfo *info = dynamic_struct_infos[i];
++
++        if (strcmp(struct_name, info->name) == 0) {
++            for (size_t i1 = 0; i1 < info->count; i1++) {
++                if (strcmp(info->members[i1].name, member_name) == 0) {
++                    *out_ptr = (void *)DYNAMIC_CONTAINER_OF(
++                        info->members[i1].offset, ptr);
++
++                    return 0;
++                }
++            }
++
++            return -2;
++        }
++    }
++
++    return -1;
++}
++EXPORT_SYMBOL(sukisu_super_container_of);
+diff --git a/drivers/kernelsu/kpm/super_access.h b/drivers/kernelsu/kpm/super_access.h
+new file mode 100644
+index 000000000..cdcd9df9d
+--- /dev/null
++++ b/drivers/kernelsu/kpm/super_access.h
+@@ -0,0 +1,17 @@
++#ifndef __SUKISU_SUPER_ACCESS_H
++#define __SUKISU_SUPER_ACCESS_H
++
++#include <linux/types.h>
++#include <linux/stddef.h>
++#include "kpm.h"
++#include "compact.h"
++
++extern int sukisu_super_find_struct(const char *struct_name, size_t *out_size,
++                                    int *out_members);
++extern int sukisu_super_access(const char *struct_name, const char *member_name,
++                               size_t *out_offset, size_t *out_size);
++extern int sukisu_super_container_of(const char *struct_name,
++                                     const char *member_name, void *ptr,
++                                     void **out_ptr);
++
++#endif
+\ No newline at end of file
+diff --git a/drivers/kernelsu/supercall/dispatch.c b/drivers/kernelsu/supercall/dispatch.c
+index c72fec847..cf92b178d 100644
+--- a/drivers/kernelsu/supercall/dispatch.c
++++ b/drivers/kernelsu/supercall/dispatch.c
+@@ -1,5 +1,6 @@
+ #include <linux/capability.h>
+ #include <linux/cred.h>
++#include <linux/kallsyms.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ #include <linux/version.h>
+@@ -7,6 +8,9 @@
+ #include <linux/namei.h>
+ #include <linux/susfs.h>
+ #include "uapi/supercall.h"
++#include "uapi/extension.h"
++#include "extension/extension.h"
++#include "../infra/symbol_resolver.h"
+ #include "supercall/internal.h"
+ #include "arch.h" // IWYU pragma: keep
+ #include "policy/allowlist.h"
+@@ -23,6 +27,118 @@
+ #include "sulog/fd.h"
+ #include "supercall/supercall.h"
+ 
++// The unified extension ioctl of SukiSU-Nova.  It is the only way the
++// manager reaches the KPM feature, so the permission check is the same
++// as for the other manager-only commands.
++static int do_extension(void __user *arg)
++{
++	return ksu_extension_ioctl(arg);
++}
++
++#ifdef CONFIG_KPM
++extern int do_kpm(void __user *arg);
++
++// The legacy, pre-extension KPM ioctl.  The current manager does not
++// use it, but an older one does.
++static int do_kpm_ioctl(void __user *arg)
++{
++	return do_kpm(arg);
++}
++#endif
++
++#ifdef CONFIG_WSF_ANTIDOWNGRADE
++extern int wsf_antidowngrade_unlock(void);
++
++// Release the WSF anti-downgrade lock through the KernelSU supercall.
++static int do_wsf_unlock(void __user *arg)
++{
++	int ret;
++
++	(void)arg;
++	ret = wsf_antidowngrade_unlock();
++	if (ret)
++		pr_warn("wsf: unlock through the supercall failed: %d\n", ret);
++	else
++		pr_info("wsf: the anti-downgrade lock was released\n");
++	return ret;
++}
++#endif
++
++// Look up kernel symbols by name.  The tree already has a symbol
++// resolver (infra/symbol_resolver.c), so this is a thin wrapper around it.
++static int do_lookup_symbols(void __user *arg)
++{
++	struct ksu_lookup_symbols_cmd cmd;
++	const u64 __user *unames;
++	u64 __user *uaddrs;
++	char **names;
++	unsigned long *addrs;
++	int ret = 0;
++	u32 i;
++
++	if (copy_from_user(&cmd, arg, sizeof(cmd)))
++		return -EFAULT;
++
++	if (cmd.flags) {
++		pr_err("lookup_symbols: unsupported flags 0x%x\n", cmd.flags);
++		return -EINVAL;
++	}
++	if (!cmd.count || cmd.count > KSU_LOOKUP_SYMBOLS_MAX)
++		return -EINVAL;
++
++	names = kvcalloc(cmd.count, sizeof(*names), GFP_KERNEL);
++	addrs = kvcalloc(cmd.count, sizeof(*addrs), GFP_KERNEL);
++	if (!names || !addrs) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	unames = (const u64 __user *)(uintptr_t)cmd.names;
++	uaddrs = (u64 __user *)(uintptr_t)cmd.addrs;
++	for (i = 0; i < cmd.count; i++) {
++		u64 uname;
++		char *name;
++
++		if (get_user(uname, unames + i)) {
++			ret = -EFAULT;
++			goto out;
++		}
++		name = strndup_user((const char __user *)(uintptr_t)uname, KSYM_NAME_LEN);
++		if (IS_ERR(name)) {
++			// An overlong name cannot be a kernel symbol: report it missing.
++			if (PTR_ERR(name) == -EINVAL)
++				continue;
++			ret = PTR_ERR(name);
++			goto out;
++		}
++		if (!*name) {
++			kfree(name);
++			continue;
++		}
++		names[i] = name;
++	}
++
++	for (i = 0; i < cmd.count; i++) {
++		if (!names[i])
++			continue;
++		addrs[i] = find_kernel_symbol_exact(names[i]);
++	}
++
++	for (i = 0; i < cmd.count; i++) {
++		if (put_user((u64)addrs[i], uaddrs + i)) {
++			ret = -EFAULT;
++			goto out;
++		}
++	}
++
++out:
++	for (i = 0; i < cmd.count; i++)
++		kfree(names ? names[i] : NULL);
++	kfree(names);
++	kfree(addrs);
++	return ret;
++}
++
+ static int do_grant_root(void __user *arg)
+ {
+     int ret;
+@@ -907,6 +1023,34 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
+         .perm_check = only_root,
+         .allow_su_session = true
+     },
++    {
++        .cmd = KSU_IOCTL_EXTENSION,
++        .name = "EXTENSION",
++        .handler = do_extension,
++        .perm_check = manager_or_root
++    },
++#ifdef CONFIG_KPM
++    {
++        .cmd = KSU_IOCTL_KPM,
++        .name = "KPM_OPERATION",
++        .handler = do_kpm_ioctl,
++        .perm_check = manager_or_root
++    },
++#endif
++#ifdef CONFIG_WSF_ANTIDOWNGRADE
++    {
++        .cmd = KSU_IOCTL_WSF_UNLOCK,
++        .name = "WSF_UNLOCK",
++        .handler = do_wsf_unlock,
++        .perm_check = manager_or_root
++    },
++#endif
++    {
++        .cmd = KSU_IOCTL_LOOKUP_SYMBOLS,
++        .name = "LOOKUP_SYMBOLS",
++        .handler = do_lookup_symbols,
++        .perm_check = manager_or_root
++    },
+     {
+         .cmd = 0,
+         .name = NULL,
+diff --git a/drivers/uapi/extension.h b/drivers/uapi/extension.h
+new file mode 100755
+index 000000000..764700e86
+--- /dev/null
++++ b/drivers/uapi/extension.h
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The unified extension ioctl of SukiSU-Nova.
++ *
++ * The vendor tree ships a KernelSU core that predates the extension
++ * subsystem, so this header carries the ABI verbatim from
++ * SukiSU-Nova/SukiSU-Nova (uapi/extension.h).  Only the parts that
++ * the KPM feature needs are kept; the other extension ids stay
++ * reserved so that a future port can fill them in without moving the
++ * ids around.
++ *
++ * The layout of struct ksu_extension_cmd is the ABI-2 one: the
++ * "reserved" slot of ABI 1 became "api_version", so the struct is 32
++ * bytes in both cases and the ioctl number never changed.
++ */
++#ifndef __KSU_UAPI_EXTENSION_H
++#define __KSU_UAPI_EXTENSION_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++/* The extension ids, as in enum ksu_extension_id upstream. */
++enum ksu_extension_id {
++	KSU_EXTENSION_KPM = 0,
++	KSU_EXTENSION_CPU_SPOOF = 1,
++	KSU_EXTENSION_UMOUNT_PATHS = 2,
++	KSU_EXTENSION_DYNAMIC_MANAGER = 3,
++	KSU_EXTENSION_SUSFS = 4,
++	KSU_EXTENSION_VERSION_SPOOF = 5,
++
++	KSU_EXTENSION_MAX
++};
++
++/* Operation discriminator for the unified KSU_IOCTL_EXTENSION. */
++#define KSU_EXTENSION_GET 1u
++#define KSU_EXTENSION_SET 2u
++#define KSU_EXTENSION_IO 3u
++#define KSU_EXTENSION_WIPE 4u
++/* Answers the extension ABI probe. */
++#define KSU_EXTENSION_ABI 5u
++/* Enumerates the registered handlers, so userspace does not need a
++ * mirror of enum ksu_extension_id. */
++#define KSU_EXTENSION_ENUM 6u
++
++#define KSU_EXTENSION_API_VERSION 2u
++#define KSU_EXTENSION_ABI_PROBE_ID 0xFFFFFFFFu
++
++/* Longest handler name reported through KSU_EXTENSION_ENUM, including NUL. */
++#define KSU_EXTENSION_NAME_LEN 32
++
++/* One handler as reported by KSU_EXTENSION_ENUM. */
++struct ksu_extension_desc {
++	__u32 id;
++	__u32 caps;
++	__u32 min_api_version;
++	__u32 forced;
++	char name[KSU_EXTENSION_NAME_LEN];
++};
++
++/* Capability bits returned in cmd.supported.  Bit 0 is
++ * KSU_FEATURE_FLAG_SUPPORTED, which lives in uapi/supercall.h. */
++#define KSU_EXTENSION_FLAG_STICKY (1u << 1)
++#define KSU_EXTENSION_FLAG_PERSIST (1u << 2)
++#define KSU_EXTENSION_FLAG_PER_UID (1u << 3)
++#define KSU_EXTENSION_FLAG_REBOOT (1u << 4)
++#define KSU_EXTENSION_FLAG_FORCED (1u << 7)
++
++/* Common header for the unified extension ioctl. */
++struct ksu_extension_cmd {
++	__u32 id;          /* ksu_extension_id, in */
++	__u32 op;          /* KSU_EXTENSION_* in */
++	__u32 supported;   /* capability bitfield, out */
++	__u32 api_version; /* extension ABI version, in/out */
++	__u64 value;       /* sticky state bit, in/out */
++	__u64 user_ptr;    /* opaque user pointer, in (for KSU_EXTENSION_IO) */
++};
++
++/* --------------------------------------------------------------- KPM */
++/* The KPM control opcodes, as in uapi/extension.h upstream. */
++#define SUKISU_KPM_LOAD 1u
++#define SUKISU_KPM_UNLOAD 2u
++#define SUKISU_KPM_NUM 3u
++#define SUKISU_KPM_LIST 4u
++#define SUKISU_KPM_INFO 5u
++#define SUKISU_KPM_CONTROL 6u
++#define SUKISU_KPM_VERSION 7u
++/* Optional event-aware load used for boot-stage modules. */
++#define SUKISU_KPM_LOAD_EVENT 8u
++
++struct ksu_kpm_cmd {
++	__aligned_u64 control_code;
++	__aligned_u64 arg1;
++	__aligned_u64 arg2;
++	__aligned_u64 result_code;
++};
++
++/* arg2 payload for SUKISU_KPM_LOAD_EVENT.  Both fields are user pointers. */
++struct ksu_kpm_load_event_cmd {
++	__aligned_u64 args;
++	__aligned_u64 event;
++};
++
++/* IOCTL command: one ioctl, extension handlers are enumerated above. */
++static const __u32 KSU_IOCTL_EXTENSION =
++	_IOC(_IOC_READ | _IOC_WRITE, 'K', 300, sizeof(struct ksu_extension_cmd));
++
++/* The legacy, pre-extension KPM ioctl.  The current manager goes
++ * through KSU_IOCTL_EXTENSION, but an older one uses this number. */
++static const __u32 KSU_IOCTL_KPM = _IOC(_IOC_READ | _IOC_WRITE, 'K', 200, 0);
++
++#endif /* __KSU_UAPI_EXTENSION_H */
+diff --git a/drivers/uapi/supercall.h b/drivers/uapi/supercall.h
+index 4f6dc48df..25a535ae2 100644
+--- a/drivers/uapi/supercall.h
++++ b/drivers/uapi/supercall.h
+@@ -10,7 +10,7 @@
+ // 3: scoped su-session driver fd
+ // 4: add KSU_GET_INFO_FLAG_BUNDLED
+ // 5: add EVENT_SERVICES with a start/skip result
+-static const __u32 KERNEL_SU_UAPI_VERSION = 5;
++static const __u32 KERNEL_SU_UAPI_VERSION = 6;
+ 
+ /* Magic numbers for reboot hook to install fd */
+ static const __u32 KSU_INSTALL_MAGIC1 = 0xDEADBEEF;
+@@ -186,4 +186,20 @@ static const __u32 KSU_IOCTL_SET_INIT_PGRP = _IO('K', 19);
+ static const __u32 KSU_IOCTL_GET_SULOG_FD = _IOW('K', 20, struct ksu_get_sulog_fd_cmd);
+ static const __u32 KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT = _IO('K', 21);
+ 
++struct ksu_lookup_symbols_cmd {
++	__aligned_u64 names; /* Input: user pointer to `count` user pointers to null-terminated names */
++	__aligned_u64 addrs; /* Output: user pointer to `count` __u64 symbol addresses */
++	__u32 count;        /* Input: number of symbols, at most KSU_LOOKUP_SYMBOLS_MAX */
++	__u32 flags;        /* Input: reserved for future use, must be 0 */
++};
++
++static const __u32 KSU_LOOKUP_SYMBOLS_MAX = 1024;
++static const __u32 KSU_IOCTL_LOOKUP_SYMBOLS = _IOW('K', 22, struct ksu_lookup_symbols_cmd);
++
++
++// Release the WSF anti-downgrade lock.  The lock is what keeps a flashed
++// older kernel from booting, so the way out has to be reachable only for
++// the manager (or for root), never for an ordinary app.
++static const __u32 KSU_IOCTL_WSF_UNLOCK = _IO('K', 201);
++
+ #endif
