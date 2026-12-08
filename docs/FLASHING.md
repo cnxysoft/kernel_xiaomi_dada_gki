@@ -272,3 +272,41 @@ python3 scripts/check_module_symbols.py \
 输出会列出**我们内核没有导出、但原厂模块需要的符号**，并按「有多少模块依赖它」排序。
 纯 ACK 树缺的大多是厂商私有符号（`altmode_*`、`ipc_log_*`、`mca_*`、`llcc_*`、
 `drm_dp_atomic_get_mst_payload_state` …），这类符号只能由厂商自己的内核提供。
+
+### 7.1 更有用的版本：能不能加载
+
+`scripts/check_module_loadability.py` 不只列符号，它直接回答
+「**这些原厂模块在我的内核上到底能不能加载**」：
+
+```bash
+# 把两个目录都拉下来（vendor + system_dlkm，少一个结论就不完整）
+adb pull /vendor/lib/modules   ./vendor_modules
+adb pull /system_dlkm/lib/modules ./system_dlkm_modules
+
+# 我们内核的符号表（CI 里 BUILD_MODULES=true，或本地 make modules）
+python3 scripts/check_module_loadability.py \
+    ./vendor_modules \
+    out/vmlinux.symvers out/Module.symvers
+```
+
+输出形如：
+
+```
+kernel exports        : 17116 symbols
+OEM modules           : 395
+total imported symbols: 4454
+without __versions    : 0
+loadable on our kernel: 160 / 395
+refused by the vermagic check : 0
+refused by missing symbols    : 235
+...
+  msm_drm.ko                   REFUSED | altmode_register_client, ...
+  xiaomi_touch.ko              REFUSED | cdev_tevent_alloc, ...
+  qcom-hv-haptics.ko           REFUSED | cdev_tevent_alloc, ...
+```
+
+三个数字的含义：
+
+- `without __versions` = 0 → **vermagic 不是问题**（有 `__versions` 的模块，内核只比 release 串后面的 token）；
+- `refused by missing symbols` = 235 → **这就是「卡第一屏」的根因**：显示 / 触摸 / 震动 / WiFi 模块加载不了；
+- `loadable` 这个数字是**换底座后要对比的指标**：厂商底座应该明显更高。
