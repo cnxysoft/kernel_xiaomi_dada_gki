@@ -112,20 +112,46 @@ UAPI 6 相对 5 的新增内容只有两样：
 ### 4. 管理器认证（这一步不做，KPM 一定用不了）
 
 树自带实现只认**官方 KernelSU 管理器**：包名 `me.weishu.kernelsu`，
-签名是写死的 `EXPECTED_SIZE` / `EXPECTED_HASH`。SukiSU-Nova 管理器
-（`com.sukisu.ultra`）的包名和签名都不同，于是：
+签名是写死的 `EXPECTED_SIZE` / `EXPECTED_HASH`。SukiSU-Nova 管理器的包名和签名
+都不同，于是：
 
 - 树的 `throne_tracker.c` 只会给 `KSU_PACKAGE_NAME` 那个包名加冕 → 加冕不到；
 - `is_manager_apk()` 只认那一个写死的签名 → 验签不过；
 - 于是 `is_manager()` 永远是 false，而 KPM 的 ioctl 权限是 `manager_or_root`
   → **管理器拿不到 KPM**。
 
-补丁里做了两件事：
+补丁 `0008` 做了两件事：
 
-1. `KSU_PACKAGE_NAME` 改成 `com.sukisu.ultra`（加冕的是 SukiSU-Nova 管理器）；
-2. `is_manager_apk()` 改成遍历一张**已知管理器签名表**（取自
+1. `is_manager_apk()` 改成遍历一张**已知管理器签名表**（取自
    SukiSU-Nova 的 `kernel/manager/apk_sign.c`，共 7 个：SukiSU / RKSU / KSU /
-   WKSU / KowSU / KSUN / MKSU），而不是只认一个写死的哈希。
+   WKSU / KowSU / KSUN / MKSU），而不是只认一个写死的哈希；
+2. `KSU_PACKAGE_NAME` 改成了 `com.sukisu.ultra`。
+
+第 2 条**是错的**，而且它单独就能让管理器永远不被加冕：
+
+| 东西 | 值 | 说明 |
+|---|---|---|
+| 树的加冕规则 | `maybe_manager_apk_dir()` 只看**包名**等于 `KSU_PACKAGE_NAME` 的目录 | 包名不对，那个目录连扫都不扫 |
+| 树的加冕规则 | `crown_manager()` 在 `packages.list` 里按**包名**找 uid | 包名不对，uid 找不到 |
+| 上游内核默认 | `KSU_PACKAGE_NAME ?= com.sukisu.ultra` | **陈旧的默认值**，不指向任何发布版 |
+| 上游管理器实际包名 | `com.sukisu.nova` | 见上游 `manager/app/build.gradle.kts`：`defaultManagerPackageName = "com.sukisu.nova"` |
+| 官方签名 | `0x35c` / `947ae944f3de4ed4…` | 就在 0008 引入的那张表里 |
+
+也就是说：**签名是认的，包名不认**，于是 `ksu_manager_appid` 一直是
+`KSU_INVALID_APPID`，`is_manager()` 一直是 false，管理器 UI 显示「未安装」。
+上游自己也有这个问题，所以上游另外带了一份
+`kernel/extension/dynamic_sig_fallback.c`：**再扫一遍 `/data/app`，把任何签名在
+表里的 APK 加冕，不管它叫什么包名**。
+
+补丁 `0009`（`patches/vendor/0009-kernelsu-manager-signature-fallback.patch`）
+就是把这个兜底补进厂商树：
+
+1. `KSU_PACKAGE_NAME` 改成 **`com.sukisu.nova`**（PR 版是 `com.sukisu.nova.pr`），
+   也就是上游发布版管理器的真实 applicationId；
+2. 加入**按签名加冕**的兜底：再扫一遍 `/data/app`，凡是 v2 签名在表里的 APK，
+   按它所属的包名去 `packages.list` 里找 uid 并加冕。扫描逻辑照抄树自己的
+   `search_manager()`，包括同样的 `s_magic` 校验（防止有人 bind-mount 一个
+   伪造的 `/data/app` 目录骗过内核）。
 
 > 兜底：即使管理器没被加冕，`ksud` 本身是 root 跑的，
 > 而 KPM 的 ioctl 权限是 `manager_or_root`，所以**以 root 身份调用仍然可用**。
@@ -140,17 +166,77 @@ UAPI 6 相对 5 的新增内容只有两样：
 ## 怎么用
 
 1. 刷入本仓库「厂商底座 + 全特性」的产物；
-2. 装**对应 UAPI 6 的 SukiSU-Nova 管理器**（`com.sukisu.ultra`）。
-   版本很关键：管理器里的 `ksud` 编译进的 UAPI 常量必须和内核报的一致，
-   否则会直接报 `UAPI version mismatch`；
+2. 装**对应 UAPI 6 的 SukiSU-Nova 管理器**（`com.sukisu.nova`，
+   上游发布版的 applicationId）。版本很关键：管理器里的 `ksud` 编译进的
+   UAPI 常量必须和内核报的一致，否则会直接报 `UAPI version mismatch`；
 3. 管理器里应该能看到 KPM 页面。
 
-真机验证状态：**内核侧已编译通过并确认符号在位**（`ksu_extension_ioctl`、
-`do_kpm`、`do_lookup_symbols`、`do_wsf_unlock` 都在 `System.map` 里），
-**管理器侧尚未在真机上验证**。
+## 真机验证（2026-12-09，小米 15 / dada）
+
+设备上跑的就是本仓库的厂商底座产物（`6.6.144-android15-8-4k`）。
+用一个自写的 **freestanding arm64 探针**直接调 KernelSU 的 supercall，
+绕开管理器，验证内核侧到底通到哪一步：
+
+| 检查 | 结果 | 说明 |
+|---|---|---|
+| `reboot(0xDEADBEEF, 0xCAFEBABE, 0, &fd)` | `ret=0`，拿到 `fd=3` | 树的用户态通道**不是** `/dev/ksu`，而是 **reboot magic + anon inode fd** |
+| `ioctl(fd, KSU_IOCTL_GET_INFO)` | `ret=0`，`uapi_version=6` | UAPI 6 生效（树原本是 5） |
+| `ioctl(fd, KSU_IOCTL_EXTENSION, ABI 探测)` | `ret=0`，`api_version=2`，`supported=1` | extension ABI 通 |
+| `ioctl(fd, KSU_IOCTL_EXTENSION, ENUM)` | `ret=0`，枚举出 `name="KPM"`，`caps=1` | **KPM 处理器已注册** |
+| `ioctl(fd, KSU_IOCTL_EXTENSION, GET KPM)` | `ret=0`，`supported=1` | KPM 能力位已置 |
+| `ioctl(fd, KSU_IOCTL_EXTENSION, IO KPM_NUM)` | `ret=0`，`result=-95`（`EOPNOTSUPP`） | 调用**到达了** KPM 实现 |
+| `ioctl(fd, KSU_IOCTL_KPM)`（旧通道） | `ret=0`，`result=-95` | 旧 ioctl 同样通到实现 |
+| `ioctl(fd, KSU_IOCTL_LOOKUP_SYMBOLS)` | `ret=0`，解析出 `do_kpm` 的内核地址 | 符号解析器可用 |
+| `ioctl(fd, KSU_IOCTL_GET_MANAGER_APPID)` | `ret=0`，`appid=-1` | **当时没被加冕** → 这就是管理器显示「未安装」的原因 |
+
+### 为什么 KPM 的操作返回 `-EOPNOTSUPP`
+
+不是移植的问题。`do_kpm()` 最后要过一道 **KernelPatch (KP)** 的桥：
+
+```c
+// drivers/kernelsu/kpm/kpm.c
+fn = find_kernel_symbol_exact("__arm64_sys_truncate");
+...
+if (fn(&regs) != SUKISU_KPM_ABI_VERSION) return -EOPNOTSUPP;
+```
+
+KP 是一个独立的内核补丁，它把 `__arm64_sys_truncate` 换成自己的 handler 来接
+KPM 的调用。**设备上没有 KP**，所以桥探测失败，KPM 的实际动作（加载/卸载
+`.kpm`）做不了 —— 这是上游的设计（上游的
+`kernel/extension/kpm/bridge.h` 开头就写着 "Kernel-only ABI v2, mirrored in
+KernelPatch patch/sukisu/supercall.h"），不是本仓库移植的缺陷。
+
+也就是说：**extension 通道、ABI、处理器注册、符号解析全部打通**；
+剩下的「装了 KP 之后能不能真的加载 `.kpm`」要等设备上有 KP 才能验证。
+
+### 管理器加冕的验证
+
+设备上装的是：
+
+| 包 | 版本 | v2 证书长度 | v2 证书 sha256 | 在签名表里？ |
+|---|---|---|---|---|
+| `com.sukisu.nova` | v3.0.0 (35000) | `0x35c` | `947ae944f3de4ed4…` | ✅ 第 1 项（SukiSU） |
+| `me.weishu.kernelsu` | v3.3.1 (32680) | `0x33b` | `c371061b19d8c7d7…` | ✅ 第 3 项（KSU） |
+
+两个都是**官方签名**，都在 0008 引入的签名表里 —— 签名这一关本来就能过，
+卡住的是**包名**。补丁 `0009` 修的就是这一关（见上文第 4 节）。
+
+刷上带 `0009` 的内核后，用同一支探针复查：
+
+```
+manager_appid=10136     # com.sukisu.nova 的 uid
+```
 
 ## 已知取舍
 
 树自带实现的 `KSU_FEATURE_MAX` 是 7（feature id 0..6），上游 SukiSU-Nova 是 17
 （多一个 `KSU_FEATURE_MOUNT_HIDE = 16`）。这个差值只影响管理器里多出来的
 一个开关，与 KPM 无关（KPM 是 extension，不是 feature），所以没有动它。
+
+另外，设备上 `/data/adb/ksu/dynamic_manager` 这个文件（内容是 `SKUM` 开头）
+**不是这棵树读的**：整棵树里没有任何 `SKUM` 或 `dynamic_manager` 的字样。
+上游的 dynamic manager 用的是另一个文件 `/data/adb/ksu/.dynamic_managers`
+（二进制格式：`magic=0x4d534b44`、`version=1`、`enabled`、`count`，
+后面跟 `KSU_MAX_DYNAMIC_MANAGERS` 条 `{package, hash, cert_size, uid}`），
+而且那也属于「动态管理器」扩展，本仓库没有移植。
+**要认自签/改包名的管理器，用 `0009` 的签名兜底就行，不需要动 `/data/adb`。**

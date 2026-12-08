@@ -240,20 +240,83 @@ SukiSU 的 SUSFS 默认会**隐藏自己的符号**（`CONFIG_KSU_SUSFS_HIDE_KSU
 
 ### 5.2.3 KPM 能不能用（管理器侧）
 
-KPM 走的是 `KSU_IOCTL_EXTENSION`（`'K' 300`）这个 ioctl，
-内核侧要报对 **UAPI 版本**，管理器里的 `ksud` 才会认：
+KPM 走的是 `KSU_IOCTL_EXTENSION`（`'K' 300`）这个 ioctl，内核侧要报对
+**UAPI 版本**，管理器里的 `ksud` 才会认。
+
+**第一步：看内核有没有把管理器「加冕」**（这是最常见的问题）：
 
 ```bash
-# 内核报的 UAPI 版本必须是 6（与当前 ksud 编译进去的常量一致）
-adb shell su -c "grep -i 'uapi_version' /proc/version" 2>/dev/null || true
+adb shell su -c "dmesg | grep -E 'Crowning manager|crowning manager|Manager APK verified|Found manager base.apk'"
 ```
 
+正常应该看到类似：
+
+```
+KernelSU: Manager APK verified with key: 947ae944f3de4ed4... (size: 0x35c)
+KernelSU: crowning manager com.sukisu.nova (uid=10136) by signature
+```
+
+- 看到 `Crowning manager` / `crowning manager … by signature`
+  ⇒ **内核已经认了这个管理器**，管理器 UI 不会再显示「未安装」；
+- **一条都没有** ⇒ 内核没加冕。原因只有两个：
+  **包名不对**（厂商树只加冕 `KSU_PACKAGE_NAME` 那个包名）或
+  **签名不在已知签名表里**。本仓库的 `0009` 补丁把包名改成 `com.sukisu.nova`
+  并加了「按签名加冕」的兜底，所以正常应该是上面那两行；
+- `Manager APK signature verification failed for <path>`
+  ⇒ 这个 APK 的 v2 证书不在签名表里。核对证书的办法见
+  [docs/KPM.md](docs/KPM.md) 里的「管理器加冕的验证」。
+
+**第二步：确认管理器版本和内核的 UAPI 对得上**
+
+`ksud` 对 UAPI 版本做的是**精确相等**比较，`kernel=6, ksud=5` 会直接拒绝工作。
+管理器里如果报 `UAPI version mismatch`，说明装的 SukiSU-Nova 管理器太老或太新，
+换一个版本匹配的（包名 **`com.sukisu.nova`**）。
+
+**第三步：跑一支探针把内核侧一次问清楚**（可选，但最直接）
+
+仓库里带了一支 freestanding 的 arm64 探针，它绕过管理器直接调 supercall：
+
+```bash
+# 1) 编译（需要任何带 aarch64 目标的 clang）
+./scripts/build_ksu_probe.sh
+
+# 2) 推到设备上跑（要 root，因为 manager_only 的命令权限是 manager_or_root）
+adb push ksu_probe /data/local/tmp/ksu_probe
+adb shell su -c 'chmod 755 /data/local/tmp/ksu_probe'
+adb shell su -c '/data/local/tmp/ksu_probe'
+```
+
+全对的话输出是这样（`manager_appid` 就是管理器被加冕后的 uid）：
+
+```
+fd=3
+info.uapi_version=6
+ext_abi.supported=1 ext_abi.api_version=2
+enum.desc.id=0 enum.desc.name=KPM enum.desc.caps=1
+ext_kpm_num_ret=0 ext_kpm_num_result=-95
+lookup_ret=0 lookup_addr=0xffffffe19b933bcc
+ext_kpm_get_ret=0 ext_kpm_get.supported=1
+manager_appid=10136
+```
+
+- `manager_appid=4294967295`（也就是 `-1`）⇒ **管理器还是没被加冕**，
+  回去看第一步的 dmesg；
+- `ext_kpm_num_result=-95`（`EOPNOTSUPP`）⇒ KPM 的对端 **KernelPatch (KP)**
+  没装。extension 通道本身是通的（`ext_abi` / `enum` / `lookup` 都成功），
+  所以这不是内核移植的问题。
+
+**第四步：看 KPM 页面**
+
 - 管理器里能看到 **KPM 页面**、能列出已加载的 KPM 模块 ⇒ 这套内核的 KPM 是通的；
-- 管理器报 **`UAPI version mismatch: kernel=6, ksud=5`**（或反过来）
-  ⇒ **管理器的版本和内核对不上**，换一个版本匹配的 SukiSU-Nova 管理器
-  （包名 `com.sukisu.ultra`）。内核侧没得改，是管理器的 `ksud` 太老或太新；
-- 管理器里**完全找不到管理器 / 没有任何 root 功能**
-  ⇒ 内核没认出这个管理器（签名不在已知签名表里），或者装的不是 SukiSU-Nova 管理器。
+- KPM 页面是空的 / 报「不支持」
+  ⇒ 检查设备上有没有 **KernelPatch (KP)**：KPM 的对端是 KP，
+  没有 KP 时内核按设计返回 `-EOPNOTSUPP`（extension 通道本身是通的，
+  见 [docs/KPM.md](docs/KPM.md)）。
+
+> 注意：这棵树的用户态通道**不是 `/dev/ksu`**，而是
+> `reboot(0xDEADBEEF, 0xCAFEBABE, 0, &fd)` 拿到的 anon inode fd，
+> 再对它 `ioctl(fd, KSU_IOCTL_*)`。所以 `/dev/ksu` 不存在是**正常的**，
+> 不是「内核侧 root 没装上」。
 
 
 ### 5.3 失败时看内核拒绝模块的原因

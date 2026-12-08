@@ -28,6 +28,10 @@ tmp_*.ps1
 tmp_*.txt
 tmp_kpmport/
 tmp_mgr/
+# the locally built device probe
+ksu_probe
+*.apk
+*.der
 # scratch: the symbol lists a kernel build leaves behind
 Module.symvers
 vmlinux.symvers

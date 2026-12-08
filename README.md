@@ -69,6 +69,34 @@
 > - 文档里那条被推翻的因果链（「底座缺厂商符号 → 卡第一屏」）已统一改成历史记录；
 > - `memcomp` **不进主线**（实验分支 `feat/memcomp-experiment`），
 >   评估与难点见 [docs/MEMCOMP.md（实验分支）](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/blob/feat/memcomp-experiment/docs/MEMCOMP.md)。
+>
+> ### ✅ 2026-12-09 更新：管理器加冕修好了，KPM 通道在真机上打通
+>
+> 用户反馈「SukiSU-Nova 和官方 KSU 管理器都显示未安装」。查下来**不是内核侧
+> 缺功能，是「加冕」这一关没过**：
+>
+> - 厂商树只会加冕 `KSU_PACKAGE_NAME` 那**一个包名**（连目录都不扫）；
+> - 而 `0008` 补丁把 `KSU_PACKAGE_NAME` 写成了 `com.sukisu.ultra` ——
+>   那是上游内核的**陈旧默认值**，不指向任何发布版；上游管理器真实的
+>   applicationId 是 **`com.sukisu.nova`**；
+> - 于是 `ksu_manager_appid` 一直是 `-1`，`is_manager()` 一直是 false，
+>   管理器 UI 报「未安装」。
+>
+> 真机上核对过：设备里的 `com.sukisu.nova` v3.0.0 签名是
+> `0x35c` / `947ae944f3de4ed4…`，官方 `me.weishu.kernelsu` v3.3.1 是
+> `0x33b` / `c371061b19d8c7d7…` —— **两个都是官方签名，都已经在签名表里**，
+> 卡住的只是包名。
+>
+> `patches/vendor/0009-*.patch` 做两件事：把包名改成 `com.sukisu.nova`，
+> 再补上**按签名加冕**的兜底（和上游
+> `kernel/extension/dynamic_sig_fallback.c` 同一个思路：凡是签名在表里的 APK
+> 都加冕，不管包名）。
+>
+> 同时用一支自写的 **freestanding arm64 探针**在真机上直接调 supercall 验证了
+> KPM 通道：`uapi_version=6`、extension ABI 探针 `api_version=2`、
+> 枚举出名为 **`KPM`** 的处理器、`do_kpm` 的内核地址可解析、
+> KPM 调用**确实到达了实现**（返回 `-EOPNOTSUPP`，因为设备上没有
+> **KernelPatch (KP)** —— 上游设计如此）。详见 [docs/KPM.md](docs/KPM.md)。
 
 ---
 
@@ -98,7 +126,8 @@
 
 ### KPM 与管理器（KPM 只在 SukiSU-Nova 管理器下可用）
 
-- 装**包名 `com.sukisu.ultra`** 的 **SukiSU-Nova 管理器**；
+- 装**包名 `com.sukisu.nova`** 的 **SukiSU-Nova 管理器**
+  （上游发布版的 applicationId，见上游 `manager/app/build.gradle.kts`）；
 - 管理器里带的 `ksud` 编译进的 UAPI 常量必须和内核报的一致。
   当前 `ksud` 是 **UAPI 6**，而内核侧也是 6 —— `ksud` 对版本做的是**精确相等**
   比较（`kernel=5, ksud=6` 会直接报 `UAPI version mismatch` 拒绝工作），
@@ -106,7 +135,20 @@
 - 管理器只有通过 `KSU_IOCTL_EXTENSION`（`'K' 300`）这一个 ioctl 才能访问 KPM，
   本仓库在厂商底座上补齐了这套 extension ABI（ABI 探测 / 处理器枚举 / GET / IO）；
 - 内核侧还认得 SukiSU-Nova 管理器的签名（一张已知管理器签名表），
-  否则管理器不会被「加冕」，`manager_or_root` 权限的命令一律被拒。
+  否则管理器不会被「加冕」，`manager_or_root` 权限的命令一律被拒；
+- **「加冕」是按包名 + 签名两项做的**：厂商树原本只会加冕
+  `KSU_PACKAGE_NAME` 那一个包名（连目录都不扫），所以
+  `patches/vendor/0009-*.patch` 把它改成 `com.sukisu.nova`，并补上了
+  **按签名加冕**的兜底（和上游 `kernel/extension/dynamic_sig_fallback.c` 同一个思路）：
+  凡是 v2 签名在表里的 APK 都加冕，不管它叫什么包名。
+
+> 树的用户态通道**不是 `/dev/ksu`**：厂商树走的是
+> `reboot(0xDEADBEEF, 0xCAFEBABE, 0, &fd)` 拿到一个 anon inode fd，
+> 再对它 `ioctl(fd, KSU_IOCTL_*)`。所以 `/dev/ksu` 不存在是**正常的**。
+>
+> KPM 的实际动作（加载 `.kpm`）还要求设备上有 **KernelPatch (KP)**：
+> 内核侧只提供 bridge，对端是 KP。没装 KP 时 KPM 操作返回 `-EOPNOTSUPP`，
+> 这是上游的设计，不是移植的缺陷。详见 [docs/KPM.md](docs/KPM.md)。
 
 ### 实验性功能（默认关闭，不建议依赖）
 
@@ -272,6 +314,7 @@ patches/0001-...crc-compare.patch    跳过 OEM 模块的符号 CRC 比对
 patches/0002-...zstd-negative.patch  zstd 负压缩等级
 patches/0003-...wsf-antidowngrade.patch  WSF 防降级锁（实验性，默认不编译）
 patches/vendor/0008-...kpm.patch     厂商底座：KPM + 统一 extension ioctl + UAPI 6
+patches/vendor/0009-...manager.patch  厂商底座：按签名加冕管理器 + 正确的管理器包名
 config/vendor*.config                厂商底座各特性的配置片段
 scripts/00_fetch_kernel.sh           下载并校验内核源码（厂商树 6.6.144 / ACK 6.6.118）
 scripts/10_toolchain.sh              下载官方 clang r510928
@@ -286,6 +329,8 @@ scripts/mkbootimg.py                 boot image 打包器（支持 --stock 用�
 scripts/inspect_bootimg.py           boot image 解析器（头部、ramdisk、设备树、release 串）
 scripts/check_module_symbols.py      原厂模块 vs 我们内核的导出符号体检
 scripts/check_module_loadability.py  原厂模块在我们内核上到底能不能加载
+scripts/ksu_supercall_probe.c        真机探针：直接调 KernelSU supercall 验证 UAPI/extension/KPM/管理器加冕
+scripts/build_ksu_probe.sh           编译上面那支探针（freestanding arm64）
 docs/KMI.md                          模块兼容性与 KMI 说明（含真机启动失败排查记录）
 docs/KPM.md                          KPM 移植、统一 extension ioctl 与 UAPI 6 说明
 docs/FLASHING.md                     刷机、备份、回退与验证清单
@@ -326,17 +371,36 @@ docs/WSF.md                          WSF 防降级锁说明
 - 管理器侧的 ABI 已对着 `SukiSU-Nova/SukiSU-Nova` 的源码逐条核对：
   `ksud` 的 KPM 入口只有 `extension_io(KSU_EXTENSION_KPM, ...)` 一条，
   ABI 探测用 `KSU_EXTENSION_ABI`、处理器枚举用 `KSU_EXTENSION_ENUM`，
-  UAPI 版本是**精确相等**比较（kernel=5 / ksud=6 会直接拒绝）。
+  UAPI 版本是**精确相等**比较（kernel=5 / ksud=6 会直接拒绝）；
+- **主线（`main`）上的 CI 已真实跑通**：run `48157280705`（厂商底座默认配置）
+  构建成功，产物 `Mi15-Dada-vendor-android15-6.6-2026-01_r37-susfs`，
+  CI 自检 7 项全绿（KernelSU 192 / zstd 101 / SUSFS 73 / extension ioctl 1 /
+  KPM 4 / lz4kd 28 / zstd `comp_level` 在位），vermagic 正确；
+- **真机验证（小米 15 / dada，跑的就是本仓库的厂商底座产物）**：
+  `uname -r` = `6.6.144-android15-8-4k`，**609 个模块全部加载**，
+  `dmesg` **没有一条 Unknown symbol / vermagic 不匹配**；
+- **KPM 通道在真机上已逐条打通**（用一支自写的 freestanding arm64 探针直接调
+  KernelSU supercall，不依赖管理器）：
+  `uapi_version=6` → extension ABI 探针 `api_version=2` →
+  枚举出名为 **`KPM`** 的处理器 → `do_kpm` 的内核地址可解析 →
+  KPM 调用**确实到达实现**（返回 `-EOPNOTSUPP`，因为设备上没有 KernelPatch）。
+  完整表格见 [docs/KPM.md](docs/KPM.md)；
+- **管理器加冕的两个条件都核实过**：设备上的 `com.sukisu.nova` v3.0.0 与官方
+  `me.weishu.kernelsu` v3.3.1 都是**官方签名**，
+  v2 证书分别是 `0x35c`/`947ae944f3de4ed4…` 和 `0x33b`/`c371061b19d8c7d7…`，
+  **都在签名表里**；卡住的只是包名，`0009` 补丁修的就是这一关。
 
 **未验证**
 
 - ⚠️ **纯 ACK 底座的产物在这台机器上起不来**：2026-12 那次失败用的就是它
   （AnyKernel3 与 `fastboot flash boot` 两种刷法都起不来）。
   厂商底座的产物已经验证开机成功，详见 [docs/KMI.md 第 9-11 节](docs/KMI.md)；
-- 全特性产物（vendor 底座 + KPM + lz4kd + zstd 负等级 + WSF）
-  **内核侧已编译通过**（本地 WSL 上跑通，符号逐个核对过），
-  **管理器侧尚未在真机上验证**：需要刷上之后装**对应 UAPI 6 的 SukiSU-Nova 管理器**，
-  见 [docs/KPM.md](docs/KPM.md)；
+- **KPM 的实际加载（装 `.kpm`）还没验证**：内核侧到 `do_kpm()` 的整条路已经通了，
+  但 KPM 的对端是 **KernelPatch (KP)**，设备上没有 KP，所以内核按设计返回
+  `-EOPNOTSUPP`。装了 KP 之后能不能真的加载模块，要另外验；
+- **管理器 UI 侧还没验证**：`0009` 修的是「内核把管理器加冕」这一关，
+  刷上之后要用同一支探针复查 `KSU_IOCTL_GET_MANAGER_APPID` 返回
+  `10136`（`com.sukisu.nova` 的 uid），再确认管理器 UI 不再显示「未安装」；
 - AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同），
   但这台机器实测本来就能接受未签名的第三方内核，**大概率不需要**；
 - WSF 防降级锁是**实验性功能，默认不编译**（工作流 `use_wsf=false`）。即使手动打开，它也是本仓库自研、无公开上游、没有真机验证的代码，见 [docs/WSF.md](docs/WSF.md)；
