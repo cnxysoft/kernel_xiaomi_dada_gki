@@ -1,12 +1,20 @@
 # 刷机指南（Xiaomi 15 / dada）
 
 本文只讲**怎么把内核刷进去、怎么安全回退、以及刷完怎么确认模块加载是否恢复**。
-刷不起来的根因分析见 [docs/KMI.md](KMI.md)。
+排查记录见 [docs/KMI.md](KMI.md)，KPM 与管理器见 [docs/KPM.md](KPM.md)。
 
-> ⚠️ **刷之前先看这一条**：2026-12 那次「卡第一屏 / 反复重启」的根因已经定位 ——
-> **底座用了纯 ACK 树，导出的符号不足以加载原厂的显示 / 触摸 / 震动模块**。
-> 请用 **`kernel_source=vendor`**（厂商树 6.6.144）编出来的产物，
-> artifact 名字里带 `vendor`。详见 [docs/KMI.md 第 7 节](KMI.md#7-2026-12-根因结论底座错了不是补丁错了)。
+> ⚠️ **刷之前先看这一条**：2026-12 那次「卡第一屏 / 反复重启」用的是**纯 ACK 底座**
+> （`kernel_source=ack`）。换成**厂商底座**（`kernel_source=vendor`，6.6.144）后，
+> 忠实复刻与 V2 两个产物**都在真机上开机成功**。
+>
+> 所以：**请用 `kernel_source=vendor` 编出来的产物**，artifact 名字里带 `vendor`。
+> ACK 底座在这台机器上起不来，只留作二分与对照。
+>
+> ⚠️ **一条被推翻的旧结论**（文档早期版本写在这里，现已更正）：
+> 「底座缺厂商私有符号 → 原厂模块加载失败 → 卡第一屏」这条因果链**不成立**。
+> 把**原厂内核自己**放进同一套符号分析，结果也是 160/395，和我们的 ACK 内核一模一样
+> —— 那 235 个模块在原厂设备上同样加载不了，**缺符号是现象不是原因**。
+> 真正的破坏者在 **ACK 底座一侧**。详见 [docs/KMI.md 第 7、8 节](KMI.md)。
 
 ---
 
@@ -62,7 +70,7 @@ python3 scripts/inspect_bootimg.py boot_stock.img
 
 ---
 
-## 1. 推荐的刷法：用原厂 boot.img 重打包（推荐）
+## 1. 推荐的刷法：用原厂 boot.img 重打包（**当前最推荐**）
 
 不要用从零合成的 boot.img。用原厂镜像重打包，**只换内核**，其余（ramdisk / 设备树 /
 cmdline / os_version / load address）**逐字节保留**。
@@ -70,18 +78,23 @@ cmdline / os_version / load address）**逐字节保留**。
 ```bash
 # 1) 从 CI 产物里取内核
 #    Artifacts → Mi15-Dada-<tag>-<flags> → Image-Mi15-Dada-<release>
+#    厂商底座的 release 是 6.6.144-android15-8-4k
 
-# 2) 重打包
+# 2) 重打包（输出就命名为 boot-stockheader.img，和实测那次一致）
 python3 scripts/mkbootimg.py \
-    --kernel  Image-Mi15-Dada-6.6.118-android15-8-4k \
+    --kernel  Image-Mi15-Dada-6.6.144-android15-8-4k \
     --stock   boot_stock.img \
-    --out     boot.img
+    --out     boot-stockheader.img
 
 # 3) 确认结果
-python3 scripts/inspect_bootimg.py boot.img
+python3 scripts/inspect_bootimg.py boot-stockheader.img
 ```
 
 然后按下面第 3 节刷入。
+
+> **这一种刷法在 2026-12-08 的真机验证里成功开过机**：V2（厂商底座 + zram 内建 + lz4kd）
+> 就是用「原厂 header + 我们的内核」刷进去的，
+> `uname -r` = `6.6.144-android15-8-4k`，609 个模块全部加载。
 
 ---
 
@@ -124,13 +137,13 @@ fastboot flash --slot=all vbmeta vbmeta_disabled.img
 ### 3.3 刷内核
 
 ```bash
-# 方案 A：boot.img（推荐用第 1 节重打包出来的那个）
-fastboot flash boot boot.img
+# 方案 A：boot-stockheader.img（第 1 节用原厂头部重打包出来的那个，推荐）
+fastboot flash boot boot-stockheader.img
 # 如果是 A/B 设备，另一个 slot 也刷一份，避免 OTA 切回去
-fastboot flash --slot=all boot boot.img
+fastboot flash --slot=all boot boot-stockheader.img
 
 # 方案 B：只刷内核本体（AnyKernel3 也走这条路）
-fastboot flash boot Image-Mi15-Dada-6.6.118-android15-8-4k
+fastboot flash boot Image-Mi15-Dada-6.6.144-android15-8-4k
 ```
 
 ### 3.4 重启
@@ -172,12 +185,13 @@ fastboot flash vbmeta vbmeta_stock.img
 ```bash
 adb shell uname -r
 ```
-期望：`6.6.118-android15-8-4k`（或你改过的 release 串），**必须是 `6.6.118` 开头**。
+期望：`6.6.144-android15-8-4k`（厂商底座）。**必须是 `6.6.144` 开头** ——
+ACK 底座是 `6.6.118-android15-8-4k`，但那个在这台机器上起不来。
 
 ```bash
 adb shell cat /proc/version
 ```
-期望：能看到 `clang version 18.0.0`、内核版本 `6.6.118`、以及 `#1 SMP PREEMPT`。
+期望：能看到 `clang version 18.0.0`、内核版本 `6.6.144`、以及 `#1 SMP PREEMPT`。
 
 ### 5.2 原厂模块是否加载（最关键）
 
@@ -214,7 +228,7 @@ adb shell cat /proc/swaps
 ```
 期望：`/dev/block/zram0` 在 swap 列表里并且 `Used` 非 0。
 
-### 5.2.2 KPM / SUSFS 是否在内核里
+### 5.2.2 KPM / SUSFS / WSF 是否在内核里
 
 ```bash
 adb shell su -c "grep -ci kpm /proc/kallsyms"           # KPM：应大于 0（注意 clkpm 也会匹配，看函数名）
@@ -223,6 +237,23 @@ adb shell su -c "dmesg | grep -i wsf"                   # WSF 锁（如果编了
 ```
 SukiSU 的 SUSFS 默认会**隐藏自己的符号**（`CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y`），
 所以 `grep susfs /proc/kallsyms` 为 0 是正常的，不代表 SUSFS 没编进去。
+
+### 5.2.3 KPM 能不能用（管理器侧）
+
+KPM 走的是 `KSU_IOCTL_EXTENSION`（`'K' 300`）这个 ioctl，
+内核侧要报对 **UAPI 版本**，管理器里的 `ksud` 才会认：
+
+```bash
+# 内核报的 UAPI 版本必须是 6（与当前 ksud 编译进去的常量一致）
+adb shell su -c "grep -i 'uapi_version' /proc/version" 2>/dev/null || true
+```
+
+- 管理器里能看到 **KPM 页面**、能列出已加载的 KPM 模块 ⇒ 这套内核的 KPM 是通的；
+- 管理器报 **`UAPI version mismatch: kernel=6, ksud=5`**（或反过来）
+  ⇒ **管理器的版本和内核对不上**，换一个版本匹配的 SukiSU-Nova 管理器
+  （包名 `com.sukisu.ultra`）。内核侧没得改，是管理器的 `ksud` 太老或太新；
+- 管理器里**完全找不到管理器 / 没有任何 root 功能**
+  ⇒ 内核没认出这个管理器（签名不在已知签名表里），或者装的不是 SukiSU-Nova 管理器。
 
 
 ### 5.3 失败时看内核拒绝模块的原因
@@ -255,12 +286,12 @@ adb shell dumpsys display 2>/dev/null | grep -i 'mDisplayId\|device' | head
 按这个顺序做，每一步只改一个变量：
 
 0. **先确认产物是哪个底座编的**：artifact 名字里必须带 `vendor`。
-   纯 ACK 底座（artifact 名字里带 `ack`）**导出的符号不足以加载原厂显示/触摸/震动模块**，
-   刷上去的表现就是「卡第一屏、无震动 / 反复重启」。
-   > 2026-12 更正：这里原先写的是「这是那次失败的主因」，**已被推翻**。
-   > 厂商底座的「忠实复刻」内核导出的符号和原厂一样少（162/395 vs 原厂 160/395），
-   > 却能正常开机 —— 所以「符号缺口」只是现象，不是原因。
-   > 真正的破坏者在「ACK 底座 + 自研补丁/配置」这一侧，正在用二分法定位（见 `docs/KMI.md` 第 10 节）。
+   **纯 ACK 底座（artifact 名字里带 `ack`）在这台机器上起不来**，这是 2026-12 那次失败用的底座。
+   > ⚠️ 不要把原因记成「ACK 底座缺厂商符号 → 原厂模块加载失败 → 卡第一屏」。
+   > **这条因果链已被推翻**：厂商底座的「忠实复刻」内核导出的符号和原厂一样少
+   > （162/395 vs 原厂 160/395），却能正常开机 —— 符号缺口只是**现象**，不是原因。
+   > 真正的破坏者在 **ACK 底座一侧**（ACK 底座本身，或 ACK 底座 + 其余自研特性），
+   > 正在用二分法定位（见 `docs/KMI.md` 第 10-11 节）。
 1. **先确认是内核还是打包**：`fastboot flash boot boot_stock.img` 能开机 → 打包/内核问题；
    不能开机 → 与本仓库无关（分区或固件问题）。
 2. **换成用原厂 boot 重打包的镜像**（第 1 节）。如果这样能开机 → 之前是 boot.img 缺
@@ -372,5 +403,7 @@ refused by missing symbols    : 235
 三个数字的含义：
 
 - `without __versions` = 0 → **vermagic 不是问题**（有 `__versions` 的模块，内核只比 release 串后面的 token）；
-- `refused by missing symbols` = 235 → **这就是「卡第一屏」的根因**：显示 / 触摸 / 震动 / WiFi 模块加载不了；
+- `refused by missing symbols` = 235 → **这是符号面差距的度量，不是开机失败的原因**。
+  早期文档把它写成「卡第一屏的根因」，**已被推翻**：把原厂内核自己放进同一套分析，
+  结果同样是 160/395 —— 那 235 个模块在原厂设备上同样加载不了；
 - `loadable` 这个数字是**换底座后要对比的指标**：厂商底座应该明显更高。

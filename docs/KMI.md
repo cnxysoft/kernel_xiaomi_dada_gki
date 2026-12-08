@@ -3,15 +3,34 @@
 这份文档解释这个仓库在「让原厂 `vendor_dlkm` / `system_dlkm` 模块继续可用」这件事上
 做了哪些改动，以及**为什么必须这么做**。改配置之前请先读这里。
 
+> ## 📌 当前结论（2026-12-09）
+>
+> - **默认底座是厂商树**（`3aTup0k/android_kernel_qcom_sm8750 @ lineage-23.2`，6.6.144，
+>   `kernel_source=vendor`）。**它在真机上开机成功**。
+> - **纯 ACK 底座**（6.6.118，`kernel_source=ack`）只是留给二分与对照的可选项，
+>   **在这台机器上起不来**。破坏者仍在 **ACK 侧**。
+> - ⚠️ **「底座缺厂商符号 → 原厂模块加载失败 → 卡第一屏」这条因果链已被推翻**：
+>   把原厂内核自己放进同一套符号分析，结果也是 160/395，和我们的 ACK 内核一模一样。
+>   缺符号是**现象**，不是开机失败的原因。第 7 节保留的是当时的判断（已标注为历史记录）。
+> - 两条底座的 root 实现、SUSFS、KPM 来源不同，见 [README 的特性对照表](../README.md#特性)。
+>   KPM 与管理器的细节见 [KPM.md](KPM.md)。
+
 ## 背景
 
 小米 15（dada）的出厂内核是小米基于 **MiCode** 自己代码树编译的，不是 AOSP tag 的代码。
 设备上的模块（`vendor_dlkm`、`system_dlkm`）是针对那棵代码树编译的。
 
-我们编译的内核来自 AOSP 官方 tag `android15-6.6-2026-01_r37`（6.6.118，KMI android15-8）。
-两边代码不同，会在三处产生冲突：
+我们编译的内核有两条底座：
 
-| 冲突点 | 表现 | 本仓库的处理 |
+| 底座 | 源码 | 版本 | 定位 |
+|---|---|---|---|
+| `vendor`（**默认**） | `3aTup0k/android_kernel_qcom_sm8750 @ lineage-23.2`（Lineage/OGKI 风格完整厂商树） | 6.6.144 | **真机可开机**；树自带 `CONFIG_APEX_RELAX_GKI_MODULE_KMI`，原厂模块原样加载 |
+| `ack` | AOSP 官方 tag `android15-6.6-2026-01_r37` | 6.6.118 | 对照组，**在这台机器上起不来** |
+
+两边代码不同，会在三处产生冲突（下表说的是 **ACK 底座**；
+厂商底座保留树自己的设置，只额外改版本串）：
+
+| 冲突点 | 表现 | 本仓库的处理（ACK 底座） |
 |---|---|---|
 | **符号 CRC** | 模块加载时报 `disagrees about version of symbol xxx` | `patches/0001`：跳过 CRC 比对 |
 | **vermagic** | 模块加载时报 `Invalid module format` | 保持 `CONFIG_MODVERSIONS=y` 等 token 与原厂一致 |
@@ -218,7 +237,15 @@ A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是�
 
 ---
 
-# 7. 2026-12 根因结论：底座错了，不是补丁错了
+# 7. 2026-12 排查记录：把底座从 ACK 换成厂商树
+
+> ⚠️ **本节是历史记录。** 当时（只拿到「社区那个内核能开机」这条线索时）的判断是
+> 「底座错了，不是补丁错了」，并且一度把「底座缺厂商私有符号 → 原厂模块加载失败 →
+> 卡第一屏」当成根因。**这条因果链后来被对照实验推翻了**（第 8 节）：把原厂内核自己
+> 放进同一套符号分析，结果也是 160/395，和我们的 ACK 内核一模一样 ——
+> 说明那 235 个模块在原厂设备上同样加载不了，**缺符号不是开机失败的原因**。
+>
+> **当前结论见第 11 节**：厂商底座真机可开机，破坏者在 ACK 侧。
 
 ## 7.1 新情报
 
@@ -238,16 +265,14 @@ A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是�
 
 也就是说：**用户能开机的那个内核，底座根本不是纯 ACK 树，而是一棵带高通厂商实现的树。**
 
-## 7.2 根因判断
+## 7.2 当时的判断（部分已被推翻）
 
 | 结论 | 状态 | 依据 |
 |---|---|---|
 | ~~**主因：底座缺少厂商私有实现，原厂模块大量加载失败**~~ | ❌ **结论已更正（见第 8 节）** | 用 `scripts/check_module_loadability.py` 量到「我们的 ACK 内核只有 160/395 个原厂模块能加载」，**看起来**是铁证。但把**原厂内核自己**放进同一套分析（从原厂 `boot.img` 的裸 Image 里提取 kallsyms 符号名），结果是 **160/395 —— 和我们一模一样**，而原厂设备开机一切正常。⇒ **缺符号不是开机失败的原因，这 235 个模块在原厂设备上同样加载不了。** |
 | **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ✅ **已排除** | 用户提供了原厂 `boot_a.img`，`scripts/inspect_bootimg.py` 解析结果：**header v4、page size 4096、ramdisk size = 0、dtb size = 0、signature size = 0、kernel 是未压缩的 raw Image、无附加 DTB**。⇒ **原厂 boot 分区确实只有内核**，我们「从零合成一个只有内核的 boot.img」的做法是对的（差别只在 header v3 vs v4）。这条次因彻底排除 |
 | **底座换成厂商树后，厂商实现才在** | ✅ 已确认（源码级） | 厂商树里**有**高通实现源码：`kernel/trace/ipc_logging.c`（`ipc_log_string` / `ipc_log_context_create` / `ipc_log_context_destroy` 都是 `EXPORT_SYMBOL`）、`drivers/soc/qcom/altmode-glink.c`、`llcc-qcom.c`、`smem.c`（`qcom_smem_get`）、`qcom_glink_ssr.c` …；ACK 官方树里逐个 grep 都是 `NOT-IN-ACK`。**注意**：这些驱动在厂商树里是 `tristate`，编进内核还是编成模块取决于配置（厂商 `gki_defconfig` 里 `CONFIG_IPC_LOGGING` / `CONFIG_QCOM_SMEM` 并没有显式打开），所以「符号最终由谁提供」要看编译结果 —— 仓库里的 `scripts/72_check_vendor_symbols.sh` 会把导出表和 1844 个 OEM 符号做数量对比，报告写进产物 `vendor-symbol-report.txt` |
-| **打包方式（boot.img 头部 / ramdisk / 附加 DTB）** | ✅ **已排除（见上）** | 原厂 `boot_a.img` = header v4 / page 4096 / **ramdisk 0 / dtb 0 / signature 0** / raw kernel / 无附加 DTB ⇒ boot 分区只有内核，我们从零合成的做法正确 |
-| 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ **现在的首要嫌疑** | 代际 / vermagic / CRC / 签名 / 打包 / 符号缺口**全部排除**之后，剩下的差异只有两类：① 我们自己加的补丁与配置；② 我们和原厂内核的**配置差异**（原厂 `+pgo +bolt +lto +mlgo`，而我们 `LTO_NONE`；原厂 zram 是**模块**（`/system_dlkm` 里有 `zram.ko` + `zsmalloc.ko`），我们把 zram **编进内核**）。⇒ 下一步是**逐项二分**，不是继续查符号 |
-| 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ 嫌疑已降低 | CI 里 `use_*` 全关的纯 ACK 6.6.118 构建（run 47951999163）能编出来；但它同样缺厂商符号，所以**编译成功 ≠ 能开机**，这条证据不足以把补丁摘干净 |
+| 自研补丁（SukiSU/SUSFS/KPM/lz4kd/zstd/WSF） | ⚠️ 嫌疑已降低 | 代际 / vermagic / CRC / 签名 / 打包 / 符号缺口**全部排除**之后，剩下的差异只有两类：① 我们自己加的补丁与配置；② 我们和原厂内核的**配置差异**（原厂 `+pgo +bolt +lto +mlgo`，而我们 `LTO_NONE`；原厂 zram 是**模块**（`/system_dlkm` 里有 `zram.ko` + `zsmalloc.ko`），我们把 zram **编进内核**）。⇒ 下一步是**逐项二分**，不是继续查符号 |
 | **E. SELinux 强制模式** | ⚠️ 次因嫌疑 | 能开机的那个内核 `gki_defconfig` 里带着 `CONFIG_SECURITY_SELINUX_DEVELOP=y`（**开机阶段先 permissive，之后才 enforce**），并在注释里写明「keep SELinux in permissive/develop mode after boot」。纯 ACK 树默认是 enforce。开机阶段 SELinux 处于 enforce 时，`vendor_dlkm` 里那些模块可能被策略拒绝加载 → 显示/震动模块起不来 → 同样是「卡第一屏无震动」。厂商底座自带这个设置，ACK 底座没有 |
 
 ### 为什么「社区纯 ACK 树能开机」不再是反证
@@ -679,6 +704,21 @@ CONFIG_LOCALVERSION="-android15-8-4k"
 ⇒ 下一刀（run 47973670625）就是把 zram 内建 + lz4kd + 黑名单改动整套加到厂商底座上，
 看它是否复现上一轮的失败；若失败，再用 `lz4kd_module_blacklist=false` 把黑名单那一段单独摘掉。
 
+## 10.6 zstd 负等级：可以基本排除
+
+run 47972387067 构建成功，verify 步骤确认镜像里：
+
+```
+zstd compression level parameter: present
+```
+
+补丁本身把原来写死的 level 3 换成一个带 clamp 的 module param，**默认行为与原厂完全一致**，
+唯一的新东西是一个可调参数和 `READ_ONCE()` 读取。除非它引入了编译期之外的运行期问题
+（可能性很低），它不是上一轮起不来的原因。产物在 `artifacts/vendortrace-zstdneg/`。
+
+> 厂商底座上这个补丁是**可选**的（工作流输入 `vendor_zstd_neg`，默认关）；
+> ACK 底座本来就带它。
+
 ## 10.7 找到直接证据：设备上确实有 `zsmalloc.ko` 和 `zram.ko`
 
 在设备的 GKI 模块集（`system_dlkm`，96 个模块，来自
@@ -907,9 +947,11 @@ CI 编译成功；带管理器认证的最终构建：run **48151590738**。
 
 ---
 
-# 12. 把厂商树的官方 KernelSU 换成 SukiSU-Nova
+# 12. 厂商底座的 root：不能整目录换，只能把 KPM 移植进去
 
-## 12.1 为什么必须换
+> 这一节的最终结论写在 [docs/KPM.md](KPM.md)，这里是排查过程。
+
+## 12.1 起点：官方 KernelSU 承载不了 KPM
 
 厂商底座自带的是**官方 KernelSU（tiann）**，`drivers/kernelsu/` 的目录结构是
 `core/ feature/ hook/ include/ manager/ policy/ runtime/ selinux/ supercall/ tools/` ——
@@ -931,6 +973,8 @@ DECLARE(__u32, KSU_IOCTL_KPM, _IOC(_IOC_READ | _IOC_WRITE, 'K', 200, 0));
 
 ## 12.2 换的过程中踩到的坑
 
+### 坑一：整目录替换根本不链接
+
 第一次换用仓库原来 pin 的 SukiSU `6c5603f0`，编译直接失败：
 
 ```
@@ -951,23 +995,44 @@ extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename
 而 SukiSU `6c5603f0` 还没有它 —— 仓库原来的 pin 是配 `susfs4ksu 8224c73` 的，
 那个版本的 SUSFS 不需要这个 hook。
 
-**解决**：改用 SukiSU-Nova `builtin` 分支的较新提交
-**`4bec532dd447e2852aa8932afa768255350c103a`**（2026-11-15），
-它的 `kernel/feature/sucompat.c` 里已经实现了这个 hook：
+把 pin 换成更新的 SukiSU-Nova 之后，这个 hook 的问题解决了，
+但**冒出了更硬的一个**：整目录替换会让厂商树自己的 SELinux 代码链接失败：
 
-```c
-int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, ...)
+```
+ld.lld: error: undefined symbol: security_context_to_sid_with_policy
 ```
 
-而且这个版本的 **KPM 实现搬到了 `kernel/extension/kpm/`**（不再在 `kernel/kpm/`），
-Kconfig 里仍然有 `config KPM`，默认 `n`，由 `config/vendor-sukisu.config` 打开。
+厂商树的 `security/selinux/hooks.c` 和 `security/selinux/selinuxfs.c` 调用
+`security_context_to_sid_with_policy()` / `security_sid_to_context_with_policy()` /
+`security_compute_av_user_with_policy()`，而这三个函数在厂商树里**已经不在**
+`security/selinux/ss/services.c` 里了 —— 小米把它们搬进了树自带 KernelSU 的
+`feature/selinux_hide.c`（定制版 selinux hide）。上游 SukiSU 带的是自己那份
+`static` 副本，于是链接断。
 
-⇒ 现在两个底座用不同的 SukiSU 提交：
+⇒ **整目录替换这条路走不通**，最终方案改成：保留树自带实现，
+把 KPM **移植进**它 —— 见 [docs/KPM.md](KPM.md)。
 
-| 底座 | SukiSU | SUSFS | KPM |
+### 坑二：管理器的 UAPI 版本是精确相等比较
+
+移植时还发现 `ksud` 对 UAPI 版本做的是**精确相等**比较：
+
+```rust
+// userspace/ksud/src/ksucalls.rs
+if kernel_uapi != userspace_uapi {
+    bail!("UAPI version mismatch: kernel={kernel_uapi}, ksud={userspace_uapi}. ...");
+}
+```
+
+树自带实现报的是 **UAPI 5**，而当前 `ksud` 编译进去的常量是 **6** ——
+不把内核报的值提到 6，管理器直接拒绝工作。所以补丁里同时实现了
+UAPI 6 带来的 `KSU_IOCTL_LOOKUP_SYMBOLS`。
+
+### 现在两条底座的 root 实现
+
+| 底座 | root 实现 | SUSFS | KPM |
 |---|---|---|---|
-| ACK | `6c5603f0` | susfs4ksu `8224c73`（打进 ACK 树） | ✅ |
-| vendor | `4bec532`（builtin head） | 树自带 v2.3.0（**不重复打补丁**） | ✅ |
+| ACK | 上游 SukiSU-Nova `6c5603f0` | susfs4ksu `8224c73`（打进 ACK 树） | ✅ 上游自带 |
+| vendor | 树自带 KernelSU + **我们的 KPM 移植**（`patches/vendor/0008-*.patch`） | 树自带 v2.3.0（**不重复打补丁**） | ✅ 移植进去的 |
 
 ## 12.3 WSF 的解锁改走 KSU supercall
 
@@ -978,7 +1043,8 @@ Kconfig 里仍然有 `config KPM`，默认 `n`，由 `config/vendor-sukisu.confi
 | 补丁 | 作用 |
 |---|---|
 | `patches/0006-misc-wsf-export-the-runtime-unlock.patch` | 给 `drivers/misc/wsf_antidowngrade.c` 追加 `wsf_antidowngrade_unlock()` 并 `EXPORT_SYMBOL_GPL`，可以**运行时**清掉锁记录 |
-| `patches/sukisu/0005-sukisu-wsf-unlock-through-the-supercall.patch` | 给 SukiSU-Nova 的 ioctl 表加 `KSU_IOCTL_WSF_UNLOCK`（`_IO('K', 201)`），权限检查 `manager_or_root` |
+| `patches/sukisu/0005-sukisu-wsf-unlock-through-the-supercall.patch` | 给 **ACK 底座**的 SukiSU-Nova ioctl 表加 `KSU_IOCTL_WSF_UNLOCK`（`_IO('K', 201)`），权限检查 `manager_or_root` |
+| `patches/vendor/0008-*.patch` | 同样的 `KSU_IOCTL_WSF_UNLOCK` 加在**厂商底座**树自带实现的 ioctl 表上 |
 
 调用链：管理器 → supercall ioctl `0x4BC9` → `do_wsf_unlock()` →
 `wsf_antidowngrade_unlock()` → 清零锁记录。
@@ -986,29 +1052,3 @@ Kconfig 里仍然有 `config KPM`，默认 `n`，由 `config/vendor-sukisu.confi
 
 > SukiSU 补丁放在 `patches/sukisu/` 而不是 `patches/` 顶层：
 > 顶层是 `0*.patch` 会被打进**内核树**，而这个补丁要打在 **SukiSU 源码**上。
-
-
-
-
-
-
-
-## 10.6 zstd 负等级：可以基本排除
-
-run 47972387067 构建成功，verify 步骤确认镜像里：
-
-```
-zstd compression level parameter: present
-```
-
-补丁本身把原来写死的 level 3 换成一个带 clamp 的 module param，**默认行为与原厂完全一致**，
-唯一的新东西是一个可调参数和 `READ_ONCE()` 读取。除非它引入了编译期之外的运行期问题
-（可能性很低），它不是上一轮起不来的原因。产物在 `artifacts/vendortrace-zstdneg/`。
-
-
-
-
-
-
-
-

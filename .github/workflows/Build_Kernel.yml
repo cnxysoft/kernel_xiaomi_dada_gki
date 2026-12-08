@@ -25,12 +25,12 @@ on:
           - android15-6.6-lts
         default: android15-6.6-2026-01_r37
       kernel_source:
-        description: "Base tree: 'ack' = pure AOSP common (no vendor symbols, the OEM modules cannot load), 'vendor' = Qualcomm/Lineage vendor tree (the OEM modules load unmodified)"
+        description: "Base tree: 'vendor' = Qualcomm/Lineage vendor tree (the default, it boots on the device), 'ack' = pure AOSP common (a control group, it does NOT boot on this device)"
         type: choice
         options:
-          - ack
           - vendor
-        default: ack
+          - ack
+        default: vendor
       vendor_platform_drivers:
         description: "Vendor base only: also enable the Qualcomm platform drivers (ipc_logging, smem, altmode, llcc, pmic glink, qmi). The stock kernel does not export those symbols either, so keep it off for a faithful reproduction"
         type: boolean

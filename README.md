@@ -30,12 +30,14 @@
 >
 > - 内核代际不匹配、vermagic/release 串、模块签名与 AVB、符号 CRC；
 > - **打包方式**：原厂 `boot_a.img` = header v4 + raw kernel + **ramdisk 0 + dtb 0**；
-> - **符号缺口**：原厂内核自己的符号集做同样分析也是 160/395，与我们一致；
+> - **符号缺口**：原厂内核自己的符号集做同样分析也是 160/395，与我们一致。
+>   ⚠️ 「底座缺厂商符号 → 原厂模块加载失败 → 卡第一屏」这条因果链**已被这个对照实验推翻**，
+>   早期文档里的相关表述已改成历史记录，见 [docs/KMI.md 第 7、8 节](docs/KMI.md)；
 > - **zram 内建 / lz4kd 压缩器 / 模块黑名单**：V2 真机证明三者都无害
 >   （黑名单那段代码从未被触发，因为 zram 内建后系统根本不再加载 OEM 的 `zram.ko`）。
 >
-> **剩下的范围**：破坏者在**纯 ACK 底座本身**（缺高通/小米私有实现），
-> 或 ACK 底座 + 其余自研特性（SukiSU / SUSFS / KPM / WSF）。
+> **当前结论**：**厂商底座在这台机器上能开机，纯 ACK 底座起不来**，
+> 破坏者仍在 **ACK 侧**（ACK 底座本身，或 ACK 底座 + 其余自研特性）。
 > 区分这两者的**纯 ACK 裸内核**已经编出来了（run 47989922994），待刷机验证。
 > 完整记录见 [docs/KMI.md 第 9-11 节](docs/KMI.md)。
 >
@@ -59,21 +61,45 @@
 
 ## 特性
 
-| 特性 | 状态 | 说明 |
+**两条底座支持的特性并不一样**，下表按底座分开列。默认底座是**厂商树**
+（`kernel_source=vendor`），纯 ACK 只是留给二分与对照的可选项。
+
+| 特性 | 厂商底座 `vendor`（6.6.144，**默认**） | 纯 ACK `ack`（6.6.118，可选） |
 |---|---|---|
-| **SukiSU 系 root**（厂商底座） | ✅ 内置 | 厂商树**自带**的实现（官方 KernelSU 内核 + SukiSU supercall 布局 + 小米 selinux hide）。**不能**整目录换成上游 SukiSU-Nova：树的内核代码依赖树自带实现里的 SELinux 函数，换掉就链接失败。详见 [docs/KPM.md](docs/KPM.md) |
-| **SukiSU**（纯 ACK 对照组） | ✅ 内置 | `SukiSU-Nova/SukiSU-Nova` 的 `builtin` 分支，固定到 `6c5603f0` |
-| **SUSFS**（root 隐藏） | ✅ 内置 | 厂商底座用树自带的 **v2.3.0**；纯 ACK 用 `gitlab.com/simonpunk/susfs4ksu`，分支 `gki-android15-6.6`，固定到 `8224c73` |
-| **KPM** | ✅ 内置 | 厂商底座：从 SukiSU-Nova 移植进树自带实现（`patches/vendor/0008-*.patch`），并补上 SukiSU-Nova 的统一 extension ioctl（`KSU_IOCTL_EXTENSION`）与 UAPI 6 —— 管理器只走这条路访问 KPM |
-| **zstd 负压缩等级** | ✅ 内置 | `crypto/zstd.c` 增加 `comp_level` 模块参数，支持 `-1`、`-2` 等负等级 |
-| **纯 lz4kd zram** | ✅ 内置 | zram 编进内核，默认压缩算法 `lz4kd`，不启用其它算法 |
-| 内存/压缩调优 | ✅ | 内存规整、KSM、LRU_GEN、THP、zram writeback 等常规项 |
+| **root 实现** | ✅ 树**自带**的 KernelSU（官方 KernelSU 内核 + SukiSU supercall 布局 + 小米 selinux hide） | ✅ 上游 `SukiSU-Nova/SukiSU-Nova` `builtin` 分支，固定 `6c5603f0` |
+| **SUSFS**（root 隐藏） | ✅ 树自带的 **v2.3.0** | ✅ `gitlab.com/simonpunk/susfs4ksu` `gki-android15-6.6`，固定 `8224c73` |
+| **KPM** | ✅ **移植**进树自带实现（`patches/vendor/0008-*.patch`），含 SukiSU-Nova 的统一 extension ioctl 与 UAPI 6 | ✅ 上游 SukiSU-Nova 自带 |
+| **纯 lz4kd zram** | ✅ 默认开（zram 编进内核，默认压缩器 `lz4kd`） | ✅ 默认开 |
+| **zstd 负压缩等级** | ⚠️ **默认关**，要开得传 `vendor_zstd_neg=true` | ✅ 默认开 |
+| **WSF 防降级锁** | ⚠️ 实验性、默认关（见下表） | ⚠️ 实验性、默认关（见下表） |
+| 内核 release | `6.6.144-android15-8-4k` | `6.6.118-android15-8-4k` |
+| 原厂 OEM 模块 | ✅ 原样加载（树带 `CONFIG_APEX_RELAX_GKI_MODULE_KMI`） | ❌ 加载不了（缺厂商私有符号） |
+| **真机结果** | ✅ **开机成功**（V2 实测，609 个模块全部加载） | ❌ **起不来**（2026-12 那次失败用的就是它） |
+
+> 为什么厂商底座上的 root 不是「整目录换成上游 SukiSU-Nova」：厂商树的内核代码
+> （`security/selinux/hooks.c`、`selinuxfs.c`）调用
+> `security_context_to_sid_with_policy()` 等三个函数，而它们在树自带 KernelSU 的
+> `feature/selinux_hide.c` 里（小米把 selinux hide 需要的函数从
+> `ss/services.c` 搬了进去），换掉就 `undefined symbol`。
+> 所以是把 **KPM 移植进树自带实现**，见 [docs/KPM.md](docs/KPM.md)。
+
+### KPM 与管理器（KPM 只在 SukiSU-Nova 管理器下可用）
+
+- 装**包名 `com.sukisu.ultra`** 的 **SukiSU-Nova 管理器**；
+- 管理器里带的 `ksud` 编译进的 UAPI 常量必须和内核报的一致。
+  当前 `ksud` 是 **UAPI 6**，而内核侧也是 6 —— `ksud` 对版本做的是**精确相等**
+  比较（`kernel=5, ksud=6` 会直接报 `UAPI version mismatch` 拒绝工作），
+  所以**管理器的版本必须和内核匹配**；
+- 管理器只有通过 `KSU_IOCTL_EXTENSION`（`'K' 300`）这一个 ioctl 才能访问 KPM，
+  本仓库在厂商底座上补齐了这套 extension ABI（ABI 探测 / 处理器枚举 / GET / IO）；
+- 内核侧还认得 SukiSU-Nova 管理器的签名（一张已知管理器签名表），
+  否则管理器不会被「加冕」，`manager_or_root` 权限的命令一律被拒。
 
 ### 实验性功能（默认关闭，不建议依赖）
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| **WSF 防降级锁** | ⚠️ **实验性、默认关闭** | 本仓库**自研**，**没有公开上游**；原始设计来自一个从未真正落地的 AI 设计提案，**没有真机验证**。使用者目前是用 KSU 模块实现防降级的。详见 [docs/WSF.md](docs/WSF.md) |
+| **WSF 防降级锁** | ⚠️ **实验性、默认关闭** | 本仓库**自研**，**没有公开上游**；原始设计来自一个从未真正落地的 AI 设计提案，**没有真机验证**。使用者目前是用 KSU 模块实现防降级的。两条底座都支持，默认都不编。详见 [docs/WSF.md](docs/WSF.md) |
 
 ---
 
@@ -85,12 +111,17 @@
 
 | 输入 | 默认 | 说明 |
 |---|---|---|
-| `kernel_source` | `ack` | **底座**：`vendor` = 厂商树（6.6.144，原厂模块能原样加载，**主用**）；`ack` = 纯 AOSP common（对照组，**不保证能开机**） |
-| `kernel_tag` | `android15-6.6-2026-01_r37` | 源码 tag（`kernel_source=ack` 时才用）。`r37`/`r38`/`r1` **都是 6.6.118**，只是回补的补丁数量不同；`r37` 的代码最接近原厂固件的构建日期 |
+| `kernel_source` | **`vendor`** | **底座**：`vendor` = 厂商树 6.6.144（**默认，真机可开机**）；`ack` = 纯 AOSP common 6.6.118（可选，**在这台机器上起不来**，只作二分/对照） |
+| `kernel_tag` | `android15-6.6-2026-01_r37` | 源码 tag（**只在 `kernel_source=ack` 时才用**）。`r37`/`r38`/`r1` **都是 6.6.118**，只是回补的补丁数量不同；`r37` 的代码最接近原厂固件的构建日期。厂商底座固定用 `3aTup0k/android_kernel_qcom_sm8750 @ lineage-23.2` |
 | `use_susfs` | `true` | 是否集成 SUSFS（`kernel_source=vendor` 时树里已自带） |
 | `use_kpm` | `true` | 是否启用 KPM |
 | `use_lz4kd` | `true` | 是否集成 lz4kd |
+| `vendor_zstd_neg` | `false` | **只对厂商底座生效**：是否再打 zstd 负压缩等级补丁（`0002`）。ACK 底座本来就带这个补丁 |
+| `vendor_zram_builtin` | `false` | **只对厂商底座生效**：把 zram/zsmalloc 编进内核。**与 `use_lz4kd=true` 互斥**（两者要的默认压缩器不同） |
+| `vendor_platform_drivers` | `false` | **只对厂商底座生效**：是否打开高通平台驱动。原厂内核也不导出那些符号，忠实复刻时保持关闭 |
+| `lz4kd_module_blacklist` | `true` | lz4kd 补丁里改写模块黑名单的那一段。真机实测**从未被触发**，保留是为了与原厂配置一致 |
 | `use_wsf` | `false` | 实验性 WSF 防降级锁（自研、无上游、默认**不编译**）。见 [docs/WSF.md](docs/WSF.md) |
+| `plain` | `false` | 裸 ACK 内核：零自研特性，用来二分启动失败 |
 | `kernel_name` | `Mi15-Dada` | 产物文件名 |
 | `formats` | `bootimg,anykernel,image` | 产物格式 |
 | `publish_release` | `false` | 是否同时发布一个 GitHub Release |
@@ -111,11 +142,14 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 
 | 文件 | 用途 |
 |---|---|
-| `boot.img` | 直接刷 `boot` 分区（header **v3**，只含 kernel，ramdisk 在 init_boot） |
-| `AnyKernel3-Mi15-Dada-6.6.118-android15-8-4k.zip` | Recovery / SukiSU / KernelSU 管理器里直接刷 |
-| `Image-Mi15-Dada-6.6.118-android15-8-4k` | 裸内核镜像，自己重新打包用 |
+| `boot.img` | 从零合成的 boot 镜像（header **v3**，只含 kernel）。**推荐用「方式零」用原厂镜像重打包代替它** |
+| `AnyKernel3-Mi15-Dada-<release>.zip` | Recovery / SukiSU / KernelSU 管理器里直接刷 |
+| `Image-Mi15-Dada-<release>` | 裸内核镜像，自己重新打包用 |
 | `vbmeta_disabled.img` | 可选，让已解锁的 bootloader 接受未签名的 boot 镜像 |
+| `kernel.config` | 本次构建的完整内核配置 |
 | `build-info.txt` | 本次编译的版本信息 |
+
+> 厂商底座的产物文件名里带 `6.6.144-android15-8-4k`，ACK 底座带 `6.6.118-...`。
 
 ---
 
@@ -126,7 +160,7 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 >
 > **刷之前请确认产物是 `kernel_source=vendor` 编出来的**（artifact 名字里带 `vendor`）。
 > 厂商底座的产物（忠实复刻、以及加了 lz4kd 的 V2）**已在真机上验证开机成功**；
-> 纯 ACK 底座的产物**尚未在真机上验证过**，2026-12 那次失败用的就是它，
+> 纯 ACK 底座的产物**在这台机器上起不来**，2026-12 那次失败用的就是它，
 > 记录见 [docs/KMI.md 第 9-11 节](docs/KMI.md)。
 
 ### 方式零：用原厂 boot.img 重打包（**当前最推荐**）
@@ -140,13 +174,15 @@ fastboot fetch boot boot_stock.img
 python3 scripts/inspect_bootimg.py boot_stock.img        # 看清楚里面有什么
 
 python3 scripts/mkbootimg.py \
-    --kernel Image-Mi15-Dada-6.6.118-android15-8-4k \
+    --kernel Image-Mi15-Dada-6.6.144-android15-8-4k \
     --stock  boot_stock.img \
-    --out    boot.img
+    --out    boot-stockheader.img
 ```
 
 重打包只替换内核 payload，**头部版本、加载地址、page size、ramdisk、附加设备树、
 cmdline、os_version 全部逐字节保留**。
+
+> 这一种刷法在 2026-12-08 的真机验证里**成功开过机**（V2 就是这么刷的）。
 
 ### 方式一：fastboot
 
@@ -222,9 +258,11 @@ config/dada.config                   本地配置片段（追加到 gki_defconfi
 patches/0001-...crc-compare.patch    跳过 OEM 模块的符号 CRC 比对
 patches/0002-...zstd-negative.patch  zstd 负压缩等级
 patches/0003-...wsf-antidowngrade.patch  WSF 防降级锁（实验性，默认不编译）
-scripts/00_fetch_kernel.sh           下载并校验内核源码（6.6.118 / KMI android15-8）
+patches/vendor/0008-...kpm.patch     厂商底座：KPM + 统一 extension ioctl + UAPI 6
+config/vendor*.config                厂商底座各特性的配置片段
+scripts/00_fetch_kernel.sh           下载并校验内核源码（厂商树 6.6.144 / ACK 6.6.118）
 scripts/10_toolchain.sh              下载官方 clang r510928
-scripts/20_apply_sukisu_susfs.sh     集成 SukiSU + SUSFS
+scripts/20_apply_sukisu_susfs.sh     集成 root + SUSFS（厂商底座：移植 KPM）
 scripts/30_apply_lz4kd.sh            集成 lz4kd
 scripts/40_apply_patches.sh          应用本仓库的补丁
 scripts/50_config.sh                 应用本地配置
@@ -234,6 +272,7 @@ scripts/80_package.sh                生成 boot.img / AnyKernel3 / Image
 scripts/mkbootimg.py                 boot image 打包器（支持 --stock 用原厂镜像重打包）
 scripts/inspect_bootimg.py           boot image 解析器（头部、ramdisk、设备树、release 串）
 scripts/check_module_symbols.py      原厂模块 vs 我们内核的导出符号体检
+scripts/check_module_loadability.py  原厂模块在我们内核上到底能不能加载
 docs/KMI.md                          模块兼容性与 KMI 说明（含真机启动失败排查记录）
 docs/KPM.md                          KPM 移植、统一 extension ioctl 与 UAPI 6 说明
 docs/FLASHING.md                     刷机、备份、回退与验证清单
@@ -251,8 +290,9 @@ docs/WSF.md                          WSF 防降级锁说明
 - 在 **WSL (Ubuntu 24.04) 上完整跑通 00→80 全流程**：源码拉取 → 工具链 → SukiSU/SUSFS/KPM →
   lz4kd → 本仓库补丁 → 配置 → 编译 → 校验 → 打包，产出 36MB 的 `Image`、`boot.img` 和
   `AnyKernel3-*.zip`；
-- 编译产物的静态校验全绿：release 串是 `6.6.118-android15-8-4k`，vermagic 仍是
-  `... mod_unload modversions`，SukiSU / SUSFS / lz4kd / zstd `comp_level` 都确认在镜像里；
+- 编译产物的静态校验全绿：厂商底座的 release 串是 `6.6.144-android15-8-4k`（ACK 底座是
+  `6.6.118-android15-8-4k`），vermagic 仍是
+  `... mod_unload modversions`，KPM / SUSFS / lz4kd / zstd `comp_level` 都确认在镜像里；
 - **`boot.img` 与 AOSP 官方 `mkbootimg.py --header_version 3` 的输出逐字节一致**，
   并且 AOSP 官方的 `unpack_bootimg.py` 能正确解析出 `kernel_size` / `os_version` /
   `header_version` 并提取出内核；打包脚本还会自己再校验一遍头部字段和内核负载；
@@ -277,7 +317,7 @@ docs/WSF.md                          WSF 防降级锁说明
 
 **未验证**
 
-- ⚠️ **纯 ACK 底座的产物尚未在真机上验证过**：2026-12 那次失败用的就是它
+- ⚠️ **纯 ACK 底座的产物在这台机器上起不来**：2026-12 那次失败用的就是它
   （AnyKernel3 与 `fastboot flash boot` 两种刷法都起不来）。
   厂商底座的产物已经验证开机成功，详见 [docs/KMI.md 第 9-11 节](docs/KMI.md)；
 - 全特性产物（vendor 底座 + KPM + lz4kd + zstd 负等级 + WSF）
