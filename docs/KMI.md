@@ -379,4 +379,39 @@ MISSING  qcom_smem_get
 3. **刷 vendor 底座的产物后**，看 `dmesg | grep -i "unknown symbol"` 是否为空，
    以及 `lsmod` 里有没有 `msm_drm` / `xiaomi_touch`。
 
+## 7.5 最终实测（CI run 47960720696，产物带真实符号表）
+
+用产物里的 `vmlinux.symvers` + `Module.symvers` 跑 `scripts/check_module_loadability.py`：
+
+| 指标 | ACK 底座 | 厂商底座（未开平台驱动） | **厂商底座 + 平台驱动** |
+|---|---|---|---|
+| 内核导出符号 | 17116 | 17269 | **17350** |
+| OEM 需要的符号命中 | — | 15 / 1844 | **72 / 1844** |
+| 厂商私有符号命中 | 0 / 8 | 0 / 8 | **8 / 8** |
+| **能加载的原厂模块** | **160 / 395** | 160 / 395 | **214 / 395** |
+| 因缺符号被拒 | 235 | 235 | **181** |
+| 因 vermagic 被拒 | 0 | 0 | **0** |
+
+**仍然加载不了的关键模块**（还差这些符号家族）：
+
+| 模块 | 作用 | 还缺什么 |
+|---|---|---|
+| `msm_drm.ko` | 显示 | `cdev_tevent_*`、`crm_*` |
+| `xiaomi_touch.ko` | 触摸 | `cdev_tevent_*` |
+| `qcom-hv-haptics.ko` | 震动 | `cdev_tevent_*`、`register_hboost_event_notifier` |
+| `swr_haptics_dlkm.ko` | 触感 | `register_hboost_event_notifier` |
+| `cnss2.ko` / `icnss2.ko` | WiFi | `cmd_db_*`、`get_hw_*`、`mhi_*`、`qmp_*` |
+| `pci-msm-drv.ko` | PCIe | `crm_*` |
+| `frpc-adsprpc.ko` | ADSP | `mem_buf_*`、`qcom_scm_*` |
+
+这些符号**在厂商树里也不存在**（`cdev_tevent` 在 ACK 树里连源码都没有，
+在厂商树里也未落到任何已打开的驱动上），
+所以它们极可能由**设备的 `/system_dlkm/lib/modules`（原厂 GKI 模块）**提供 ——
+那正是目前还缺的那份数据。
+
+⇒ **下一轮的正确做法**：把 `/system_dlkm/lib/modules` 拉下来，
+和产物里的 `Module.symvers` 一起跑一次 `check_module_loadability.py`，
+就能一次算准「还差哪些符号、由哪个模块提供」。
+
+
 
