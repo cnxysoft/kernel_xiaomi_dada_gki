@@ -31,6 +31,10 @@ on:
           - ack
           - vendor
         default: ack
+      vendor_platform_drivers:
+        description: "Vendor base only: also enable the Qualcomm platform drivers (ipc_logging, smem, altmode, llcc, pmic glink, qmi). The stock kernel does not export those symbols either, so keep it off for a faithful reproduction"
+        type: boolean
+        default: false
       use_susfs:
         description: "SUSFS root hiding"
         type: boolean
@@ -151,6 +155,7 @@ jobs:
       - name: Apply the configuration
         env:
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
+          VENDOR_PLATFORM_DRIVERS: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_platform_drivers || false }}
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel

@@ -74,6 +74,16 @@ else
 	grep -v '^CONFIG_WSF_' "${FRAGMENT}" >>"${DEFCONFIG}"
 fi
 
+# The Qualcomm platform drivers are optional: the stock kernel of the device
+# does not export their symbols either, so the faithful reproduction keeps
+# them off.  VENDOR_PLATFORM_DRIVERS=true turns them on.
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${VENDOR_PLATFORM_DRIVERS:-false}" = "true" ]; then
+	PLATFORM="${REPO_ROOT}/config/vendor-platform.config"
+	require_file "${PLATFORM}" "the vendor platform driver configuration"
+	log "enabling the Qualcomm platform drivers"
+	cat "${PLATFORM}" >>"${DEFCONFIG}"
+fi
+
 # The protected export list only matters when CONFIG_MODULE_SIG_PROTECT is on
 # (it is off here).  Removing it makes the intent explicit and keeps the
 # module loader from ever consulting it.
