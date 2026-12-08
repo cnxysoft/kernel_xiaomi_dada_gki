@@ -17,6 +17,11 @@ _extract/
 
 # scratch: the OEM modules pulled off the device for the symbol audit
 .tmp_modules/
+# scratch: the vendor tree sources fetched for the symbol export lists
+.tmp_vendor_src/
+# scratch: the throwaway analysis scripts
+tmp_*.sh
+tmp_*.py
 
 # editors
 *.swp
