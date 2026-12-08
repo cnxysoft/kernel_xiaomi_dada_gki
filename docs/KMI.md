@@ -679,6 +679,59 @@ CONFIG_LOCALVERSION="-android15-8-4k"
 ⇒ 下一刀（run 47973670625）就是把 zram 内建 + lz4kd + 黑名单改动整套加到厂商底座上，
 看它是否复现上一轮的失败；若失败，再用 `lz4kd_module_blacklist=false` 把黑名单那一段单独摘掉。
 
+## 10.7 找到直接证据：设备上确实有 `zsmalloc.ko` 和 `zram.ko`
+
+在设备的 GKI 模块集（`system_dlkm`，96 个模块，来自
+`6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k`）里：
+
+```
+zram.ko       85273
+zsmalloc.ko   56217
+```
+
+而 OEM 的 395 个 `vendor/lib/modules` 模块里**没有**这两个。
+
+把它们串起来：
+
+| | 原厂内核 | 我们的 ACK + lz4kd 构建 |
+|---|---|---|
+| `CONFIG_ZRAM` | **m** | **y**（内建） |
+| `CONFIG_ZSMALLOC` | **m** | **y**（内建） |
+| `custom_module_blacklist` | 不触发（条件是 `IS_BUILTIN`） | **触发**，加入 `"zram"` 和 `"zsmalloc"` |
+| `system_dlkm/zram.ko` | 加载成功 | **被拒绝**（`-EPERM`，`Module zsmalloc is blacklisted`） |
+| `system_dlkm/zsmalloc.ko` | 加载成功 | **被拒绝** |
+
+`zsmalloc` 被拒绝意味着**所有依赖它的模块都拿不到内存池**：
+zram、zswap、`dm-zsmalloc`、以及大量用到 zsmalloc 的文件系统与 binder 相关模块会连锁失败。
+这正好能解释「多个 OEM 模块加载失败」以及「模块失败之后系统根本起不来」。
+
+而且它满足全部三个条件：
+
+1. **只在我们这一侧出现** —— 原厂 `ZRAM=m`，`IS_BUILTIN(CONFIG_ZRAM)` 为假；
+2. **与打包、签名、vermagic、符号全无关** —— 这些早就被排除干净了；
+3. **能解释失败的整体现象** —— 不是某一个模块失败，而是内存子系统一垮，全盘皆输。
+
+⇒ 上一轮起不来的**最可能根因**至此锁定为：
+**「zram 内建」+「lz4kd 补丁按名字拉黑 `zram` / `zsmalloc` 模块」**，
+而这两件事都是我们的 ACK 配置（`config/dada.config` 里的 `CONFIG_ZRAM=y`、`CONFIG_ZSMALLOC=y`）引入的。
+
+### 验证方式
+
+| 产物 | 相对基线多出的变量 | 判定 |
+|---|---|---|
+| `vendortrace-lz4kd`（run 47973670625） | zram 内建 + lz4kd + 黑名单改动 | 起不来 ⇒ 命中该假设 |
+| `vendortrace-lz4kd-nobl`（run 47975847930） | 同上，但**摘掉**黑名单那一段（只回退 `kernel/module/main.c`） | 能开机 ⇒ **确认就是黑名单** |
+
+第二个产物的黑名单回退已在本地验证过：把 lz4kd 补丁按文件拆开，
+只把 `kernel/module/main.c` 那一段反向应用，回退后该文件与原厂树**逐字节一致**。
+
+### 顺带的结论
+
+厂商底座**默认就把 zram 做成模块**（`CONFIG_ZRAM=m`），与原厂一致；
+是 ACK 侧的 `config/dada.config` 把它改成了 `y`。
+⇒ 修法不是把 lz4kd 去掉，而是**别把 zram 内建**（或者至少别在内建时拉黑这两个模块）。
+
+
 ## 10.6 zstd 负等级：可以基本排除
 
 run 47972387067 构建成功，verify 步骤确认镜像里：
