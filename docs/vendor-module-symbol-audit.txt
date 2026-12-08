@@ -1,0 +1,3722 @@
+#
+# OEM vendor module symbol audit - Xiaomi 15 (dada), 2026-12
+#
+# Source of the modules : /vendor/lib/modules of the device, 393 .ko files
+# Our kernel            : ACK android15-6.6-2026-01_r37 (6.6.118, KMI android15-8)
+#                         + this repository's patches (lz4kd, zstd negative
+#                         level, SukiSU/SUSFS/KPM, WSF)
+# Exported symbols      : vmlinux.symvers + Module.symvers = 17116 symbols
+#
+# Reproduce with:
+#   python3 scripts/check_module_symbols.py \
+#       --modules <dir with the OEM modules> \
+#       --symvers out/Module.symvers out/vmlinux.symvers
+#
+# Reading:
+#   * "missing" = the module imports a symbol our kernel does not export.
+#   * A module still loads when the symbol is provided by another module (the
+#     GKI ships a lot of drivers as modules); what matters is that the symbols
+#     the OEM modules import from the KERNEL itself are there.
+#   * The vendor private symbols (altmode_*, ipc_log_*, mca_*, llcc_*,
+#     drm_dp_mst_*, walt_*, __traceiter_*) only exist in the OEM's own kernel
+#     tree, not in the ACK tree.  The community kernel that boots on this
+#     device (ACK 6.6.139) does not have them either.
+#
+# Format: <number of modules> <symbol>
+#
+=== summary ===
+modules analysed        : 393
+distinct imported symbols: 4454
+missing symbols          : 1844
+
+=== missing symbols, ranked by the number of modules that need them ===
+44 __mca_log_err
+41 ipc_log_string
+40 ipc_log_context_create
+39 __mca_log_info
+33 ipc_log_context_destroy
+26 mca_parse_dts_u32
+25 mca_sysfs_lookup_attr
+23 mca_sysfs_init_attrs
+19 qcom_register_ssr_notifier
+18 mca_sysfs_create_link_group
+18 mca_event_block_notify
+17 qcom_unregister_ssr_notifier
+16 qmi_response_type_v01_ei
+16 qmi_handle_release
+16 qmi_handle_init
+16 coresight_unregister
+16 coresight_register
+16 cdev_tevent_write
+16 cdev_tevent_destroy
+16 cdev_tevent_alloc
+15 qcom_smem_get
+15 mca_get_hwid_info
+15 get_hw_version_platform
+15 coresight_get_platform_data
+15 coresight_alloc_device_name
+14 __mca_log_debug
+13 qmi_txn_wait
+13 qmi_txn_init
+13 qmi_txn_cancel
+13 qmi_send_request
+13 qmi_add_lookup
+13 mca_parse_dts_u32_array
+13 get_hw_country_version
+13 cdev_tevent_add_str
+12 swr_get_logical_dev_num
+12 qcom_scm_assign_mem
+12 msm_cdc_pinctrl_select_sleep_state
+12 msm_cdc_pinctrl_select_active_state
+12 mca_sysfs_remove_link_group
+12 mca_event_report_uevent
+12 mca_charge_mievent_report
+11 mca_strategy_func_process
+11 mca_strategy_func_get_status
+10 qcom_va_md_register
+10 qcom_va_md_add_region
+10 msm_cdc_pinctrl_get_state
+10 mca_strategy_ops_register
+10 mca_parse_dts_string_index
+10 mca_parse_dts_count_strings
+10 ghd_rm_get_vmid
+10 get_qcom_scmi_device
+10 devm_regmap_qti_debugfs_register
+10 cdev_tevent_add_int
+9 swr_slvdev_datapath_control
+9 swr_driver_unregister
+9 swr_driver_register
+9 swr_disconnect_port
+9 swr_connect_port
+9 strategy_class_fg_ops_get_voltage
+9 qmp_send
+9 qmp_get
+9 msm_minidump_add_region
+9 mca_vote
+9 mca_event_block_notify_register
+8 strategy_class_fg_ops_get_temperature
+8 strategy_class_fg_ops_get_soc
+8 platform_class_buckchg_ops_get_online
+8 msm_gpio_mpm_wake_set
+8 mca_find_votable
+8 mca_create_votable
+8 gh_rm_register_notifier
+7 swr_remove_device
+7 swr_read
+7 strategy_class_fg_get_fastcharge
+7 qcom_scm_pas_auth_and_reset
+7 pmic_glink_write
+7 pmic_glink_register_client
+7 platform_class_wireless_is_present
+7 mca_get_client_vote
+7 mca_charge_mievent_set_state
+7 __devm_regmap_init_swr
+6 wiphy_unregister
+6 wiphy_register
+6 wiphy_new_nm
+6 wiphy_free
+6 swr_write
+6 swr_init_port_params
+6 strategy_class_fg_ops_get_current
+6 rmnet_module_hook_unregister_no_sync
+6 rmnet_module_hook_register
+6 qmp_put
+6 qcom_va_md_unregister
+6 qcom_mdt_load
+6 qcom_iommu_get_mappings_configuration
+6 protocol_class_get_adapter_type
+6 pmic_glink_unregister_client
+6 mca_sysfs_create_group
+6 mca_smartchg_if_ops_register
+6 mca_rerun_election
+6 mca_parse_dts_u32_count
+6 mca_log_charge_log_register
+6 mca_get_effective_result
+6 ieee80211_hdrlen
+6 ieee80211_get_channel_khz
+6 ieee80211_freq_khz_to_channel
+6 ghd_rm_mem_reclaim
+6 get_hw_id_value
+6 coresight_trace_id_put_system_id
+6 coresight_trace_id_get_system_id
+6 contig_page_data
+6 cfg80211_unregister_wdev
+6 cfg80211_unlink_bss
+6 cfg80211_tdls_oper_request
+6 cfg80211_stop_iface
+6 cfg80211_sched_scan_results
+6 cfg80211_scan_done
+6 cfg80211_rx_unprot_mlme_mgmt
+6 cfg80211_rx_mgmt_ext
+6 cfg80211_remain_on_channel_expired
+6 cfg80211_register_netdevice
+6 cfg80211_ready_on_channel
+6 cfg80211_put_bss
+6 cfg80211_new_sta
+6 cfg80211_michael_mic_failure
+6 cfg80211_mgmt_tx_status_ext
+6 cfg80211_inform_bss_frame_data
+6 cfg80211_gtk_rekey_notify
+6 cfg80211_del_sta_sinfo
+6 cfg80211_chandef_create
+6 cfg80211_ch_switch_started_notify
+6 cfg80211_ch_switch_notify
+6 cfg80211_calculate_bitrate
+6 __tracepoint_rproc_qcom_event
+6 __traceiter_rproc_qcom_event
+6 __cfg80211_get_bss
+5 wcnss_prealloc_put
+5 wcnss_prealloc_get
+5 wcnss_check_pool_lists
+5 wcd_request_irq
+5 wcd_irq_init
+5 wcd_irq_exit
+5 wcd_disable_irq
+5 walt_get_cpus_taken
+5 swrm_wcd_notify
+5 strategy_class_fg_set_fastcharge
+5 snd_event_notify
+5 regulatory_set_wiphy_regd_sync
+5 regulatory_set_wiphy_regd
+5 register_cld_cmd_cb
+5 qtee_shmbridge_free_shm
+5 qcom_smem_alloc
+5 qcom_scm_pas_shutdown
+5 qcom_scm_io_writel
+5 platform_fg_ops_get_curr
+5 platform_class_cp_get_chip_vendor
+5 platform_class_buckchg_ops_get_chg_status
+5 pdr_handle_release
+5 pdr_handle_alloc
+5 pdr_add_lookup
+5 panel_event_notifier_unregister
+5 panel_event_notifier_register
+5 msm_cdc_set_supplies_lpm_mode
+5 msm_cdc_pinctrl_set_wakeup_capable
+5 msm_cdc_init_supplies
+5 msm_cdc_get_power_supplies
+5 msm_cdc_enable_static_supplies
+5 mem_buf_dma_buf_exclusive_owner
+5 mca_get_effective_client
+5 lpass_cdc_unregister_macro
+5 lpass_cdc_runtime_suspend
+5 lpass_cdc_runtime_resume
+5 lpass_cdc_rsc_clk_reset
+5 lpass_cdc_register_macro
+5 lpass_cdc_get_device_ptr
+5 lpass_cdc_clk_rsc_request_clock
+5 lpass_cdc_clk_rsc_fs_gen_request
+5 llcc_slice_putd
+5 llcc_slice_getd
+5 llcc_slice_deactivate
+5 llcc_slice_activate
+5 ipa_register_ipa_ready_cb
+5 ghd_rm_mem_share
+5 gh_rm_unregister_notifier
+5 get_client_env_object
+5 digital_cdc_rsc_mgr_hw_vote_enable
+5 digital_cdc_rsc_mgr_hw_vote_disable
+5 deregister_cld_cmd_cb
+5 coresight_csr_set_etr_atid
+5 cnss_utils_wlan_set_dfs_nol
+5 cnss_utils_wlan_get_dfs_nol
+5 cnss_utils_smem_mailbox_write
+5 cnss_utils_set_wlan_unsafe_channel
+5 cnss_utils_increment_driver_load_cnt
+5 cnss_utils_get_wlan_unsafe_channel
+5 cnss_utils_get_wlan_mac_address
+5 cnss_utils_get_wlan_derived_mac_address
+5 cld80211_get_genl_family
+5 cfg80211_vendor_cmd_reply
+5 cfg80211_vendor_cmd_get_sender
+5 cfg80211_update_owe_info_event
+5 cfg80211_roamed
+5 cfg80211_pmksa_candidate_notify
+5 cfg80211_external_auth_request
+5 cfg80211_disconnected
+5 cfg80211_connect_done
+5 __cfg80211_send_event_skb
+5 __cfg80211_alloc_reply_skb
+5 __cfg80211_alloc_event_skb
+4 wcd_usbss_switch_update
+4 wcd_free_irq
+4 wcd_enable_irq
+4 synx_uninitialize
+4 synx_signal
+4 synx_release
+4 synx_initialize
+4 synx_import
+4 swr_device_wakeup_vote
+4 swr_device_wakeup_unvote
+4 strategy_class_fg_ops_is_init_ok
+4 snd_event_client_register
+4 set_smartpa_type
+4 qtee_shmbridge_allocate_shm
+4 qmi_send_response
+4 qmi_add_server
+4 qcom_scm_set_remote_state
+4 qcom_mdt_get_size
+4 protocol_class_pd_get_cid_status
+4 platform_fg_ops_get_volt
+4 platform_fg_ops_get_temp
+4 platform_fg_ops_get_device_name
+4 platform_fg_ops_get_batt_cell_info
+4 platform_class_cp_enable_ovpgate
+4 platform_class_buckchg_ops_set_boost_enable
+4 msm_minidump_remove_region
+4 mmrm_client_register
+4 mmrm_client_deregister
+4 mmrm_client_check_scaling_supported
+4 mem_buf_lend
+4 mem_buf_dma_buf_copy_vmperm
+4 mca_vote_override
+4 mca_queue_delayed_work
+4 mca_parse_dts_string_array
+4 mca_event_block_notify_unregister
+4 mca_charge_if_ops_register
+4 lpass_cdc_is_va_macro_registered
+4 lpass_cdc_check_core_votes
+4 gh_unregister_vm_notifier
+4 gh_rm_get_vm_name
+4 gh_register_vm_notifier
+4 gh_msgq_send
+4 gh_msgq_register
+4 gh_msgq_recv
+4 coresight_disclaim_device_unlocked
+4 check_smartpa_type
+3 wcdcal_get_fw_cal
+3 wcd_mbhc_stop
+3 wcd_mbhc_start
+3 wcd_mbhc_init
+3 wcd_mbhc_get_impedance
+3 wcd_mbhc_deinit
+3 wcd_cls_h_init
+3 synx_recover
+3 synx_create
+3 swr_set_device_group
+3 strategy_class_fg_ops_get_rsoc
+3 strategy_class_fg_ops_get_cyclecount
+3 strategy_class_fg_ops_get_charging_done
+3 strategy_class_fg_is_chip_ok
+3 stm_source_write
+3 stm_source_unregister_device
+3 stm_source_register_device
+3 snd_event_client_deregister
+3 set_smartpa_codec
+3 rmnet_qmap_send
+3 register_ucsi_glink_notifier
+3 qrtr_endpoint_unregister
+3 qrtr_endpoint_register
+3 qrtr_endpoint_post
+3 qmi_send_indication
+3 qcom_scm_is_available
+3 qcom_scm_io_readl
+3 qcom_elf_dump
+3 qcom_dcvs_update_votes
+3 qcom_dcvs_register_voter
+3 qcom_dcvs_hw_minmax_get
+3 qcom_clk_set_flags
+3 protocol_class_register_ops
+3 protocol_class_pd_get_otg_plugin_status
+3 protocol_class_get_adapter_max_power
+3 product_name_get
+3 platform_fg_ops_get_error_state
+3 platform_fg_ops_get_cyclecount
+3 platform_class_wireless_set_enable_mode
+3 platform_class_wireless_get_vout
+3 platform_class_wireless_get_ss_voltage
+3 platform_class_wireless_get_iout
+3 platform_class_loadsw_set_lowpower_mode
+3 platform_class_loadsw_set_ibat_limit
+3 platform_class_cp_set_mode
+3 platform_class_cp_set_charging_enable
+3 platform_class_cp_get_present
+3 platform_class_cp_get_charging_enabled
+3 platform_class_cp_get_bus_current
+3 platform_class_cp_get_battery_voltage
+3 platform_class_cp_enable_ovpgate_with_check
+3 platform_class_cp_enable_adc
+3 platform_class_cp_dump_register
+3 platform_class_buckchg_ops_set_term_volt
+3 platform_class_buckchg_ops_get_otg_boost_src
+3 platform_class_buckchg_ops_get_bus_volt
+3 platform_class_buckchg_ops_get_bus_curr
+3 msm_gpio_get_pin_address
+3 msm_cdc_is_ondemand_supply
+3 msm_cdc_enable_ondemand_supply
+3 msm_cdc_disable_ondemand_supply
+3 mmrm_client_set_value
+3 mhi_unprepare_from_transfer
+3 mca_sysfs_remove_group
+3 mca_strategy_is_support_pps_100w
+3 mca_parse_dts_u8_array
+3 mca_debugfs_create_group
+3 mca_adsp_glink_write_prop
+3 map_debug_bases
+3 lpass_cdc_update_compander_setting
+3 llcc_get_slice_id
+3 kern_qi_set_qos
+3 ipa_wdi_set_perf_profile_per_inst
+3 ipa_wdi_release_smmu_mapping_per_inst
+3 ipa_wdi_reg_intf_per_inst
+3 ipa_wdi_opt_dpath_register_flt_cb_per_inst_v2
+3 ipa_wdi_opt_dpath_register_flt_cb_per_inst
+3 ipa_wdi_opt_dpath_notify_flt_rsvd_per_inst
+3 ipa_wdi_opt_dpath_notify_flt_rlsd_per_inst
+3 ipa_wdi_opt_dpath_notify_ctrl_flt_rem_per_inst
+3 ipa_wdi_opt_dpath_enable_clk_per_inst
+3 ipa_wdi_opt_dpath_disable_clk_per_inst
+3 ipa_wdi_init_per_inst
+3 ipa_wdi_get_capabilities
+3 ipa_wdi_enable_pipes_per_inst
+3 ipa_wdi_disconn_pipes_per_inst
+3 ipa_wdi_disable_pipes_per_inst
+3 ipa_wdi_dereg_intf_per_inst
+3 ipa_wdi_create_smmu_mapping_per_inst
+3 ipa_wdi_conn_pipes_per_inst
+3 ipa_wdi_cleanup_per_inst
+3 ipa_setup_sys_pipe
+3 ipa_send_msg
+3 ipa_is_ready
+3 ipa_get_wdi_stats
+3 ipa_get_smmu_params
+3 ipa_get_lan_rx_napi
+3 ipa_free_skb
+3 gpr_send_pkt
+3 gpr_driver_unregister
+3 ghd_rm_mem_lend
+3 gh_rm_mem_notify
+3 gh_mem_notifier_unregister
+3 gh_mem_notifier_register
+3 gh_dbl_rx_register
+3 gh_dbl_read_and_clean
+3 get_smem_battery_info
+3 get_matching_swr_slave_device
+3 get_hw_version_minor
+3 fsa4480_switch_event
+3 dump_enabled
+3 devm_clk_register_debug_mux
+3 crm_write_pwr_states
+3 crm_get_device
+3 coresight_trace_id_reserve_id
+3 coresight_trace_id_free_reserved_id
+3 coresight_disable
+3 cnss_wlan_unregister_driver
+3 cnss_wlan_register_driver
+3 cnss_wlan_pm_control
+3 cnss_wlan_hw_enable
+3 cnss_wlan_enable
+3 cnss_wlan_disable
+3 cnss_update_time_sync_period
+3 cnss_thermal_cdev_unregister
+3 cnss_thermal_cdev_register
+3 cnss_smmu_unmap
+3 cnss_smmu_map
+3 cnss_smmu_get_domain
+3 cnss_set_wfc_mode
+3 cnss_set_pcie_gen_speed
+3 cnss_set_fw_log_mode
+3 cnss_self_recovery
+3 cnss_schedule_recovery
+3 cnss_reset_time_sync_period
+3 cnss_request_pm_qos
+3 cnss_request_bus_bandwidth
+3 cnss_remove_pm_qos
+3 cnss_register_driver_async_data_cb
+3 cnss_qmi_send_put
+3 cnss_qmi_send_get
+3 cnss_qmi_send
+3 cnss_pci_unlock_reg_window
+3 cnss_pci_prevent_l1
+3 cnss_pci_lock_reg_window
+3 cnss_pci_link_down
+3 cnss_pci_is_drv_connected
+3 cnss_pci_is_device_down
+3 cnss_pci_is_device_awake
+3 cnss_pci_force_wake_request_sync
+3 cnss_pci_force_wake_request
+3 cnss_pci_force_wake_release
+3 cnss_pci_allow_l1
+3 cnss_ipa_wlan_shared_smmu_supported
+3 cnss_idle_shutdown
+3 cnss_idle_restart
+3 cnss_get_wifi_kobj
+3 cnss_get_virt_ramdump_mem
+3 cnss_get_user_msi_assignment
+3 cnss_get_soc_info
+3 cnss_get_platform_cap
+3 cnss_get_pci_slot
+3 cnss_get_msi_irq
+3 cnss_get_msi_address
+3 cnss_get_fw_files_for_target
+3 cnss_get_fw_cap
+3 cnss_get_direct_link_sid
+3 cnss_get_curr_therm_cdev_state
+3 cnss_get_audio_shared_iommu_group_cap
+3 cnss_force_fw_assert
+3 cnss_force_collect_rddm
+3 cnss_device_crashed
+3 cnss_auto_suspend
+3 cnss_auto_resume
+3 cnss_audio_is_direct_link_supported
+3 cnss_athdiag_write
+3 cnss_athdiag_read
+3 clk_dummy_ops
+3 clk_debug_mux_ops
+3 clk_debug_measure_register
+3 charger_partition_write_batt_safe_ilim
+3 audio_notifier_register
+3 audio_notifier_probe_status
+3 audio_notifier_deregister
+3 __mhi_driver_register
+3 __gpr_driver_register
+2 wlfw_wlan_mode_resp_msg_v01_ei
+2 wlfw_wlan_mode_req_msg_v01_ei
+2 wlfw_wlan_cfg_resp_msg_v01_ei
+2 wlfw_wlan_cfg_req_msg_v01_ei
+2 wlfw_wfc_call_twt_config_ind_msg_v01_ei
+2 wlfw_wfc_call_status_resp_msg_v01_ei
+2 wlfw_wfc_call_status_req_msg_v01_ei
+2 wlfw_subsys_restart_level_resp_msg_v01_ei
+2 wlfw_subsys_restart_level_req_msg_v01_ei
+2 wlfw_respond_get_info_ind_msg_v01_ei
+2 wlfw_qdss_trace_save_ind_msg_v01_ei
+2 wlfw_qdss_trace_req_mem_ind_msg_v01_ei
+2 wlfw_qdss_trace_mode_resp_msg_v01_ei
+2 wlfw_qdss_trace_mode_req_msg_v01_ei
+2 wlfw_qdss_trace_mem_info_resp_msg_v01_ei
+2 wlfw_qdss_trace_mem_info_req_msg_v01_ei
+2 wlfw_qdss_trace_free_ind_msg_v01_ei
+2 wlfw_qdss_trace_data_resp_msg_v01_ei
+2 wlfw_qdss_trace_data_req_msg_v01_ei
+2 wlfw_qdss_trace_config_download_resp_msg_v01_ei
+2 wlfw_qdss_trace_config_download_req_msg_v01_ei
+2 wlfw_pin_connect_result_ind_msg_v01_ei
+2 wlfw_mac_addr_resp_msg_v01_ei
+2 wlfw_mac_addr_req_msg_v01_ei
+2 wlfw_m3_info_resp_msg_v01_ei
+2 wlfw_m3_info_req_msg_v01_ei
+2 wlfw_ini_resp_msg_v01_ei
+2 wlfw_ini_req_msg_v01_ei
+2 wlfw_ind_register_resp_msg_v01_ei
+2 wlfw_ind_register_req_msg_v01_ei
+2 wlfw_host_cap_resp_msg_v01_ei
+2 wlfw_host_cap_req_msg_v01_ei
+2 wlfw_get_info_resp_msg_v01_ei
+2 wlfw_get_info_req_msg_v01_ei
+2 wlfw_fw_ready_ind_msg_v01_ei
+2 wlfw_fw_init_done_ind_msg_v01_ei
+2 wlfw_dynamic_feature_mask_resp_msg_v01_ei
+2 wlfw_dynamic_feature_mask_req_msg_v01_ei
+2 wlfw_driver_async_data_ind_msg_v01_ei
+2 wlfw_cap_resp_msg_v01_ei
+2 wlfw_cap_req_msg_v01_ei
+2 wlfw_cal_report_resp_msg_v01_ei
+2 wlfw_cal_report_req_msg_v01_ei
+2 wlfw_cal_done_ind_msg_v01_ei
+2 wlfw_bdf_download_resp_msg_v01_ei
+2 wlfw_bdf_download_req_msg_v01_ei
+2 wlfw_aux_uc_info_resp_msg_v01_ei
+2 wlfw_aux_uc_info_req_msg_v01_ei
+2 wlfw_athdiag_write_resp_msg_v01_ei
+2 wlfw_athdiag_write_req_msg_v01_ei
+2 wlfw_athdiag_read_resp_msg_v01_ei
+2 wlfw_athdiag_read_req_msg_v01_ei
+2 wcd_usbss_unreg_notifier
+2 wcd_usbss_reg_notifier
+2 wcd_cls_h_fsm
+2 wcd_cal_create_hwdep
+2 unregister_ucsi_glink_notifier
+2 unregister_mtd_user
+2 unregister_hboost_event_notifier
+2 swr_remove_from_group
+2 strategy_class_fg_ops_set_charging_done
+2 strategy_class_fg_ops_get_soc_decimal
+2 strategy_class_fg_get_temp_offset_flag
+2 strategy_class_fg_get_first_termination
+2 spf_core_is_apm_ready
+2 smmu_proxy_get_csf_version
+2 slim_get_logical_addr
+2 rproc_set_state
+2 rmnet_mem_get_pages_entry
+2 rmnet_map_dl_ind_register
+2 rmnet_map_dl_ind_deregister
+2 rmnet_get_port
+2 rmnet_frag_ipv6_skip_exthdr
+2 rmnet_frag_header_ptr
+2 rfkill_unregister
+2 rfkill_register
+2 rfkill_destroy
+2 rfkill_alloc
+2 register_mtd_user
+2 register_hboost_event_notifier
+2 qtee_shmbridge_register
+2 qtee_shmbridge_is_enabled
+2 qtee_shmbridge_deregister
+2 qmi_rmnet_ps_ind_register
+2 qmi_rmnet_ps_ind_deregister
+2 qcom_smem_virt_to_phys
+2 qcom_scm_get_sec_dump_state
+2 qcom_remove_sysmon_subdev
+2 qcom_remove_ssr_subdev
+2 qcom_register_early_ssr_notifier
+2 qcom_register_dump_segments
+2 qcom_pmu_event_supported
+2 qcom_mpam_get_version
+2 qcom_iommu_register_device_fault_handler_irq
+2 qcom_glink_ssr_notify
+2 qcom_glink_spss_unregister
+2 qcom_glink_spss_register
+2 qcom_glink_smem_unregister
+2 qcom_glink_smem_register
+2 qcom_glink_native_start
+2 qcom_glink_native_rx
+2 qcom_glink_native_remove
+2 qcom_glink_native_probe
+2 qcom_dump
+2 qcom_device_shutdown_in_progress
+2 qcom_dcvs_kobject_get
+2 qcom_clk_dump
+2 qcom_clk_crmb_set_rate
+2 qcom_clk_crm_set_rate
+2 qcom_cc_sync_state
+2 qcom_cc_runtime_suspend
+2 qcom_cc_runtime_resume
+2 qcom_cc_runtime_init
+2 qcom_cc_really_probe
+2 qcom_cc_map
+2 qcom_add_sysmon_subdev
+2 qcom_add_ssr_subdev
+2 qce_process_sha_req
+2 qce_open
+2 qce_hw_support
+2 qce_enable_clk
+2 qce_disable_clk
+2 qce_close
+2 qce_ablk_cipher_req
+2 put_si_object
+2 protocol_class_set_adapter_volt_and_curr
+2 protocol_class_pd_set_fixed_volt
+2 protocol_class_pd_request_vdm_cmd
+2 protocol_class_pd_get_product_vdo
+2 protocol_class_pd_get_port_num
+2 protocol_class_pd_get_pd_active
+2 protocol_class_get_adapter_power_cap
+2 platform_class_wireless_switch_bridge
+2 platform_class_wireless_set_vout
+2 platform_class_wireless_get_vrect
+2 platform_class_wireless_get_tx_adapter
+2 platform_class_wireless_get_temp
+2 platform_class_wireless_get_rx_brg_status
+2 platform_class_wireless_get_poweroff_err_code
+2 platform_class_wireless_get_fw_version
+2 platform_class_wireless_check_i2c_is_ok
+2 platform_class_cp_get_probe_ok
+2 platform_class_cp_get_mode
+2 platform_class_cp_get_errorhl_stat
+2 platform_class_cp_get_bus_voltage
+2 platform_class_cp_enable_busucp
+2 platform_class_buckchg_ops_set_ship_mode
+2 platform_class_buckchg_ops_set_restart_aicl
+2 platform_class_buckchg_ops_set_chg
+2 platform_class_buckchg_ops_get_ship_mode
+2 platform_class_buckchg_ops_get_pack_vbat
+2 platform_class_buckchg_ops_get_pack_ibat
+2 platform_class_buckchg_ops_get_otg_boost_enable_status
+2 of_get_coresight_csr_name
+2 mtd_write
+2 mtd_read
+2 mtd_erase
+2 msm_pcie_prevent_l1
+2 msm_pcie_allow_l1
+2 msm_minidump_enabled
+2 msm_ep_set_mode
+2 msm_cdc_release_supplies
+2 msc_system_get_device_capability
+2 mmrm_client_set_value_in_range
+2 mhi_prepare_for_transfer
+2 mhi_driver_unregister
+2 mca_wireless_rev_get_reverse_chg
+2 mca_sysfs_create_files
+2 mca_smartchg_is_extreme_cold_enabled
+2 mca_parse_dts_string
+2 mca_log_get_charge_boot_mode
+2 mca_is_warsaw_p2_before
+2 mca_adsp_glink_read_prop
+2 lpass_cdc_wsa_pa_on
+2 lpass_cdc_get_version
+2 lpass_cdc_dmic_clk_enable
+2 lpass_cdc_clear_amic_tx_hold
+2 llcc_notif_staling_inc_counter
+2 llcc_get_slice_size
+2 llcc_configure_staling_mode
+2 ipclite_global_test_and_set_bit
+2 ipclite_global_test_and_clear_bit
+2 init_si_object_user
+2 ims_private_service_wfc_call_twt_config_rsp_msg_v01_ei
+2 ims_private_service_wfc_call_twt_config_req_msg_v01_ei
+2 ims_private_service_wfc_call_status_ind_msg_v01_ei
+2 ims_private_service_subscribe_ind_rsp_msg_v01_ei
+2 ims_private_service_subscribe_ind_req_msg_v01_ei
+2 icnss_wlan_enable
+2 icnss_wlan_disable
+2 icnss_unregister_driver
+2 icnss_trigger_recovery
+2 icnss_thermal_cdev_unregister
+2 icnss_thermal_cdev_register
+2 icnss_smmu_map
+2 icnss_smmu_get_domain
+2 icnss_set_fw_log_mode
+2 icnss_request_bus_bandwidth
+2 icnss_qmi_send
+2 icnss_prevent_l1
+2 icnss_power_on
+2 icnss_power_off
+2 icnss_is_pci_ep_awake
+2 icnss_is_fw_down
+2 icnss_is_device_awake
+2 icnss_idle_shutdown
+2 icnss_idle_restart
+2 icnss_get_user_msi_assignment
+2 icnss_get_soc_info
+2 icnss_get_msi_irq
+2 icnss_get_msi_address
+2 icnss_get_mhi_state
+2 icnss_get_fw_direct_link_cap
+2 icnss_get_direct_link_sid
+2 icnss_get_curr_therm_cdev_state
+2 icnss_get_audio_shared_iommu_group_cap
+2 icnss_force_wake_request
+2 icnss_force_wake_release
+2 icnss_exit_power_save
+2 icnss_audio_is_direct_link_supported
+2 icnss_athdiag_write
+2 icnss_athdiag_read
+2 icnss_allow_l1
+2 hyp_assign_table
+2 gpi_dump_for_geni
+2 gh_rm_mem_release
+2 gh_msgq_unregister
+2 gh_irq_reclaim
+2 gh_irq_lend_v2
+2 gh_irq_lend_notify
+2 gh_dbl_tx_unregister
+2 gh_dbl_tx_register
+2 gh_dbl_send
+2 gh_dbl_rx_unregister
+2 get_si_object
+2 get_hw_version_major
+2 get_hw_version_build
+2 get_hw_project_adc
+2 get_global_partition_info
+2 fsa4480_unreg_notifier
+2 fsa4480_reg_notifier
+2 dms_get_mac_address_resp_msg_v01_ei
+2 dms_get_mac_address_req_msg_v01_ei
+2 devm_usb_get_repeater_by_phandle
+2 devm_regulator_debug_register
+2 crm_write_perf_ol
+2 cpu_logical_to_phys
+2 coresight_timeout
+2 coresight_qmi_remote_etm_enable
+2 coresight_qmi_assign_atid
+2 coresight_disclaim_device
+2 coresight_csr_get
+2 coresight_claim_device_unlocked
+2 coresight_claim_device
+2 cnss_initialize_prealloc_pool
+2 cnss_get_fw_lpass_shared_mem
+2 cnss_deinitialize_prealloc_pool
+2 cnss_audio_smmu_unmap
+2 cnss_audio_smmu_map
+2 cmd_db_read_addr
+2 clk_regmap_div_ro_ops
+2 clk_rcg2_ops
+2 clk_lucid_evo_pll_configure
+2 clk_branch2_ops
+2 clk_alpha_pll_regs
+2 clk_alpha_pll_lucid_evo_ops
+2 charger_partition_write_batt_safe_vlim
+2 charger_partition_write_batt_emerg_sn
+2 charger_partition_read_batt_safe_vlim
+2 charger_partition_read_batt_safe_ilim
+2 charger_partition_get_eu_model
+2 btpower_get_chipset_version
+2 btfmcodec_unregister_hw_ep
+2 btfmcodec_register_hw_ep
+2 audio_prm_set_lpass_clk_cfg
+2 __icnss_register_driver
+1 xiaomi_unregister_panel_notifier
+1 xiaomi_touch_mievent_report_str
+1 xiaomi_touch_mievent_report_int
+1 xiaomi_register_panel_notifier
+1 xiaomi_get_gesture_type
+1 xhci_sideband_unregister
+1 xhci_sideband_stop_endpoint
+1 xhci_sideband_remove_interrupter
+1 xhci_sideband_remove_endpoint
+1 xhci_sideband_register
+1 xhci_sideband_get_event_buffer
+1 xhci_sideband_get_endpoint_buffer
+1 xhci_sideband_create_interrupter
+1 xhci_sideband_add_endpoint
+1 wsa884x_set_channel_map
+1 wsa884x_codec_info_create_codec_entry
+1 wsa884x_codec_get_dev_num
+1 wsa883x_set_channel_map
+1 wsa883x_codec_info_create_codec_entry
+1 wsa883x_codec_get_dev_num
+1 wlfw_wlan_hw_init_cfg_resp_msg_v01_ei
+1 wlfw_wlan_hw_init_cfg_req_msg_v01_ei
+1 wlfw_vbatt_resp_msg_v01_ei
+1 wlfw_vbatt_req_msg_v01_ei
+1 wlfw_tme_lite_info_resp_msg_v01_ei
+1 wlfw_tme_lite_info_req_msg_v01_ei
+1 wlfw_soft_sku_info_resp_msg_v01_ei
+1 wlfw_soft_sku_info_req_msg_v01_ei
+1 wlfw_soc_wake_resp_msg_v01_ei
+1 wlfw_soc_wake_req_msg_v01_ei
+1 wlfw_shutdown_resp_msg_v01_ei
+1 wlfw_shutdown_req_msg_v01_ei
+1 wlfw_respond_mem_resp_msg_v01_ei
+1 wlfw_respond_mem_req_msg_v01_ei
+1 wlfw_request_mem_ind_msg_v01_ei
+1 wlfw_rejuvenate_ind_msg_v01_ei
+1 wlfw_rejuvenate_ack_resp_msg_v01_ei
+1 wlfw_rejuvenate_ack_req_msg_v01_ei
+1 wlfw_power_save_req_msg_v01_ei
+1 wlfw_pcie_gen_switch_resp_msg_v01_ei
+1 wlfw_pcie_gen_switch_req_msg_v01_ei
+1 wlfw_msa_ready_resp_msg_v01_ei
+1 wlfw_msa_ready_req_msg_v01_ei
+1 wlfw_msa_ready_ind_msg_v01_ei
+1 wlfw_msa_info_resp_msg_v01_ei
+1 wlfw_msa_info_req_msg_v01_ei
+1 wlfw_m3_dump_upload_segments_req_ind_msg_v01_ei
+1 wlfw_m3_dump_upload_done_resp_msg_v01_ei
+1 wlfw_m3_dump_upload_done_req_msg_v01_ei
+1 wlfw_fw_mem_ready_ind_msg_v01_ei
+1 wlfw_device_info_resp_msg_v01_ei
+1 wlfw_device_info_req_msg_v01_ei
+1 wlfw_antenna_switch_resp_msg_v01_ei
+1 wlfw_antenna_switch_req_msg_v01_ei
+1 wlfw_antenna_grant_resp_msg_v01_ei
+1 wlfw_antenna_grant_req_msg_v01_ei
+1 wiphy_work_queue
+1 wiphy_work_flush
+1 wiphy_work_cancel
+1 wiphy_delayed_work_timer
+1 wiphy_delayed_work_queue
+1 wiphy_delayed_work_flush
+1 wiphy_delayed_work_cancel
+1 wcd_usbss_update_default_trim
+1 wcd_usbss_set_switch_settings_enable
+1 wcd_usbss_set_linearizer_sw_tap
+1 wcd_usbss_register_update
+1 wcd_usbss_get_sbu_switch_orientation
+1 wcd_usbss_dpdm_switch_update
+1 wcd_usbss_audio_config
+1 wcd_clsh_set_hph_mode
+1 wcd939x_swr_dmic_register_notifier
+1 wcd939x_slave_register_notify
+1 wcd939x_mbhc_hs_detect
+1 wcd939x_info_create_codec_entry
+1 wcd939x_get_codec_variant
+1 wcd939x_codec_get_dev_num
+1 wcd939x_codec_force_enable_micbias_v2
+1 wcd9378_mbhc_hs_detect
+1 wcd9378_info_create_codec_entry
+1 wcd9378_codec_get_dev_num
+1 walt_get_halted_cpus
+1 walt_get_cpus_in_state1
+1 usb_remove_repeater_dev
+1 usb_remove_redriver
+1 usb_redriver_release_lanes
+1 usb_redriver_notify_disconnect
+1 usb_redriver_notify_connect
+1 usb_redriver_host_powercycle
+1 usb_redriver_gadget_pullup_exit
+1 usb_redriver_gadget_pullup_enter
+1 usb_qdss_write
+1 usb_qdss_open
+1 usb_qdss_free_req
+1 usb_qdss_close
+1 usb_qdss_alloc_req
+1 usb_put_redriver
+1 usb_gsi_ep_op
+1 usb_get_repeater_by_phandle
+1 usb_get_redriver_by_phandle
+1 usb_add_repeater_dev
+1 usb_add_redriver
+1 update_fod_press_status
+1 unregister_xiaomi_input_dev
+1 unregister_touch_panel
+1 ufs_ffu_reboot_reason_reboot
+1 tzdbg_log_wq
+1 typec_analog_acc_init
+1 to_pdrv_policy_node
+1 tmelog_process_request
+1 sysstats_unregister_kgsl_stats_cb
+1 sysstats_register_kgsl_stats_cb
+1 synx_wait
+1 synx_hwfence_recover
+1 synx_hwfence_initialize
+1 synx_hwfence_init_ops
+1 synx_hwfence_init_interops
+1 synx_hwfence_enable_resources
+1 synx_get_status
+1 synx_enable_resources
+1 synx_cancel_async_wait
+1 synx_async_wait
+1 swr_unregister_master
+1 swr_reset_device
+1 swr_register_master
+1 swr_port_response
+1 swr_master_add_boarddevices
+1 swr_device_up
+1 swr_device_down
+1 subsystem_sleep_stats_dbg_unregister
+1 subsystem_sleep_stats_dbg_register
+1 subsystem_sleep_debug_enable
+1 strategy_wireless_enable_cp_error_irq
+1 strategy_class_wireless_ops_set_parallel_charge
+1 strategy_class_wireless_ops_get_wls_type
+1 strategy_class_wireless_ops_get_adapter_power
+1 strategy_class_wireless_ops_get_adapter_charger_mode
+1 strategy_class_wireless_op_get_rx_iout_limit
+1 strategy_class_fg_set_dynamic_fv
+1 strategy_class_fg_set_allow_new_soc_smooth
+1 strategy_class_fg_ops_register
+1 strategy_class_fg_ops_get_thermal_temperature
+1 strategy_class_fg_get_soh
+1 strategy_class_fg_get_model_name
+1 strategy_class_fg_get_health
+1 strategy_class_fg_get_dc
+1 strategy_class_fg_get_comp_rm
+1 strategy_class_fg_get_comp_fcc
+1 strategy_class_fg_dual_is_chip_ok
+1 stm_unregister_protocol
+1 stm_unregister_device
+1 stm_register_protocol
+1 stm_register_device
+1 stm_data_write
+1 sps_transfer_one
+1 sps_transfer
+1 sps_register_event
+1 sps_register_bam_device
+1 sps_pipe_reset
+1 sps_get_config
+1 sps_free_endpoint
+1 sps_disconnect
+1 sps_deregister_bam_device
+1 sps_connect
+1 sps_bam_enable_irqs
+1 sps_bam_disable_irqs
+1 sps_alloc_endpoint
+1 spmi_pmic_arb_map_address
+1 spf_core_apm_close_all
+1 spec_sync_wait_bind_array
+1 socinfo_get_subpart_info
+1 socinfo_get_serial_number
+1 socinfo_get_pcode
+1 socinfo_get_partinfo_vulkan_id
+1 socinfo_get_partinfo_part_name
+1 socinfo_get_partinfo_chip_id
+1 socinfo_get_part_info
+1 socinfo_get_part_count
+1 socinfo_get_feature_code
+1 snd_event_mstr_add_client
+1 snd_event_master_register
+1 snd_event_master_deregister
+1 smmu_proxy_switch_sid
+1 smem_mailbox_write
+1 smem_mailbox_stop
+1 smem_mailbox_start
+1 slim_writeb
+1 slim_unregister_controller
+1 slim_stream_unprepare_disconnect_port
+1 slim_stream_prepare
+1 slim_stream_enable
+1 slim_stream_disable
+1 slim_stream_allocate
+1 slim_report_absent
+1 slim_register_controller
+1 slim_readb
+1 slim_msg_response
+1 slim_free_txn_tid
+1 slim_driver_unregister
+1 slim_alloc_txn_tid
+1 si_object_do_invoke
+1 should_boost_bus_dcvs
+1 set_adreno_gflt_load
+1 sdca_devices_debugfs_dentry_remove
+1 sdca_devices_debugfs_dentry_create
+1 schedule_resume_suspend_work
+1 sched_lpm_disallowed_time
+1 rproc_recovery_set_fn
+1 rpmh_write_sleep_and_wake_no_child
+1 rpmh_get_device
+1 rpmh_drv_stop
+1 rpmh_drv_start
+1 rndis_ipa_init_module
+1 rndis_ipa_cleanup_module
+1 rmnet_rx_handler
+1 rmnet_recycle_frag_descriptor
+1 rmnet_qmap_next_txid
+1 rmnet_module_hook_perf_set_thresh
+1 rmnet_module_hook_perf_ingress
+1 rmnet_module_hook_is_set
+1 rmnet_mem_unregister_notifier
+1 rmnet_mem_register_notifier
+1 rmnet_mem_put_page_entry
+1 rmnet_mem_pb_ind
+1 rmnet_mem_get_pool_size
+1 rmnet_map_pb_ind_register
+1 rmnet_map_pb_ind_deregister
+1 rmnet_is_real_dev_registered
+1 rmnet_frag_descriptor_add_frags_from
+1 rmnet_frag_deliver
+1 rmnet_ctl_if
+1 rmnet_ctl_get_stats
+1 rfkill_set_hw_state_reason
+1 rfkill_resume_polling
+1 rfkill_init_sw_state
+1 rfkill_blocked
+1 rfc1042_header
+1 regulatory_pre_cac_allowed
+1 regulator_proxy_consumer_sync_state
+1 register_xiaomi_input_dev
+1 register_touch_panel
+1 register_mtd_blktrans
+1 register_mi_llc_stats_get_ss_vote_info
+1 register_mi_dflt_lat_update_cb
+1 register_mi_dflt_bw_update_cb
+1 register_mi_cx_stats_get_ss_vote_info
+1 qti_smmu_proxy_register_callbacks
+1 qti_flash_led_set_param
+1 qti_flash_led_prepare
+1 qti_battery_charger_get_prop
+1 qseecom_start_app
+1 qseecom_shutdown_app
+1 qseecom_send_command
+1 qseecom_process_listener_from_smcinvoke
+1 qrtr_print_wakeup_reason
+1 qcom_va_md_enabled
+1 qcom_unregister_early_ssr_notifier
+1 qcom_sysmon_shutdown_acked
+1 qcom_sysmon_get_txn_id
+1 qcom_spss_set_fw_name
+1 qcom_smem_is_available
+1 qcom_smem_get_free_space
+1 qcom_smd_unregister_edge
+1 qcom_smd_register_edge
+1 qcom_skip_tlb_management
+1 qcom_scm_smmu_notify_secure_lut
+1 qcom_scm_request_encrypted_log
+1 qcom_scm_register_qsee_log_buf
+1 qcom_scm_query_encrypted_log_feature
+1 qcom_scm_pas_shutdown_retry
+1 qcom_scm_pas_metadata_release
+1 qcom_scm_mem_protect_video_var
+1 qcom_scm_mem_protect_sd_ctrl
+1 qcom_scm_mem_protect_region_id
+1 qcom_scm_kgsl_set_smmu_lpac_aperture
+1 qcom_scm_kgsl_set_smmu_aperture
+1 qcom_scm_kgsl_init_regs
+1 qcom_scm_kgsl_dcvs_tuning
+1 qcom_scm_io_reset
+1 qcom_scm_invoke_smc
+1 qcom_scm_invoke_callback_response
+1 qcom_scm_get_tz_log_feat_id
+1 qcom_scm_get_tz_feat_id_version
+1 qcom_scm_dcvs_update_v2
+1 qcom_scm_dcvs_update_ca_v2
+1 qcom_scm_dcvs_update
+1 qcom_scm_dcvs_reset
+1 qcom_scm_dcvs_init_v2
+1 qcom_scm_dcvs_init_ca_v2
+1 qcom_scm_dcvs_core_available
+1 qcom_scm_dcvs_ca_available
+1 qcom_scm_camera_update_camnoc_qos
+1 qcom_rproc_update_recovery_status
+1 qcom_remove_smd_subdev
+1 qcom_remove_glink_subdev
+1 qcom_q6v5_wait_for_start
+1 qcom_q6v5_unprepare
+1 qcom_q6v5_request_stop
+1 qcom_q6v5_register_ssr_subdev
+1 qcom_q6v5_prepare
+1 qcom_q6v5_panic
+1 qcom_q6v5_init
+1 qcom_q6v5_deinit
+1 qcom_pmu_read_all_local
+1 qcom_pmu_read
+1 qcom_pmu_idle_register
+1 qcom_pil_timeouts_disabled
+1 qcom_pil_info_store
+1 qcom_notify_early_ssr_clients
+1 qcom_msc_lookup
+1 qcom_mpam_set_platform_bw_monitor
+1 qcom_mpam_set_platform_bw_ctrl
+1 qcom_mpam_set_cache_partition
+1 qcom_mpam_get_platform_bw_ctrl
+1 qcom_mpam_get_cache_partition
+1 qcom_mpam_config_monitor
+1 qcom_minidump
+1 qcom_mdt_pas_init
+1 qcom_mdt_load_no_init
+1 qcom_is_dma_buf_file
+1 qcom_iommu_sid_switch
+1 qcom_iommu_set_secure_vmid
+1 qcom_iommu_set_fault_model
+1 qcom_iommu_iova_to_phys_hard
+1 qcom_iommu_get_fault_ids
+1 qcom_iommu_get_context_bank_nr
+1 qcom_iommu_get_asid_nr
+1 qcom_iommu_enable_s1_translation
+1 qcom_glink_smem_start
+1 qcom_glink_smem_early_ssr_notify
+1 qcom_glink_set_signals
+1 qcom_glink_rx_done_supported
+1 qcom_glink_rx_done
+1 qcom_glink_register_signals_cb
+1 qcom_glink_mem_entry_init
+1 qcom_glink_mem_entry_free
+1 qcom_glink_is_wakeup
+1 qcom_glink_get_signals
+1 qcom_glink_early_ssr_notify
+1 qcom_get_cpucp_id
+1 qcom_free_io_pgtable_ops
+1 qcom_destroy_ramdump_device
+1 qcom_dcvs_unregister_voter
+1 qcom_dcvs_get_ddr_child_node
+1 qcom_create_ramdump_device
+1 qcom_clk_get_voltage
+1 qcom_arm_lpae_unmap_pages
+1 qcom_arm_lpae_map_sg
+1 qcom_alloc_io_pgtable_ops
+1 qcom_add_smd_subdev
+1 qcom_add_glink_subdev
+1 qcom_adc5_prescaling_from_dt
+1 qcom_adc5_hw_scale
+1 qce_set_irqs
+1 qce_pm_table
+1 qce_manage_timeout
+1 qce_get_driver_stats
+1 qce_get_crypto_status
+1 qce_clear_driver_stats
+1 qce_aead_req
+1 pwrkey_irq_notifier_list
+1 provide_qseecom_kernel_fun_ops
+1 protocol_class_set_adapter_verified
+1 protocol_class_qc_set_volt_cmd
+1 protocol_class_qc_set_volt
+1 protocol_class_qc_register_ops
+1 protocol_class_pd_set_verify_process
+1 protocol_class_pd_set_pd_verifed
+1 protocol_class_pd_set_pd_active
+1 protocol_class_pd_set_gear_shift
+1 protocol_class_pd_set_cc_toggle
+1 protocol_class_pd_register_ops
+1 protocol_class_pd_get_zimi_cypress_flag
+1 protocol_class_pd_get_verify_process
+1 protocol_class_pd_get_vdm_cmd
+1 protocol_class_pd_get_usb_vendor_id
+1 protocol_class_pd_get_suspend_support_status
+1 protocol_class_pd_get_support_keep_pdo
+1 protocol_class_pd_get_power_role
+1 protocol_class_pd_get_pdos
+1 protocol_class_pd_get_pd_verifed
+1 protocol_class_pd_get_has_dp
+1 protocol_class_pd_get_data_role
+1 protocol_class_pd_get_current_state
+1 protocol_class_pd_get_cc_toggle
+1 protocol_class_pd_get_adapter_svid
+1 protocol_class_pd_get_adapter_id
+1 protocol_class_get_adapter_verified
+1 protocol_class_get_adapter_pwr_max_power
+1 protocol_class_get_adapter_pps_ptf
+1 platform_mpam_get_root_group
+1 platform_fg_ops_update_fw
+1 platform_fg_ops_set_verify_digest
+1 platform_fg_ops_set_temp
+1 platform_fg_ops_set_force_report_full
+1 platform_fg_ops_set_first_usage_date
+1 platform_fg_ops_set_fastcharge
+1 platform_fg_ops_set_fast_mode_times
+1 platform_fg_ops_set_dynamic_fv
+1 platform_fg_ops_set_cutoff_voltage
+1 platform_fg_ops_set_co
+1 platform_fg_ops_set_clear_count_data
+1 platform_fg_ops_set_authentic
+1 platform_fg_ops_qbg_send_chg_data
+1 platform_fg_ops_probe_ok
+1 platform_fg_ops_ota_update_check
+1 platform_fg_ops_get_vsiloss
+1 platform_fg_ops_get_verify_digest
+1 platform_fg_ops_get_ui_soh
+1 platform_fg_ops_get_temp_min
+1 platform_fg_ops_get_temp_max
+1 platform_fg_ops_get_soh
+1 platform_fg_ops_get_soa_alert_level
+1 platform_fg_ops_get_rsoc
+1 platform_fg_ops_get_rm
+1 platform_fg_ops_get_real_supplement_energy
+1 platform_fg_ops_get_pack_vendor
+1 platform_fg_ops_get_ota_update_flag
+1 platform_fg_ops_get_original_temp
+1 platform_fg_ops_get_manufacturing_date
+1 platform_fg_ops_get_isc_alert_level
+1 platform_fg_ops_get_iaver
+1 platform_fg_ops_get_full_design
+1 platform_fg_ops_get_first_usage_date
+1 platform_fg_ops_get_fg_vendor
+1 platform_fg_ops_get_fcc_default
+1 platform_fg_ops_get_fcc
+1 platform_fg_ops_get_fc
+1 platform_fg_ops_get_fastcharge
+1 platform_fg_ops_get_fast_mode_times
+1 platform_fg_ops_get_dod_count
+1 platform_fg_ops_get_cutoff_voltage
+1 platform_fg_ops_get_csd_flag
+1 platform_fg_ops_get_count_lowtemp
+1 platform_fg_ops_get_count_level3
+1 platform_fg_ops_get_count_level2
+1 platform_fg_ops_get_count_level1
+1 platform_fg_ops_get_cc_coulomb_integral
+1 platform_fg_ops_get_calibration_ffc_iterm
+1 platform_fg_ops_get_calibration_charge_energy
+1 platform_fg_ops_get_calc_rvalue
+1 platform_fg_ops_get_batt_sn
+1 platform_fg_ops_get_batt_qmax
+1 platform_fg_ops_get_batt_info
+1 platform_fg_ops_get_batt_abnormal_info
+1 platform_fg_ops_get_average_current
+1 platform_fg_ops_get_authentic
+1 platform_fg_ops_get_adapt_power
+1 platform_fg_ops_fl4p0_enable_check
+1 platform_fg_ic_ops_register
+1 platform_class_wireless_set_tx_fan_speed
+1 platform_class_wireless_set_phone_case_category
+1 platform_class_wireless_set_pen_place_err
+1 platform_class_wireless_set_parallel_charge
+1 platform_class_wireless_set_hboost_enable
+1 platform_class_wireless_set_fod_params
+1 platform_class_wireless_set_external_boost_enable
+1 platform_class_wireless_set_debug_fod_params
+1 platform_class_wireless_set_debug_fod
+1 platform_class_wireless_set_confirm_data
+1 platform_class_wireless_set_charge_type
+1 platform_class_wireless_set_adapter_voltage
+1 platform_class_wireless_send_tx_q_value
+1 platform_class_wireless_send_transparent_data
+1 platform_class_wireless_register_ops
+1 platform_class_wireless_receive_transparent_data
+1 platform_class_wireless_get_vout_setted
+1 platform_class_wireless_get_tx_vout
+1 platform_class_wireless_get_tx_uuid
+1 platform_class_wireless_get_tx_max_power
+1 platform_class_wireless_get_tx_iout
+1 platform_class_wireless_get_tx_err_code
+1 platform_class_wireless_get_tx_adapter_by_i2c
+1 platform_class_wireless_get_trx_vrect
+1 platform_class_wireless_get_trx_isense
+1 platform_class_wireless_get_rx_power_mode
+1 platform_class_wireless_get_rx_fastcharge_status
+1 platform_class_wireless_get_rx_err_code
+1 platform_class_wireless_get_rsv_eppmode_fail
+1 platform_class_wireless_get_reverse_chg_en
+1 platform_class_wireless_get_project_vendor
+1 platform_class_wireless_get_phone_case_category
+1 platform_class_wireless_get_pen_soc
+1 platform_class_wireless_get_pen_place_err
+1 platform_class_wireless_get_pen_mac
+1 platform_class_wireless_get_pen_hall_ppe_s
+1 platform_class_wireless_get_pen_hall_ppe_n
+1 platform_class_wireless_get_pen_hall4_s
+1 platform_class_wireless_get_pen_hall4
+1 platform_class_wireless_get_pen_hall3_s
+1 platform_class_wireless_get_pen_hall3
+1 platform_class_wireless_get_pen_full_flag
+1 platform_class_wireless_get_magnetic_case_flag
+1 platform_class_wireless_get_hall_gpio_status
+1 platform_class_wireless_get_fw_version_check
+1 platform_class_wireless_get_fw_upgrade_fail_info
+1 platform_class_wireless_get_debug_fod_type
+1 platform_class_wireless_get_auth_value
+1 platform_class_wireless_erase_fw
+1 platform_class_wireless_enable_vsys_ctrl
+1 platform_class_wireless_enable_reverse_chg
+1 platform_class_wireless_enable_rev_fod
+1 platform_class_wireless_download_fw_from_bin
+1 platform_class_wireless_download_fw
+1 platform_class_wireless_do_renego
+1 platform_class_wireless_check_firmware_state
+1 platform_class_loadsw_get_present
+1 platform_class_cp_set_reverse_chg_config
+1 platform_class_cp_set_revchg
+1 platform_class_cp_set_rcp
+1 platform_class_cp_set_qb
+1 platform_class_cp_set_manual_revchg_mode
+1 platform_class_cp_set_fsw
+1 platform_class_cp_set_default_fsw
+1 platform_class_cp_set_cp_reverse_mode
+1 platform_class_cp_set_busovp
+1 platform_class_cp_set_adjustadble_timeout
+1 platform_class_cp_register_ops
+1 platform_class_cp_get_tdie
+1 platform_class_cp_get_ovpgate_status
+1 platform_class_cp_get_int_stat
+1 platform_class_cp_get_fsw_step
+1 platform_class_cp_get_fsw
+1 platform_class_cp_enable_wpcgate
+1 platform_class_cp_enable_vbus_errorlo
+1 platform_class_cp_enable_vbus_errorhi
+1 platform_class_cp_enable_acdrv_manual
+1 platform_class_buckchg_ops_set_wls_vdd_flag
+1 platform_class_buckchg_ops_set_wls_input_curr_lmt
+1 platform_class_buckchg_ops_set_wls_hiz
+1 platform_class_buckchg_ops_set_usb_aicl_cont_thd
+1 platform_class_buckchg_ops_set_too_hot_limit
+1 platform_class_buckchg_ops_set_term_curr
+1 platform_class_buckchg_ops_set_rerun_aicl
+1 platform_class_buckchg_ops_set_qc_volt
+1 platform_class_buckchg_ops_set_opt_fws
+1 platform_class_buckchg_ops_set_lpd_uart_control
+1 platform_class_buckchg_ops_set_lpd_sbu1
+1 platform_class_buckchg_ops_set_lpd_control
+1 platform_class_buckchg_ops_set_input_volt_lmt
+1 platform_class_buckchg_ops_set_input_curr_lmt
+1 platform_class_buckchg_ops_set_ichg
+1 platform_class_buckchg_ops_set_hiz
+1 platform_class_buckchg_ops_set_eu_model
+1 platform_class_buckchg_ops_set_cp_vendor_id
+1 platform_class_buckchg_ops_set_buck_fsw
+1 platform_class_buckchg_ops_set_boost_voltage
+1 platform_class_buckchg_ops_set_aicl_enable
+1 platform_class_buckchg_ops_register
+1 platform_class_buckchg_ops_is_support_cid
+1 platform_class_buckchg_ops_is_init_ok
+1 platform_class_buckchg_ops_get_wls_curr
+1 platform_class_buckchg_ops_get_usb_aicl_cont_thd
+1 platform_class_buckchg_ops_get_pack_tbat
+1 platform_class_buckchg_ops_get_otg_gate_enable_status
+1 platform_class_buckchg_ops_get_lpd_uart_control
+1 platform_class_buckchg_ops_get_lpd_status
+1 platform_class_buckchg_ops_get_lpd_sbu2
+1 platform_class_buckchg_ops_get_lpd_sbu1
+1 platform_class_buckchg_ops_get_lpd_enable
+1 platform_class_buckchg_ops_get_lpd_dp
+1 platform_class_buckchg_ops_get_lpd_dm
+1 platform_class_buckchg_ops_get_lpd_control
+1 platform_class_buckchg_ops_get_lpd_cc2
+1 platform_class_buckchg_ops_get_lpd_cc1
+1 platform_class_buckchg_ops_get_input_curr_lmt
+1 platform_class_buckchg_ops_get_chg_type
+1 platform_class_buckchg_ops_get_aicl_status
+1 platform_class_buckchg_ops_adc_enable
+1 platform_bc12_class_ops_register
+1 perfmgr_notify_gpu_freq_fp
+1 perfmgr_get_gpu_hook
+1 pdr_restart_pd
+1 pcie_pdc_cfg_irq
+1 panel_event_notification_trigger
+1 of_slim_get_device
+1 of_register_swr_devices
+1 notify_raw_data_update
+1 netfs_extract_user_iter
+1 mtd_table_mutex
+1 mtd_device_unregister
+1 mtd_device_parse_register
+1 mtd_block_markbad
+1 mtd_block_isbad
+1 msm_qup_write
+1 msm_perf_events_update
+1 msm_pcie_set_target_link_speed
+1 msm_pcie_set_link_bandwidth
+1 msm_pcie_register_event
+1 msm_pcie_reg_dump
+1 msm_pcie_pm_control
+1 msm_pcie_fmd_enable
+1 msm_pcie_enumerate
+1 msm_pcie_deregister_event
+1 msm_hw_fence_update_txq_error
+1 msm_hw_fence_register_error_cb
+1 msm_ext_disp_select_audio_codec
+1 msm_ext_disp_register_intf
+1 msm_ext_disp_register_audio_codec
+1 msm_ext_disp_deregister_intf
+1 msm_ep_update_ops
+1 msm_ep_unconfig
+1 msm_ep_config
+1 msm_ep_clear_ops
+1 msm_dump_data_register_nominidump
+1 msm_dma_unmap_all_for_dev
+1 msm_cdc_supply_supports_retention_mode
+1 msm_cdc_check_supply_vote
+1 msm_audio_ion_crash_handler
+1 msm_audio_get_phy_addr
+1 msc_system_set_partition
+1 msc_system_mon_read_miss_info
+1 msc_system_mon_config
+1 msc_system_mon_alloc_info
+1 msc_system_get_partition
+1 mist_gflt_stop
+1 mist_gflt_start
+1 mist_ddr_vote_enable
+1 mi_soc_register_freq_adjhook
+1 mi_scsi_execute_cmd
+1 mi_gpu_flt_working
+1 mi_display_pwrkey_callback_set
+1 mi_dflt_update_memlat_fp_vote_hook
+1 mi_dflt_set_latency_vote_start
+1 mi_dflt_set_latency_enable
+1 mi_dflt_set_bwmon_sample_start
+1 mi_dflt_process_raw_ctrs_hook
+1 mi_dflt_get_latency_vote_start
+1 mi_dflt_get_latency_enable_from_user
+1 mi_dflt_get_latency_enable
+1 mi_dflt_get_bwmon_sample_start
+1 mi_dflt_get_bwmon_enable
+1 mi_dflt_calculate_mon_sampling_freq_hook
+1 mi_dflt_calculate_dflt_lantancy_hook
+1 mi_dflt_bwmon_update_cur_freq_hook
+1 mhi_unregister_controller
+1 mhi_unprepare_after_power_down
+1 mhi_sync_power_up
+1 mhi_set_m2_timeout_ms
+1 mhi_scan_rddm_cookie
+1 mhi_report_error
+1 mhi_register_controller
+1 mhi_queue_skb
+1 mhi_queue_buf
+1 mhi_prepare_for_transfer_autoqueue
+1 mhi_prepare_for_power_up
+1 mhi_power_down
+1 mhi_pm_suspend
+1 mhi_pm_resume_force
+1 mhi_pm_resume
+1 mhi_pm_fast_suspend
+1 mhi_pm_fast_resume
+1 mhi_host_notify_db_disable_trace
+1 mhi_get_soc_info
+1 mhi_get_free_desc_count
+1 mhi_get_exec_env
+1 mhi_free_controller
+1 mhi_force_reset
+1 mhi_force_rddm_mode
+1 mhi_dump_sfr
+1 mhi_download_rddm_image
+1 mhi_device_put
+1 mhi_device_ioctl
+1 mhi_device_get_sync_atomic
+1 mhi_device_get_sync
+1 mhi_device_get
+1 mhi_device_configure
+1 mhi_debug_reg_dump
+1 mhi_controller_set_bw_scale_cb
+1 mhi_controller_set_base
+1 mhi_controller_get_numeric_id
+1 mhi_controller_get_base
+1 mhi_alloc_controller
+1 mem_query_size_resp_msg_data_v01_ei
+1 mem_query_size_req_msg_data_v01_ei
+1 mem_object_to_dma_buf
+1 mem_free_generic_resp_msg_data_v01_ei
+1 mem_free_generic_req_msg_data_v01_ei
+1 mem_buf_dma_buf_set_destructor
+1 mem_buf_dma_buf_get_vmperm
+1 mem_buf_dma_buf_get_memparcel_hdl
+1 mem_buf_current_vmid
+1 mem_alloc_generic_resp_msg_data_v01_ei
+1 mem_alloc_generic_req_msg_data_v01_ei
+1 mca_wireless_rev_update_fw_version
+1 mca_wireless_rev_set_wired_chg_ok
+1 mca_wireless_rev_set_user_reverse_chg
+1 mca_wireless_rev_set_usb_plugin
+1 mca_wireless_rev_set_firmware_state
+1 mca_wireless_rev_get_user_reverse_chg
+1 mca_wireless_rev_get_reverse_chg_state
+1 mca_wireless_rev_get_rev_boost_default
+1 mca_wireless_rev_get_fw_update
+1 mca_wireless_rev_enable_reverse_charge
+1 mca_strategy_func_set_config
+1 mca_smartchg_set_scene
+1 mca_smartchg_set_batt_emerg_soc_limit
+1 mca_smartchg_get_limit_soc
+1 mca_set_wls_charger_thermal_remove
+1 mca_parse_dts_u8_count
+1 mca_parse_dts_u8
+1 mca_mod_delayed_work
+1 mca_is_override_vote_enabled
+1 mca_is_client_vote_enabled
+1 mca_get_wls_charger_thermal_remove
+1 mca_event_report_multiple_uevent
+1 mca_destroy_votable
+1 mca_adsp_glink_resister_ops
+1 lpd_is_charging_limit
+1 lpass_cdc_tx_mclk_enable
+1 lpass_cdc_tx_macro_mute_hs
+1 lpass_cdc_set_port_map
+1 lpass_cdc_rx_set_fir_capability
+1 lpass_cdc_register_wake_irq
+1 lpass_cdc_notify_wcd_rx_clk
+1 lpass_cdc_load_compander_coeff
+1 lpass_cdc_info_create_codec_entry
+1 is_qos_task
+1 is_mem_object
+1 ipclite_test_msg_send
+1 ipclite_register_test_client
+1 ipclite_register_client
+1 ipclite_recover
+1 ipclite_msg_send
+1 ipclite_hw_mutex_release
+1 ipclite_hw_mutex_acquire
+1 ipclite_global_atomic_inc
+1 ipclite_global_atomic_dec
+1 ipc_log_extract
+1 ipa_unregister_rmnet_ll_cb
+1 ipa_unregister_rmnet_ctl_cb
+1 ipa_rmnet_ll_xmit
+1 ipa_rmnet_ctl_xmit
+1 ipa_register_rmnet_ll_cb
+1 ipa_register_rmnet_ctl_cb
+1 ipa_ready_callback
+1 ipa3_wwan_platform_driver_register
+1 ipa3_wwan_cleanup
+1 ipa3_ctx
+1 init_si_mem_object_user
+1 ieee80211_s1g_channel_width
+1 ieee80211_radiotap_iterator_next
+1 ieee80211_radiotap_iterator_init
+1 ieee80211_operating_class_to_band
+1 ieee80211_mandatory_rates
+1 ieee80211_is_valid_amsdu
+1 ieee80211_ie_split_ric
+1 ieee80211_data_to_8023_exthdr
+1 ieee80211_channel_to_freq_khz
+1 ieee80211_chandef_to_operating_class
+1 ieee80211_bss_get_elem
+1 ieee80211_amsdu_to_8023s
+1 icnss_smmu_unmap
+1 icnss_register_driver_async_data_cb
+1 icnss_get_fw_lpass_shared_mem
+1 icnss_audio_smmu_unmap
+1 icnss_audio_smmu_map
+1 hdcp2_open_stream
+1 hdcp2_init
+1 hdcp2_force_encryption
+1 hdcp2_feature_supported
+1 hdcp2_deinit
+1 hdcp2_close_stream
+1 hdcp2_app_comm
+1 hdcp1_stop
+1 hdcp1_start
+1 hdcp1_set_enc
+1 hdcp1_ops_notify
+1 hdcp1_init
+1 hdcp1_feature_supported
+1 hdcp1_deinit
+1 has_system_slept
+1 has_subsystem_slept
+1 gsi_write_wdi3_channel_scratch2_reg
+1 gsi_write_evt_ring_scratch
+1 gsi_write_device_scratch
+1 gsi_write_channel_scratch3_reg
+1 gsi_write_channel_scratch2_reg
+1 gsi_write_channel_scratch
+1 gsi_wdi3_write_evt_ring_db
+1 gsi_update_mhi_channel_scratch
+1 gsi_update_almst_empty_thrshold
+1 gsi_unmap_base
+1 gsi_stop_channel
+1 gsi_status_enabled
+1 gsi_start_channel
+1 gsi_ring_evt_ring_db
+1 gsi_ring_evt_doorbell_polling_mode
+1 gsi_ring_ch_ring_db
+1 gsi_reset_evt_ring
+1 gsi_reset_channel
+1 gsi_register_device
+1 gsi_read_wdi3_channel_scratch2_reg
+1 gsi_read_event_ring_wp
+1 gsi_read_event_ring_bp
+1 gsi_read_channel_scratch
+1 gsi_read_chan_ring_wp
+1 gsi_read_chan_ring_rp
+1 gsi_read_chan_ring_bp
+1 gsi_queue_xfer
+1 gsi_query_msi_addr
+1 gsi_query_flow_control_state_ee
+1 gsi_query_evt_ring_db_addr
+1 gsi_query_device_msi_addr
+1 gsi_query_channel_info
+1 gsi_query_channel_db_addr
+1 gsi_poll_n_channel
+1 gsi_poll_channel
+1 gsi_pending_irq_type
+1 gsi_ntn3_client_stats_get
+1 gsi_map_virtual_ch_to_per_ep
+1 gsi_map_base
+1 gsi_is_teth_channel_empty
+1 gsi_is_channel_empty
+1 gsi_halt_channel_ee
+1 gsi_get_wp
+1 gsi_get_ring_len
+1 gsi_get_refetch_reg
+1 gsi_get_peripheral_ee
+1 gsi_get_outstanding_buffers
+1 gsi_get_inst_ram_offset_and_size
+1 gsi_get_evt_ring_rp
+1 gsi_get_evt_ring_re_size
+1 gsi_get_evt_ring_len
+1 gsi_get_drop_stats
+1 gsi_get_chan_stop_stm
+1 gsi_get_chan_state
+1 gsi_get_chan_prot_type
+1 gsi_get_chan_props_db_in_bytes
+1 gsi_get_chan_poll_mode
+1 gsi_flow_control_ee
+1 gsi_enable_fw
+1 gsi_enable_flow_control_ee
+1 gsi_deregister_device
+1 gsi_dealloc_evt_ring
+1 gsi_dealloc_channel
+1 gsi_ctx
+1 gsi_configure_regs
+1 gsi_config_channel_mode
+1 gsi_common_tx_tre_optimization
+1 gsi_common_tre_process
+1 gsi_common_prep_desc_and_submit
+1 gsi_common_fill_tre_buf
+1 gsi_alloc_evt_ring
+1 gsi_alloc_channel_ee
+1 gsi_alloc_channel
+1 gpu_load_calibration
+1 gpr_get_q6_state
+1 gpi_update_multi_desc_flag
+1 gpi_q2spi_terminate_all
+1 glink_native_pm_ops
+1 gh_rm_vm_irq_release_notify
+1 gh_rm_vm_irq_release
+1 gh_rm_vm_irq_reclaim
+1 gh_rm_vm_irq_lend_notify
+1 gh_rm_vm_irq_lend
+1 gh_rm_vm_irq_accept_notify
+1 gh_rm_vm_irq_accept
+1 gh_rm_vm_get_hyp_res
+1 gh_rm_virq_to_irq
+1 gh_rm_mem_accept
+1 gh_rm_irq_to_virq
+1 gh_rm_console_write
+1 gh_rm_console_open
+1 gh_rm_console_flush
+1 gh_rm_console_close
+1 gh_poll_vcpu_run
+1 gh_panic_notifier_unregister
+1 gh_panic_notifier_register
+1 gh_irq_wait_for_lend_v2
+1 gh_irq_release_notify
+1 gh_irq_release
+1 gh_irq_accept
+1 get_task_qos_lvl
+1 get_smem_battery_is_new_batt_sn
+1 get_smartpa_type
+1 get_raw_data_base
+1 get_perfmgr_devfreq
+1 get_log_count
+1 get_hw_build_adc
+1 get_bootprof_pointer
+1 get_async_proto_version
+1 geni_gsi_disconnect_doorbell_stop_ch
+1 geni_gsi_connect_doorbell
+1 geni_gsi_common_request_channel
+1 geni_gsi_ch_start
+1 freq_reg_info
+1 firmware_request_from_smcinvoke
+1 fastrpc_driver_unregister
+1 fastrpc_driver_register
+1 fastrpc_driver_invoke
+1 dwc3_msm_set_dp_mode
+1 dump_user_backtrace
+1 drm_dp_send_power_updown_phy
+1 drm_dp_remove_payload
+1 drm_dp_read_lttpr_common_caps
+1 drm_dp_mst_update_slots
+1 drm_dp_mst_topology_mgr_set_mst
+1 drm_dp_mst_topology_mgr_init
+1 drm_dp_mst_topology_mgr_destroy
+1 drm_dp_mst_put_port_malloc
+1 drm_dp_mst_hpd_irq_send_new_request
+1 drm_dp_mst_hpd_irq_handle_event
+1 drm_dp_mst_get_port_malloc
+1 drm_dp_mst_get_edid
+1 drm_dp_mst_detect_port
+1 drm_dp_mst_atomic_check
+1 drm_dp_lttpr_count
+1 drm_dp_link_train_clock_recovery_delay
+1 drm_dp_link_train_channel_eq_delay
+1 drm_dp_link_rate_to_bw_code
+1 drm_dp_get_adjust_request_voltage
+1 drm_dp_get_adjust_request_pre_emphasis
+1 drm_dp_dpcd_write
+1 drm_dp_dpcd_read_link_status
+1 drm_dp_dpcd_read
+1 drm_dp_clock_recovery_ok
+1 drm_dp_check_act_status
+1 drm_dp_channel_eq_ok
+1 drm_dp_calc_pbn_mode
+1 drm_dp_bw_code_to_link_rate
+1 drm_dp_aux_unregister
+1 drm_dp_aux_register
+1 drm_dp_atomic_release_time_slots
+1 drm_dp_atomic_find_time_slots
+1 drm_dp_add_payload_part2
+1 drm_dp_add_payload_part1
+1 drm_atomic_get_mst_payload_state
+1 dns_query
+1 digital_cdc_rsc_mgr_hw_vote_reset
+1 devm_regulator_proxy_consumer_register
+1 devm_regmap_qti_debugfs_unregister
+1 devm_reboot_mode_register
+1 devm_hwmon_device_register_with_groups
+1 detach_mpam_msc
+1 deregister_mtd_parser
+1 deregister_mtd_blktrans
+1 del_mtd_blktrans_dev
+1 current_log_level
+1 cs_dsp_write_data_word
+1 cs_dsp_stop
+1 cs_dsp_set_dspclk
+1 cs_dsp_run
+1 cs_dsp_remove_padding
+1 cs_dsp_remove
+1 cs_dsp_read_raw_data_block
+1 cs_dsp_read_data_word
+1 cs_dsp_power_up
+1 cs_dsp_power_down
+1 cs_dsp_mem_region_name
+1 cs_dsp_load_coeff
+1 cs_dsp_init_debugfs
+1 cs_dsp_halo_wdt_expire
+1 cs_dsp_halo_init
+1 cs_dsp_halo_bus_error
+1 cs_dsp_get_ctl
+1 cs_dsp_find_alg_region
+1 cs_dsp_coeff_write_ctrl
+1 cs_dsp_coeff_write_acked_control
+1 cs_dsp_coeff_read_ctrl
+1 cs_dsp_cleanup_debugfs
+1 cs_dsp_adsp2_init
+1 cs_dsp_adsp2_bus_error
+1 cs_dsp_adsp1_power_up
+1 cs_dsp_adsp1_power_down
+1 cs_dsp_adsp1_init
+1 crm_read_curr_perf_ol
+1 crm_dump_regs
+1 coresight_simple_show32
+1 coresight_set_cti_ops
+1 coresight_remove_sysfs_link
+1 coresight_remove_cti_ops
+1 coresight_qmi_remote_etm_disable
+1 coresight_qmi_etr_assign
+1 coresight_get_sink
+1 coresight_get_path
+1 coresight_find_output_type
+1 coresight_find_csdev_by_fwnode
+1 coresight_enable
+1 coresight_csr_set_byte_cntr
+1 coresight_barrier_pkt
+1 coresight_add_sysfs_link
+1 coresight_add_helper
+1 core_ctl_notifier_unregister
+1 core_ctl_notifier_register
+1 connector_antiburn_is_triggered
+1 cnss_utils_update_device_type
+1 cnss_utils_register_status_notifier
+1 cnss_utils_fmd_status
+1 cnss_plat_ipc_unregister
+1 cnss_plat_ipc_register
+1 cnss_plat_ipc_qmi_file_upload
+1 cnss_plat_ipc_qmi_file_download
+1 cnss_plat_ipc_qmi_daemon_config
+1 cmd_db_ready
+1 cmd_db_read_aux_data
+1 clk_branch2_mem_ops
+1 cifs_md4_update
+1 cifs_md4_init
+1 cifs_md4_final
+1 cifs_arc4_setkey
+1 cifs_arc4_crypt
+1 charger_partition_write_soc_limit
+1 charger_partition_write_remove_temp_limit
+1 charger_partition_write_ocd_count
+1 charger_partition_write_memory_test
+1 charger_partition_write_hcsd_count
+1 charger_partition_write_double85
+1 charger_partition_write_cuv_count
+1 charger_partition_write
+1 charger_partition_read_ocd_count
+1 charger_partition_read_hscd_count
+1 charger_partition_read_cuv_count
+1 charger_partition_read_batt_emerg_sn
+1 charger_partition_get_mishow
+1 charger_partition_dealloc
+1 charger_partition_alloc
+1 cfg80211_valid_disable_subchannel_bitmap
+1 cfg80211_tx_mlme_mgmt
+1 cfg80211_tx_mgmt_expired
+1 cfg80211_sta_opmode_change_notify
+1 cfg80211_sinfo_alloc_tid_stats
+1 cfg80211_shutdown_all_interfaces
+1 cfg80211_send_layer2_update
+1 cfg80211_sched_scan_stopped_locked
+1 cfg80211_rx_unexpected_4addr_frame
+1 cfg80211_rx_spurious_frame
+1 cfg80211_rx_mlme_mgmt
+1 cfg80211_rx_control_port
+1 cfg80211_rx_assoc_resp
+1 cfg80211_report_wowlan_wakeup
+1 cfg80211_report_obss_beacon_khz
+1 cfg80211_reg_can_beacon_relax
+1 cfg80211_reg_can_beacon
+1 cfg80211_ref_bss
+1 cfg80211_probe_status
+1 cfg80211_nan_match
+1 cfg80211_nan_func_terminated
+1 cfg80211_merge_profile
+1 cfg80211_links_removed
+1 cfg80211_iter_combinations
+1 cfg80211_is_element_inherited
+1 cfg80211_iftype_allowed
+1 cfg80211_ibss_joined
+1 cfg80211_get_p2p_attr
+1 cfg80211_get_iftype_ext_capa
+1 cfg80211_get_drvinfo
+1 cfg80211_free_nan_func
+1 cfg80211_find_elem_match
+1 cfg80211_defragment_element
+1 cfg80211_cqm_rssi_notify
+1 cfg80211_cqm_pktloss_notify
+1 cfg80211_cqm_beacon_loss_notify
+1 cfg80211_control_port_tx_status
+1 cfg80211_classify8021d
+1 cfg80211_check_station_change
+1 cfg80211_check_combinations
+1 cfg80211_chandef_valid
+1 cfg80211_chandef_usable
+1 cfg80211_chandef_dfs_required
+1 cfg80211_chandef_compatible
+1 cfg80211_cac_event
+1 cfg80211_bss_color_notify
+1 cfg80211_auth_timeout
+1 cfg80211_assoc_failure
+1 cfg80211_assoc_comeback
+1 cfg80211_any_usable_channels
+1 btpower_register_slimdev
+1 bridge_tunnel_header
+1 boottime_ok
+1 bootprof_lock
+1 boost_dcvs_freq
+1 audio_prm_set_vote_against_sleep
+1 audio_prm_set_lpi_logging_status
+1 audio_prm_set_lpass_hw_core_req
+1 audio_prm_set_cdc_earpa_duty_cycling_req
+1 audio_pdr_service_register
+1 audio_pdr_service_deregister
+1 attach_mpam_msc
+1 arc4_setkey
+1 arc4_crypt
+1 altmode_send_data
+1 altmode_register_notifier
+1 altmode_register_client
+1 altmode_deregister_notifier
+1 altmode_deregister_client
+1 add_mtd_blktrans_dev
+1 add_input_event_timeline_before_event_time
+1 adc_tm_scale_therm_voltage_100k_gen3
+1 adc_tm_absolute_rthr_gen3
+1 __tracepoint_rmnet_shs_wq_low
+1 __tracepoint_rmnet_shs_wq_high
+1 __tracepoint_rmnet_shs_low
+1 __tracepoint_rmnet_shs_high
+1 __tracepoint_rmnet_shs_err
+1 __tracepoint_rmnet_freq_reset
+1 __tracepoint_rmnet_freq_boost
+1 __tracepoint_print_icmp_rx
+1 __tracepoint_memlat_dev_update
+1 __tracepoint_memlat_dev_meas
+1 __tracepoint_bw_hwmon_update
+1 __tracepoint_bw_hwmon_meas
+1 __tracepoint_bw_hwmon_debug
+1 __tracepoint_android_vh_f2fs_iostat_update
+1 __tracepoint_android_vh_f2fs_iostat_submit
+1 __tracepoint_android_vh_erofs_iostat_update
+1 __tracepoint_android_vh_erofs_iostat_submit
+1 __traceiter_rmnet_shs_wq_low
+1 __traceiter_rmnet_shs_wq_high
+1 __traceiter_rmnet_shs_low
+1 __traceiter_rmnet_shs_high
+1 __traceiter_rmnet_shs_err
+1 __traceiter_rmnet_freq_reset
+1 __traceiter_rmnet_freq_boost
+1 __traceiter_print_icmp_rx
+1 __traceiter_memlat_dev_update
+1 __traceiter_memlat_dev_meas
+1 __traceiter_bw_hwmon_update
+1 __traceiter_bw_hwmon_meas
+1 __traceiter_bw_hwmon_debug
+1 __slim_driver_register
+1 __register_mtd_parser
+1 __put_mtd_device
+1 __mtd_next_device
+1 __get_mtd_device
+1 __cfg80211_radar_event
+1 NlsUniUpperTable
+1 NlsUniUpperRange
+
+=== the full missing list ===
+NlsUniUpperRange
+NlsUniUpperTable
+__cfg80211_alloc_event_skb
+__cfg80211_alloc_reply_skb
+__cfg80211_get_bss
+__cfg80211_radar_event
+__cfg80211_send_event_skb
+__devm_regmap_init_swr
+__get_mtd_device
+__gpr_driver_register
+__icnss_register_driver
+__mca_log_debug
+__mca_log_err
+__mca_log_info
+__mhi_driver_register
+__mtd_next_device
+__put_mtd_device
+__register_mtd_parser
+__slim_driver_register
+__traceiter_bw_hwmon_debug
+__traceiter_bw_hwmon_meas
+__traceiter_bw_hwmon_update
+__traceiter_memlat_dev_meas
+__traceiter_memlat_dev_update
+__traceiter_print_icmp_rx
+__traceiter_rmnet_freq_boost
+__traceiter_rmnet_freq_reset
+__traceiter_rmnet_shs_err
+__traceiter_rmnet_shs_high
+__traceiter_rmnet_shs_low
+__traceiter_rmnet_shs_wq_high
+__traceiter_rmnet_shs_wq_low
+__traceiter_rproc_qcom_event
+__tracepoint_android_vh_erofs_iostat_submit
+__tracepoint_android_vh_erofs_iostat_update
+__tracepoint_android_vh_f2fs_iostat_submit
+__tracepoint_android_vh_f2fs_iostat_update
+__tracepoint_bw_hwmon_debug
+__tracepoint_bw_hwmon_meas
+__tracepoint_bw_hwmon_update
+__tracepoint_memlat_dev_meas
+__tracepoint_memlat_dev_update
+__tracepoint_print_icmp_rx
+__tracepoint_rmnet_freq_boost
+__tracepoint_rmnet_freq_reset
+__tracepoint_rmnet_shs_err
+__tracepoint_rmnet_shs_high
+__tracepoint_rmnet_shs_low
+__tracepoint_rmnet_shs_wq_high
+__tracepoint_rmnet_shs_wq_low
+__tracepoint_rproc_qcom_event
+adc_tm_absolute_rthr_gen3
+adc_tm_scale_therm_voltage_100k_gen3
+add_input_event_timeline_before_event_time
+add_mtd_blktrans_dev
+altmode_deregister_client
+altmode_deregister_notifier
+altmode_register_client
+altmode_register_notifier
+altmode_send_data
+arc4_crypt
+arc4_setkey
+attach_mpam_msc
+audio_notifier_deregister
+audio_notifier_probe_status
+audio_notifier_register
+audio_pdr_service_deregister
+audio_pdr_service_register
+audio_prm_set_cdc_earpa_duty_cycling_req
+audio_prm_set_lpass_clk_cfg
+audio_prm_set_lpass_hw_core_req
+audio_prm_set_lpi_logging_status
+audio_prm_set_vote_against_sleep
+boost_dcvs_freq
+bootprof_lock
+boottime_ok
+bridge_tunnel_header
+btfmcodec_register_hw_ep
+btfmcodec_unregister_hw_ep
+btpower_get_chipset_version
+btpower_register_slimdev
+cdev_tevent_add_int
+cdev_tevent_add_str
+cdev_tevent_alloc
+cdev_tevent_destroy
+cdev_tevent_write
+cfg80211_any_usable_channels
+cfg80211_assoc_comeback
+cfg80211_assoc_failure
+cfg80211_auth_timeout
+cfg80211_bss_color_notify
+cfg80211_cac_event
+cfg80211_calculate_bitrate
+cfg80211_ch_switch_notify
+cfg80211_ch_switch_started_notify
+cfg80211_chandef_compatible
+cfg80211_chandef_create
+cfg80211_chandef_dfs_required
+cfg80211_chandef_usable
+cfg80211_chandef_valid
+cfg80211_check_combinations
+cfg80211_check_station_change
+cfg80211_classify8021d
+cfg80211_connect_done
+cfg80211_control_port_tx_status
+cfg80211_cqm_beacon_loss_notify
+cfg80211_cqm_pktloss_notify
+cfg80211_cqm_rssi_notify
+cfg80211_defragment_element
+cfg80211_del_sta_sinfo
+cfg80211_disconnected
+cfg80211_external_auth_request
+cfg80211_find_elem_match
+cfg80211_free_nan_func
+cfg80211_get_drvinfo
+cfg80211_get_iftype_ext_capa
+cfg80211_get_p2p_attr
+cfg80211_gtk_rekey_notify
+cfg80211_ibss_joined
+cfg80211_iftype_allowed
+cfg80211_inform_bss_frame_data
+cfg80211_is_element_inherited
+cfg80211_iter_combinations
+cfg80211_links_removed
+cfg80211_merge_profile
+cfg80211_mgmt_tx_status_ext
+cfg80211_michael_mic_failure
+cfg80211_nan_func_terminated
+cfg80211_nan_match
+cfg80211_new_sta
+cfg80211_pmksa_candidate_notify
+cfg80211_probe_status
+cfg80211_put_bss
+cfg80211_ready_on_channel
+cfg80211_ref_bss
+cfg80211_reg_can_beacon
+cfg80211_reg_can_beacon_relax
+cfg80211_register_netdevice
+cfg80211_remain_on_channel_expired
+cfg80211_report_obss_beacon_khz
+cfg80211_report_wowlan_wakeup
+cfg80211_roamed
+cfg80211_rx_assoc_resp
+cfg80211_rx_control_port
+cfg80211_rx_mgmt_ext
+cfg80211_rx_mlme_mgmt
+cfg80211_rx_spurious_frame
+cfg80211_rx_unexpected_4addr_frame
+cfg80211_rx_unprot_mlme_mgmt
+cfg80211_scan_done
+cfg80211_sched_scan_results
+cfg80211_sched_scan_stopped_locked
+cfg80211_send_layer2_update
+cfg80211_shutdown_all_interfaces
+cfg80211_sinfo_alloc_tid_stats
+cfg80211_sta_opmode_change_notify
+cfg80211_stop_iface
+cfg80211_tdls_oper_request
+cfg80211_tx_mgmt_expired
+cfg80211_tx_mlme_mgmt
+cfg80211_unlink_bss
+cfg80211_unregister_wdev
+cfg80211_update_owe_info_event
+cfg80211_valid_disable_subchannel_bitmap
+cfg80211_vendor_cmd_get_sender
+cfg80211_vendor_cmd_reply
+charger_partition_alloc
+charger_partition_dealloc
+charger_partition_get_eu_model
+charger_partition_get_mishow
+charger_partition_read_batt_emerg_sn
+charger_partition_read_batt_safe_ilim
+charger_partition_read_batt_safe_vlim
+charger_partition_read_cuv_count
+charger_partition_read_hscd_count
+charger_partition_read_ocd_count
+charger_partition_write
+charger_partition_write_batt_emerg_sn
+charger_partition_write_batt_safe_ilim
+charger_partition_write_batt_safe_vlim
+charger_partition_write_cuv_count
+charger_partition_write_double85
+charger_partition_write_hcsd_count
+charger_partition_write_memory_test
+charger_partition_write_ocd_count
+charger_partition_write_remove_temp_limit
+charger_partition_write_soc_limit
+check_smartpa_type
+cifs_arc4_crypt
+cifs_arc4_setkey
+cifs_md4_final
+cifs_md4_init
+cifs_md4_update
+cld80211_get_genl_family
+clk_alpha_pll_lucid_evo_ops
+clk_alpha_pll_regs
+clk_branch2_mem_ops
+clk_branch2_ops
+clk_debug_measure_register
+clk_debug_mux_ops
+clk_dummy_ops
+clk_lucid_evo_pll_configure
+clk_rcg2_ops
+clk_regmap_div_ro_ops
+cmd_db_read_addr
+cmd_db_read_aux_data
+cmd_db_ready
+cnss_athdiag_read
+cnss_athdiag_write
+cnss_audio_is_direct_link_supported
+cnss_audio_smmu_map
+cnss_audio_smmu_unmap
+cnss_auto_resume
+cnss_auto_suspend
+cnss_deinitialize_prealloc_pool
+cnss_device_crashed
+cnss_force_collect_rddm
+cnss_force_fw_assert
+cnss_get_audio_shared_iommu_group_cap
+cnss_get_curr_therm_cdev_state
+cnss_get_direct_link_sid
+cnss_get_fw_cap
+cnss_get_fw_files_for_target
+cnss_get_fw_lpass_shared_mem
+cnss_get_msi_address
+cnss_get_msi_irq
+cnss_get_pci_slot
+cnss_get_platform_cap
+cnss_get_soc_info
+cnss_get_user_msi_assignment
+cnss_get_virt_ramdump_mem
+cnss_get_wifi_kobj
+cnss_idle_restart
+cnss_idle_shutdown
+cnss_initialize_prealloc_pool
+cnss_ipa_wlan_shared_smmu_supported
+cnss_pci_allow_l1
+cnss_pci_force_wake_release
+cnss_pci_force_wake_request
+cnss_pci_force_wake_request_sync
+cnss_pci_is_device_awake
+cnss_pci_is_device_down
+cnss_pci_is_drv_connected
+cnss_pci_link_down
+cnss_pci_lock_reg_window
+cnss_pci_prevent_l1
+cnss_pci_unlock_reg_window
+cnss_plat_ipc_qmi_daemon_config
+cnss_plat_ipc_qmi_file_download
+cnss_plat_ipc_qmi_file_upload
+cnss_plat_ipc_register
+cnss_plat_ipc_unregister
+cnss_qmi_send
+cnss_qmi_send_get
+cnss_qmi_send_put
+cnss_register_driver_async_data_cb
+cnss_remove_pm_qos
+cnss_request_bus_bandwidth
+cnss_request_pm_qos
+cnss_reset_time_sync_period
+cnss_schedule_recovery
+cnss_self_recovery
+cnss_set_fw_log_mode
+cnss_set_pcie_gen_speed
+cnss_set_wfc_mode
+cnss_smmu_get_domain
+cnss_smmu_map
+cnss_smmu_unmap
+cnss_thermal_cdev_register
+cnss_thermal_cdev_unregister
+cnss_update_time_sync_period
+cnss_utils_fmd_status
+cnss_utils_get_wlan_derived_mac_address
+cnss_utils_get_wlan_mac_address
+cnss_utils_get_wlan_unsafe_channel
+cnss_utils_increment_driver_load_cnt
+cnss_utils_register_status_notifier
+cnss_utils_set_wlan_unsafe_channel
+cnss_utils_smem_mailbox_write
+cnss_utils_update_device_type
+cnss_utils_wlan_get_dfs_nol
+cnss_utils_wlan_set_dfs_nol
+cnss_wlan_disable
+cnss_wlan_enable
+cnss_wlan_hw_enable
+cnss_wlan_pm_control
+cnss_wlan_register_driver
+cnss_wlan_unregister_driver
+connector_antiburn_is_triggered
+contig_page_data
+core_ctl_notifier_register
+core_ctl_notifier_unregister
+coresight_add_helper
+coresight_add_sysfs_link
+coresight_alloc_device_name
+coresight_barrier_pkt
+coresight_claim_device
+coresight_claim_device_unlocked
+coresight_csr_get
+coresight_csr_set_byte_cntr
+coresight_csr_set_etr_atid
+coresight_disable
+coresight_disclaim_device
+coresight_disclaim_device_unlocked
+coresight_enable
+coresight_find_csdev_by_fwnode
+coresight_find_output_type
+coresight_get_path
+coresight_get_platform_data
+coresight_get_sink
+coresight_qmi_assign_atid
+coresight_qmi_etr_assign
+coresight_qmi_remote_etm_disable
+coresight_qmi_remote_etm_enable
+coresight_register
+coresight_remove_cti_ops
+coresight_remove_sysfs_link
+coresight_set_cti_ops
+coresight_simple_show32
+coresight_timeout
+coresight_trace_id_free_reserved_id
+coresight_trace_id_get_system_id
+coresight_trace_id_put_system_id
+coresight_trace_id_reserve_id
+coresight_unregister
+cpu_logical_to_phys
+crm_dump_regs
+crm_get_device
+crm_read_curr_perf_ol
+crm_write_perf_ol
+crm_write_pwr_states
+cs_dsp_adsp1_init
+cs_dsp_adsp1_power_down
+cs_dsp_adsp1_power_up
+cs_dsp_adsp2_bus_error
+cs_dsp_adsp2_init
+cs_dsp_cleanup_debugfs
+cs_dsp_coeff_read_ctrl
+cs_dsp_coeff_write_acked_control
+cs_dsp_coeff_write_ctrl
+cs_dsp_find_alg_region
+cs_dsp_get_ctl
+cs_dsp_halo_bus_error
+cs_dsp_halo_init
+cs_dsp_halo_wdt_expire
+cs_dsp_init_debugfs
+cs_dsp_load_coeff
+cs_dsp_mem_region_name
+cs_dsp_power_down
+cs_dsp_power_up
+cs_dsp_read_data_word
+cs_dsp_read_raw_data_block
+cs_dsp_remove
+cs_dsp_remove_padding
+cs_dsp_run
+cs_dsp_set_dspclk
+cs_dsp_stop
+cs_dsp_write_data_word
+current_log_level
+del_mtd_blktrans_dev
+deregister_cld_cmd_cb
+deregister_mtd_blktrans
+deregister_mtd_parser
+detach_mpam_msc
+devm_clk_register_debug_mux
+devm_hwmon_device_register_with_groups
+devm_reboot_mode_register
+devm_regmap_qti_debugfs_register
+devm_regmap_qti_debugfs_unregister
+devm_regulator_debug_register
+devm_regulator_proxy_consumer_register
+devm_usb_get_repeater_by_phandle
+digital_cdc_rsc_mgr_hw_vote_disable
+digital_cdc_rsc_mgr_hw_vote_enable
+digital_cdc_rsc_mgr_hw_vote_reset
+dms_get_mac_address_req_msg_v01_ei
+dms_get_mac_address_resp_msg_v01_ei
+dns_query
+drm_atomic_get_mst_payload_state
+drm_dp_add_payload_part1
+drm_dp_add_payload_part2
+drm_dp_atomic_find_time_slots
+drm_dp_atomic_release_time_slots
+drm_dp_aux_register
+drm_dp_aux_unregister
+drm_dp_bw_code_to_link_rate
+drm_dp_calc_pbn_mode
+drm_dp_channel_eq_ok
+drm_dp_check_act_status
+drm_dp_clock_recovery_ok
+drm_dp_dpcd_read
+drm_dp_dpcd_read_link_status
+drm_dp_dpcd_write
+drm_dp_get_adjust_request_pre_emphasis
+drm_dp_get_adjust_request_voltage
+drm_dp_link_rate_to_bw_code
+drm_dp_link_train_channel_eq_delay
+drm_dp_link_train_clock_recovery_delay
+drm_dp_lttpr_count
+drm_dp_mst_atomic_check
+drm_dp_mst_detect_port
+drm_dp_mst_get_edid
+drm_dp_mst_get_port_malloc
+drm_dp_mst_hpd_irq_handle_event
+drm_dp_mst_hpd_irq_send_new_request
+drm_dp_mst_put_port_malloc
+drm_dp_mst_topology_mgr_destroy
+drm_dp_mst_topology_mgr_init
+drm_dp_mst_topology_mgr_set_mst
+drm_dp_mst_update_slots
+drm_dp_read_lttpr_common_caps
+drm_dp_remove_payload
+drm_dp_send_power_updown_phy
+dump_enabled
+dump_user_backtrace
+dwc3_msm_set_dp_mode
+fastrpc_driver_invoke
+fastrpc_driver_register
+fastrpc_driver_unregister
+firmware_request_from_smcinvoke
+freq_reg_info
+fsa4480_reg_notifier
+fsa4480_switch_event
+fsa4480_unreg_notifier
+geni_gsi_ch_start
+geni_gsi_common_request_channel
+geni_gsi_connect_doorbell
+geni_gsi_disconnect_doorbell_stop_ch
+get_async_proto_version
+get_bootprof_pointer
+get_client_env_object
+get_global_partition_info
+get_hw_build_adc
+get_hw_country_version
+get_hw_id_value
+get_hw_project_adc
+get_hw_version_build
+get_hw_version_major
+get_hw_version_minor
+get_hw_version_platform
+get_log_count
+get_matching_swr_slave_device
+get_perfmgr_devfreq
+get_qcom_scmi_device
+get_raw_data_base
+get_si_object
+get_smartpa_type
+get_smem_battery_info
+get_smem_battery_is_new_batt_sn
+get_task_qos_lvl
+gh_dbl_read_and_clean
+gh_dbl_rx_register
+gh_dbl_rx_unregister
+gh_dbl_send
+gh_dbl_tx_register
+gh_dbl_tx_unregister
+gh_irq_accept
+gh_irq_lend_notify
+gh_irq_lend_v2
+gh_irq_reclaim
+gh_irq_release
+gh_irq_release_notify
+gh_irq_wait_for_lend_v2
+gh_mem_notifier_register
+gh_mem_notifier_unregister
+gh_msgq_recv
+gh_msgq_register
+gh_msgq_send
+gh_msgq_unregister
+gh_panic_notifier_register
+gh_panic_notifier_unregister
+gh_poll_vcpu_run
+gh_register_vm_notifier
+gh_rm_console_close
+gh_rm_console_flush
+gh_rm_console_open
+gh_rm_console_write
+gh_rm_get_vm_name
+gh_rm_irq_to_virq
+gh_rm_mem_accept
+gh_rm_mem_notify
+gh_rm_mem_release
+gh_rm_register_notifier
+gh_rm_unregister_notifier
+gh_rm_virq_to_irq
+gh_rm_vm_get_hyp_res
+gh_rm_vm_irq_accept
+gh_rm_vm_irq_accept_notify
+gh_rm_vm_irq_lend
+gh_rm_vm_irq_lend_notify
+gh_rm_vm_irq_reclaim
+gh_rm_vm_irq_release
+gh_rm_vm_irq_release_notify
+gh_unregister_vm_notifier
+ghd_rm_get_vmid
+ghd_rm_mem_lend
+ghd_rm_mem_reclaim
+ghd_rm_mem_share
+glink_native_pm_ops
+gpi_dump_for_geni
+gpi_q2spi_terminate_all
+gpi_update_multi_desc_flag
+gpr_driver_unregister
+gpr_get_q6_state
+gpr_send_pkt
+gpu_load_calibration
+gsi_alloc_channel
+gsi_alloc_channel_ee
+gsi_alloc_evt_ring
+gsi_common_fill_tre_buf
+gsi_common_prep_desc_and_submit
+gsi_common_tre_process
+gsi_common_tx_tre_optimization
+gsi_config_channel_mode
+gsi_configure_regs
+gsi_ctx
+gsi_dealloc_channel
+gsi_dealloc_evt_ring
+gsi_deregister_device
+gsi_enable_flow_control_ee
+gsi_enable_fw
+gsi_flow_control_ee
+gsi_get_chan_poll_mode
+gsi_get_chan_props_db_in_bytes
+gsi_get_chan_prot_type
+gsi_get_chan_state
+gsi_get_chan_stop_stm
+gsi_get_drop_stats
+gsi_get_evt_ring_len
+gsi_get_evt_ring_re_size
+gsi_get_evt_ring_rp
+gsi_get_inst_ram_offset_and_size
+gsi_get_outstanding_buffers
+gsi_get_peripheral_ee
+gsi_get_refetch_reg
+gsi_get_ring_len
+gsi_get_wp
+gsi_halt_channel_ee
+gsi_is_channel_empty
+gsi_is_teth_channel_empty
+gsi_map_base
+gsi_map_virtual_ch_to_per_ep
+gsi_ntn3_client_stats_get
+gsi_pending_irq_type
+gsi_poll_channel
+gsi_poll_n_channel
+gsi_query_channel_db_addr
+gsi_query_channel_info
+gsi_query_device_msi_addr
+gsi_query_evt_ring_db_addr
+gsi_query_flow_control_state_ee
+gsi_query_msi_addr
+gsi_queue_xfer
+gsi_read_chan_ring_bp
+gsi_read_chan_ring_rp
+gsi_read_chan_ring_wp
+gsi_read_channel_scratch
+gsi_read_event_ring_bp
+gsi_read_event_ring_wp
+gsi_read_wdi3_channel_scratch2_reg
+gsi_register_device
+gsi_reset_channel
+gsi_reset_evt_ring
+gsi_ring_ch_ring_db
+gsi_ring_evt_doorbell_polling_mode
+gsi_ring_evt_ring_db
+gsi_start_channel
+gsi_status_enabled
+gsi_stop_channel
+gsi_unmap_base
+gsi_update_almst_empty_thrshold
+gsi_update_mhi_channel_scratch
+gsi_wdi3_write_evt_ring_db
+gsi_write_channel_scratch
+gsi_write_channel_scratch2_reg
+gsi_write_channel_scratch3_reg
+gsi_write_device_scratch
+gsi_write_evt_ring_scratch
+gsi_write_wdi3_channel_scratch2_reg
+has_subsystem_slept
+has_system_slept
+hdcp1_deinit
+hdcp1_feature_supported
+hdcp1_init
+hdcp1_ops_notify
+hdcp1_set_enc
+hdcp1_start
+hdcp1_stop
+hdcp2_app_comm
+hdcp2_close_stream
+hdcp2_deinit
+hdcp2_feature_supported
+hdcp2_force_encryption
+hdcp2_init
+hdcp2_open_stream
+hyp_assign_table
+icnss_allow_l1
+icnss_athdiag_read
+icnss_athdiag_write
+icnss_audio_is_direct_link_supported
+icnss_audio_smmu_map
+icnss_audio_smmu_unmap
+icnss_exit_power_save
+icnss_force_wake_release
+icnss_force_wake_request
+icnss_get_audio_shared_iommu_group_cap
+icnss_get_curr_therm_cdev_state
+icnss_get_direct_link_sid
+icnss_get_fw_direct_link_cap
+icnss_get_fw_lpass_shared_mem
+icnss_get_mhi_state
+icnss_get_msi_address
+icnss_get_msi_irq
+icnss_get_soc_info
+icnss_get_user_msi_assignment
+icnss_idle_restart
+icnss_idle_shutdown
+icnss_is_device_awake
+icnss_is_fw_down
+icnss_is_pci_ep_awake
+icnss_power_off
+icnss_power_on
+icnss_prevent_l1
+icnss_qmi_send
+icnss_register_driver_async_data_cb
+icnss_request_bus_bandwidth
+icnss_set_fw_log_mode
+icnss_smmu_get_domain
+icnss_smmu_map
+icnss_smmu_unmap
+icnss_thermal_cdev_register
+icnss_thermal_cdev_unregister
+icnss_trigger_recovery
+icnss_unregister_driver
+icnss_wlan_disable
+icnss_wlan_enable
+ieee80211_amsdu_to_8023s
+ieee80211_bss_get_elem
+ieee80211_chandef_to_operating_class
+ieee80211_channel_to_freq_khz
+ieee80211_data_to_8023_exthdr
+ieee80211_freq_khz_to_channel
+ieee80211_get_channel_khz
+ieee80211_hdrlen
+ieee80211_ie_split_ric
+ieee80211_is_valid_amsdu
+ieee80211_mandatory_rates
+ieee80211_operating_class_to_band
+ieee80211_radiotap_iterator_init
+ieee80211_radiotap_iterator_next
+ieee80211_s1g_channel_width
+ims_private_service_subscribe_ind_req_msg_v01_ei
+ims_private_service_subscribe_ind_rsp_msg_v01_ei
+ims_private_service_wfc_call_status_ind_msg_v01_ei
+ims_private_service_wfc_call_twt_config_req_msg_v01_ei
+ims_private_service_wfc_call_twt_config_rsp_msg_v01_ei
+init_si_mem_object_user
+init_si_object_user
+ipa3_ctx
+ipa3_wwan_cleanup
+ipa3_wwan_platform_driver_register
+ipa_free_skb
+ipa_get_lan_rx_napi
+ipa_get_smmu_params
+ipa_get_wdi_stats
+ipa_is_ready
+ipa_ready_callback
+ipa_register_ipa_ready_cb
+ipa_register_rmnet_ctl_cb
+ipa_register_rmnet_ll_cb
+ipa_rmnet_ctl_xmit
+ipa_rmnet_ll_xmit
+ipa_send_msg
+ipa_setup_sys_pipe
+ipa_unregister_rmnet_ctl_cb
+ipa_unregister_rmnet_ll_cb
+ipa_wdi_cleanup_per_inst
+ipa_wdi_conn_pipes_per_inst
+ipa_wdi_create_smmu_mapping_per_inst
+ipa_wdi_dereg_intf_per_inst
+ipa_wdi_disable_pipes_per_inst
+ipa_wdi_disconn_pipes_per_inst
+ipa_wdi_enable_pipes_per_inst
+ipa_wdi_get_capabilities
+ipa_wdi_init_per_inst
+ipa_wdi_opt_dpath_disable_clk_per_inst
+ipa_wdi_opt_dpath_enable_clk_per_inst
+ipa_wdi_opt_dpath_notify_ctrl_flt_rem_per_inst
+ipa_wdi_opt_dpath_notify_flt_rlsd_per_inst
+ipa_wdi_opt_dpath_notify_flt_rsvd_per_inst
+ipa_wdi_opt_dpath_register_flt_cb_per_inst
+ipa_wdi_opt_dpath_register_flt_cb_per_inst_v2
+ipa_wdi_reg_intf_per_inst
+ipa_wdi_release_smmu_mapping_per_inst
+ipa_wdi_set_perf_profile_per_inst
+ipc_log_context_create
+ipc_log_context_destroy
+ipc_log_extract
+ipc_log_string
+ipclite_global_atomic_dec
+ipclite_global_atomic_inc
+ipclite_global_test_and_clear_bit
+ipclite_global_test_and_set_bit
+ipclite_hw_mutex_acquire
+ipclite_hw_mutex_release
+ipclite_msg_send
+ipclite_recover
+ipclite_register_client
+ipclite_register_test_client
+ipclite_test_msg_send
+is_mem_object
+is_qos_task
+kern_qi_set_qos
+llcc_configure_staling_mode
+llcc_get_slice_id
+llcc_get_slice_size
+llcc_notif_staling_inc_counter
+llcc_slice_activate
+llcc_slice_deactivate
+llcc_slice_getd
+llcc_slice_putd
+lpass_cdc_check_core_votes
+lpass_cdc_clear_amic_tx_hold
+lpass_cdc_clk_rsc_fs_gen_request
+lpass_cdc_clk_rsc_request_clock
+lpass_cdc_dmic_clk_enable
+lpass_cdc_get_device_ptr
+lpass_cdc_get_version
+lpass_cdc_info_create_codec_entry
+lpass_cdc_is_va_macro_registered
+lpass_cdc_load_compander_coeff
+lpass_cdc_notify_wcd_rx_clk
+lpass_cdc_register_macro
+lpass_cdc_register_wake_irq
+lpass_cdc_rsc_clk_reset
+lpass_cdc_runtime_resume
+lpass_cdc_runtime_suspend
+lpass_cdc_rx_set_fir_capability
+lpass_cdc_set_port_map
+lpass_cdc_tx_macro_mute_hs
+lpass_cdc_tx_mclk_enable
+lpass_cdc_unregister_macro
+lpass_cdc_update_compander_setting
+lpass_cdc_wsa_pa_on
+lpd_is_charging_limit
+map_debug_bases
+mca_adsp_glink_read_prop
+mca_adsp_glink_resister_ops
+mca_adsp_glink_write_prop
+mca_charge_if_ops_register
+mca_charge_mievent_report
+mca_charge_mievent_set_state
+mca_create_votable
+mca_debugfs_create_group
+mca_destroy_votable
+mca_event_block_notify
+mca_event_block_notify_register
+mca_event_block_notify_unregister
+mca_event_report_multiple_uevent
+mca_event_report_uevent
+mca_find_votable
+mca_get_client_vote
+mca_get_effective_client
+mca_get_effective_result
+mca_get_hwid_info
+mca_get_wls_charger_thermal_remove
+mca_is_client_vote_enabled
+mca_is_override_vote_enabled
+mca_is_warsaw_p2_before
+mca_log_charge_log_register
+mca_log_get_charge_boot_mode
+mca_mod_delayed_work
+mca_parse_dts_count_strings
+mca_parse_dts_string
+mca_parse_dts_string_array
+mca_parse_dts_string_index
+mca_parse_dts_u32
+mca_parse_dts_u32_array
+mca_parse_dts_u32_count
+mca_parse_dts_u8
+mca_parse_dts_u8_array
+mca_parse_dts_u8_count
+mca_queue_delayed_work
+mca_rerun_election
+mca_set_wls_charger_thermal_remove
+mca_smartchg_get_limit_soc
+mca_smartchg_if_ops_register
+mca_smartchg_is_extreme_cold_enabled
+mca_smartchg_set_batt_emerg_soc_limit
+mca_smartchg_set_scene
+mca_strategy_func_get_status
+mca_strategy_func_process
+mca_strategy_func_set_config
+mca_strategy_is_support_pps_100w
+mca_strategy_ops_register
+mca_sysfs_create_files
+mca_sysfs_create_group
+mca_sysfs_create_link_group
+mca_sysfs_init_attrs
+mca_sysfs_lookup_attr
+mca_sysfs_remove_group
+mca_sysfs_remove_link_group
+mca_vote
+mca_vote_override
+mca_wireless_rev_enable_reverse_charge
+mca_wireless_rev_get_fw_update
+mca_wireless_rev_get_rev_boost_default
+mca_wireless_rev_get_reverse_chg
+mca_wireless_rev_get_reverse_chg_state
+mca_wireless_rev_get_user_reverse_chg
+mca_wireless_rev_set_firmware_state
+mca_wireless_rev_set_usb_plugin
+mca_wireless_rev_set_user_reverse_chg
+mca_wireless_rev_set_wired_chg_ok
+mca_wireless_rev_update_fw_version
+mem_alloc_generic_req_msg_data_v01_ei
+mem_alloc_generic_resp_msg_data_v01_ei
+mem_buf_current_vmid
+mem_buf_dma_buf_copy_vmperm
+mem_buf_dma_buf_exclusive_owner
+mem_buf_dma_buf_get_memparcel_hdl
+mem_buf_dma_buf_get_vmperm
+mem_buf_dma_buf_set_destructor
+mem_buf_lend
+mem_free_generic_req_msg_data_v01_ei
+mem_free_generic_resp_msg_data_v01_ei
+mem_object_to_dma_buf
+mem_query_size_req_msg_data_v01_ei
+mem_query_size_resp_msg_data_v01_ei
+mhi_alloc_controller
+mhi_controller_get_base
+mhi_controller_get_numeric_id
+mhi_controller_set_base
+mhi_controller_set_bw_scale_cb
+mhi_debug_reg_dump
+mhi_device_configure
+mhi_device_get
+mhi_device_get_sync
+mhi_device_get_sync_atomic
+mhi_device_ioctl
+mhi_device_put
+mhi_download_rddm_image
+mhi_driver_unregister
+mhi_dump_sfr
+mhi_force_rddm_mode
+mhi_force_reset
+mhi_free_controller
+mhi_get_exec_env
+mhi_get_free_desc_count
+mhi_get_soc_info
+mhi_host_notify_db_disable_trace
+mhi_pm_fast_resume
+mhi_pm_fast_suspend
+mhi_pm_resume
+mhi_pm_resume_force
+mhi_pm_suspend
+mhi_power_down
+mhi_prepare_for_power_up
+mhi_prepare_for_transfer
+mhi_prepare_for_transfer_autoqueue
+mhi_queue_buf
+mhi_queue_skb
+mhi_register_controller
+mhi_report_error
+mhi_scan_rddm_cookie
+mhi_set_m2_timeout_ms
+mhi_sync_power_up
+mhi_unprepare_after_power_down
+mhi_unprepare_from_transfer
+mhi_unregister_controller
+mi_dflt_bwmon_update_cur_freq_hook
+mi_dflt_calculate_dflt_lantancy_hook
+mi_dflt_calculate_mon_sampling_freq_hook
+mi_dflt_get_bwmon_enable
+mi_dflt_get_bwmon_sample_start
+mi_dflt_get_latency_enable
+mi_dflt_get_latency_enable_from_user
+mi_dflt_get_latency_vote_start
+mi_dflt_process_raw_ctrs_hook
+mi_dflt_set_bwmon_sample_start
+mi_dflt_set_latency_enable
+mi_dflt_set_latency_vote_start
+mi_dflt_update_memlat_fp_vote_hook
+mi_display_pwrkey_callback_set
+mi_gpu_flt_working
+mi_scsi_execute_cmd
+mi_soc_register_freq_adjhook
+mist_ddr_vote_enable
+mist_gflt_start
+mist_gflt_stop
+mmrm_client_check_scaling_supported
+mmrm_client_deregister
+mmrm_client_register
+mmrm_client_set_value
+mmrm_client_set_value_in_range
+msc_system_get_device_capability
+msc_system_get_partition
+msc_system_mon_alloc_info
+msc_system_mon_config
+msc_system_mon_read_miss_info
+msc_system_set_partition
+msm_audio_get_phy_addr
+msm_audio_ion_crash_handler
+msm_cdc_check_supply_vote
+msm_cdc_disable_ondemand_supply
+msm_cdc_enable_ondemand_supply
+msm_cdc_enable_static_supplies
+msm_cdc_get_power_supplies
+msm_cdc_init_supplies
+msm_cdc_is_ondemand_supply
+msm_cdc_pinctrl_get_state
+msm_cdc_pinctrl_select_active_state
+msm_cdc_pinctrl_select_sleep_state
+msm_cdc_pinctrl_set_wakeup_capable
+msm_cdc_release_supplies
+msm_cdc_set_supplies_lpm_mode
+msm_cdc_supply_supports_retention_mode
+msm_dma_unmap_all_for_dev
+msm_dump_data_register_nominidump
+msm_ep_clear_ops
+msm_ep_config
+msm_ep_set_mode
+msm_ep_unconfig
+msm_ep_update_ops
+msm_ext_disp_deregister_intf
+msm_ext_disp_register_audio_codec
+msm_ext_disp_register_intf
+msm_ext_disp_select_audio_codec
+msm_gpio_get_pin_address
+msm_gpio_mpm_wake_set
+msm_hw_fence_register_error_cb
+msm_hw_fence_update_txq_error
+msm_minidump_add_region
+msm_minidump_enabled
+msm_minidump_remove_region
+msm_pcie_allow_l1
+msm_pcie_deregister_event
+msm_pcie_enumerate
+msm_pcie_fmd_enable
+msm_pcie_pm_control
+msm_pcie_prevent_l1
+msm_pcie_reg_dump
+msm_pcie_register_event
+msm_pcie_set_link_bandwidth
+msm_pcie_set_target_link_speed
+msm_perf_events_update
+msm_qup_write
+mtd_block_isbad
+mtd_block_markbad
+mtd_device_parse_register
+mtd_device_unregister
+mtd_erase
+mtd_read
+mtd_table_mutex
+mtd_write
+netfs_extract_user_iter
+notify_raw_data_update
+of_get_coresight_csr_name
+of_register_swr_devices
+of_slim_get_device
+panel_event_notification_trigger
+panel_event_notifier_register
+panel_event_notifier_unregister
+pcie_pdc_cfg_irq
+pdr_add_lookup
+pdr_handle_alloc
+pdr_handle_release
+pdr_restart_pd
+perfmgr_get_gpu_hook
+perfmgr_notify_gpu_freq_fp
+platform_bc12_class_ops_register
+platform_class_buckchg_ops_adc_enable
+platform_class_buckchg_ops_get_aicl_status
+platform_class_buckchg_ops_get_bus_curr
+platform_class_buckchg_ops_get_bus_volt
+platform_class_buckchg_ops_get_chg_status
+platform_class_buckchg_ops_get_chg_type
+platform_class_buckchg_ops_get_input_curr_lmt
+platform_class_buckchg_ops_get_lpd_cc1
+platform_class_buckchg_ops_get_lpd_cc2
+platform_class_buckchg_ops_get_lpd_control
+platform_class_buckchg_ops_get_lpd_dm
+platform_class_buckchg_ops_get_lpd_dp
+platform_class_buckchg_ops_get_lpd_enable
+platform_class_buckchg_ops_get_lpd_sbu1
+platform_class_buckchg_ops_get_lpd_sbu2
+platform_class_buckchg_ops_get_lpd_status
+platform_class_buckchg_ops_get_lpd_uart_control
+platform_class_buckchg_ops_get_online
+platform_class_buckchg_ops_get_otg_boost_enable_status
+platform_class_buckchg_ops_get_otg_boost_src
+platform_class_buckchg_ops_get_otg_gate_enable_status
+platform_class_buckchg_ops_get_pack_ibat
+platform_class_buckchg_ops_get_pack_tbat
+platform_class_buckchg_ops_get_pack_vbat
+platform_class_buckchg_ops_get_ship_mode
+platform_class_buckchg_ops_get_usb_aicl_cont_thd
+platform_class_buckchg_ops_get_wls_curr
+platform_class_buckchg_ops_is_init_ok
+platform_class_buckchg_ops_is_support_cid
+platform_class_buckchg_ops_register
+platform_class_buckchg_ops_set_aicl_enable
+platform_class_buckchg_ops_set_boost_enable
+platform_class_buckchg_ops_set_boost_voltage
+platform_class_buckchg_ops_set_buck_fsw
+platform_class_buckchg_ops_set_chg
+platform_class_buckchg_ops_set_cp_vendor_id
+platform_class_buckchg_ops_set_eu_model
+platform_class_buckchg_ops_set_hiz
+platform_class_buckchg_ops_set_ichg
+platform_class_buckchg_ops_set_input_curr_lmt
+platform_class_buckchg_ops_set_input_volt_lmt
+platform_class_buckchg_ops_set_lpd_control
+platform_class_buckchg_ops_set_lpd_sbu1
+platform_class_buckchg_ops_set_lpd_uart_control
+platform_class_buckchg_ops_set_opt_fws
+platform_class_buckchg_ops_set_qc_volt
+platform_class_buckchg_ops_set_rerun_aicl
+platform_class_buckchg_ops_set_restart_aicl
+platform_class_buckchg_ops_set_ship_mode
+platform_class_buckchg_ops_set_term_curr
+platform_class_buckchg_ops_set_term_volt
+platform_class_buckchg_ops_set_too_hot_limit
+platform_class_buckchg_ops_set_usb_aicl_cont_thd
+platform_class_buckchg_ops_set_wls_hiz
+platform_class_buckchg_ops_set_wls_input_curr_lmt
+platform_class_buckchg_ops_set_wls_vdd_flag
+platform_class_cp_dump_register
+platform_class_cp_enable_acdrv_manual
+platform_class_cp_enable_adc
+platform_class_cp_enable_busucp
+platform_class_cp_enable_ovpgate
+platform_class_cp_enable_ovpgate_with_check
+platform_class_cp_enable_vbus_errorhi
+platform_class_cp_enable_vbus_errorlo
+platform_class_cp_enable_wpcgate
+platform_class_cp_get_battery_voltage
+platform_class_cp_get_bus_current
+platform_class_cp_get_bus_voltage
+platform_class_cp_get_charging_enabled
+platform_class_cp_get_chip_vendor
+platform_class_cp_get_errorhl_stat
+platform_class_cp_get_fsw
+platform_class_cp_get_fsw_step
+platform_class_cp_get_int_stat
+platform_class_cp_get_mode
+platform_class_cp_get_ovpgate_status
+platform_class_cp_get_present
+platform_class_cp_get_probe_ok
+platform_class_cp_get_tdie
+platform_class_cp_register_ops
+platform_class_cp_set_adjustadble_timeout
+platform_class_cp_set_busovp
+platform_class_cp_set_charging_enable
+platform_class_cp_set_cp_reverse_mode
+platform_class_cp_set_default_fsw
+platform_class_cp_set_fsw
+platform_class_cp_set_manual_revchg_mode
+platform_class_cp_set_mode
+platform_class_cp_set_qb
+platform_class_cp_set_rcp
+platform_class_cp_set_revchg
+platform_class_cp_set_reverse_chg_config
+platform_class_loadsw_get_present
+platform_class_loadsw_set_ibat_limit
+platform_class_loadsw_set_lowpower_mode
+platform_class_wireless_check_firmware_state
+platform_class_wireless_check_i2c_is_ok
+platform_class_wireless_do_renego
+platform_class_wireless_download_fw
+platform_class_wireless_download_fw_from_bin
+platform_class_wireless_enable_rev_fod
+platform_class_wireless_enable_reverse_chg
+platform_class_wireless_enable_vsys_ctrl
+platform_class_wireless_erase_fw
+platform_class_wireless_get_auth_value
+platform_class_wireless_get_debug_fod_type
+platform_class_wireless_get_fw_upgrade_fail_info
+platform_class_wireless_get_fw_version
+platform_class_wireless_get_fw_version_check
+platform_class_wireless_get_hall_gpio_status
+platform_class_wireless_get_iout
+platform_class_wireless_get_magnetic_case_flag
+platform_class_wireless_get_pen_full_flag
+platform_class_wireless_get_pen_hall3
+platform_class_wireless_get_pen_hall3_s
+platform_class_wireless_get_pen_hall4
+platform_class_wireless_get_pen_hall4_s
+platform_class_wireless_get_pen_hall_ppe_n
+platform_class_wireless_get_pen_hall_ppe_s
+platform_class_wireless_get_pen_mac
+platform_class_wireless_get_pen_place_err
+platform_class_wireless_get_pen_soc
+platform_class_wireless_get_phone_case_category
+platform_class_wireless_get_poweroff_err_code
+platform_class_wireless_get_project_vendor
+platform_class_wireless_get_reverse_chg_en
+platform_class_wireless_get_rsv_eppmode_fail
+platform_class_wireless_get_rx_brg_status
+platform_class_wireless_get_rx_err_code
+platform_class_wireless_get_rx_fastcharge_status
+platform_class_wireless_get_rx_power_mode
+platform_class_wireless_get_ss_voltage
+platform_class_wireless_get_temp
+platform_class_wireless_get_trx_isense
+platform_class_wireless_get_trx_vrect
+platform_class_wireless_get_tx_adapter
+platform_class_wireless_get_tx_adapter_by_i2c
+platform_class_wireless_get_tx_err_code
+platform_class_wireless_get_tx_iout
+platform_class_wireless_get_tx_max_power
+platform_class_wireless_get_tx_uuid
+platform_class_wireless_get_tx_vout
+platform_class_wireless_get_vout
+platform_class_wireless_get_vout_setted
+platform_class_wireless_get_vrect
+platform_class_wireless_is_present
+platform_class_wireless_receive_transparent_data
+platform_class_wireless_register_ops
+platform_class_wireless_send_transparent_data
+platform_class_wireless_send_tx_q_value
+platform_class_wireless_set_adapter_voltage
+platform_class_wireless_set_charge_type
+platform_class_wireless_set_confirm_data
+platform_class_wireless_set_debug_fod
+platform_class_wireless_set_debug_fod_params
+platform_class_wireless_set_enable_mode
+platform_class_wireless_set_external_boost_enable
+platform_class_wireless_set_fod_params
+platform_class_wireless_set_hboost_enable
+platform_class_wireless_set_parallel_charge
+platform_class_wireless_set_pen_place_err
+platform_class_wireless_set_phone_case_category
+platform_class_wireless_set_tx_fan_speed
+platform_class_wireless_set_vout
+platform_class_wireless_switch_bridge
+platform_fg_ic_ops_register
+platform_fg_ops_fl4p0_enable_check
+platform_fg_ops_get_adapt_power
+platform_fg_ops_get_authentic
+platform_fg_ops_get_average_current
+platform_fg_ops_get_batt_abnormal_info
+platform_fg_ops_get_batt_cell_info
+platform_fg_ops_get_batt_info
+platform_fg_ops_get_batt_qmax
+platform_fg_ops_get_batt_sn
+platform_fg_ops_get_calc_rvalue
+platform_fg_ops_get_calibration_charge_energy
+platform_fg_ops_get_calibration_ffc_iterm
+platform_fg_ops_get_cc_coulomb_integral
+platform_fg_ops_get_count_level1
+platform_fg_ops_get_count_level2
+platform_fg_ops_get_count_level3
+platform_fg_ops_get_count_lowtemp
+platform_fg_ops_get_csd_flag
+platform_fg_ops_get_curr
+platform_fg_ops_get_cutoff_voltage
+platform_fg_ops_get_cyclecount
+platform_fg_ops_get_device_name
+platform_fg_ops_get_dod_count
+platform_fg_ops_get_error_state
+platform_fg_ops_get_fast_mode_times
+platform_fg_ops_get_fastcharge
+platform_fg_ops_get_fc
+platform_fg_ops_get_fcc
+platform_fg_ops_get_fcc_default
+platform_fg_ops_get_fg_vendor
+platform_fg_ops_get_first_usage_date
+platform_fg_ops_get_full_design
+platform_fg_ops_get_iaver
+platform_fg_ops_get_isc_alert_level
+platform_fg_ops_get_manufacturing_date
+platform_fg_ops_get_original_temp
+platform_fg_ops_get_ota_update_flag
+platform_fg_ops_get_pack_vendor
+platform_fg_ops_get_real_supplement_energy
+platform_fg_ops_get_rm
+platform_fg_ops_get_rsoc
+platform_fg_ops_get_soa_alert_level
+platform_fg_ops_get_soh
+platform_fg_ops_get_temp
+platform_fg_ops_get_temp_max
+platform_fg_ops_get_temp_min
+platform_fg_ops_get_ui_soh
+platform_fg_ops_get_verify_digest
+platform_fg_ops_get_volt
+platform_fg_ops_get_vsiloss
+platform_fg_ops_ota_update_check
+platform_fg_ops_probe_ok
+platform_fg_ops_qbg_send_chg_data
+platform_fg_ops_set_authentic
+platform_fg_ops_set_clear_count_data
+platform_fg_ops_set_co
+platform_fg_ops_set_cutoff_voltage
+platform_fg_ops_set_dynamic_fv
+platform_fg_ops_set_fast_mode_times
+platform_fg_ops_set_fastcharge
+platform_fg_ops_set_first_usage_date
+platform_fg_ops_set_force_report_full
+platform_fg_ops_set_temp
+platform_fg_ops_set_verify_digest
+platform_fg_ops_update_fw
+platform_mpam_get_root_group
+pmic_glink_register_client
+pmic_glink_unregister_client
+pmic_glink_write
+product_name_get
+protocol_class_get_adapter_max_power
+protocol_class_get_adapter_power_cap
+protocol_class_get_adapter_pps_ptf
+protocol_class_get_adapter_pwr_max_power
+protocol_class_get_adapter_type
+protocol_class_get_adapter_verified
+protocol_class_pd_get_adapter_id
+protocol_class_pd_get_adapter_svid
+protocol_class_pd_get_cc_toggle
+protocol_class_pd_get_cid_status
+protocol_class_pd_get_current_state
+protocol_class_pd_get_data_role
+protocol_class_pd_get_has_dp
+protocol_class_pd_get_otg_plugin_status
+protocol_class_pd_get_pd_active
+protocol_class_pd_get_pd_verifed
+protocol_class_pd_get_pdos
+protocol_class_pd_get_port_num
+protocol_class_pd_get_power_role
+protocol_class_pd_get_product_vdo
+protocol_class_pd_get_support_keep_pdo
+protocol_class_pd_get_suspend_support_status
+protocol_class_pd_get_usb_vendor_id
+protocol_class_pd_get_vdm_cmd
+protocol_class_pd_get_verify_process
+protocol_class_pd_get_zimi_cypress_flag
+protocol_class_pd_register_ops
+protocol_class_pd_request_vdm_cmd
+protocol_class_pd_set_cc_toggle
+protocol_class_pd_set_fixed_volt
+protocol_class_pd_set_gear_shift
+protocol_class_pd_set_pd_active
+protocol_class_pd_set_pd_verifed
+protocol_class_pd_set_verify_process
+protocol_class_qc_register_ops
+protocol_class_qc_set_volt
+protocol_class_qc_set_volt_cmd
+protocol_class_register_ops
+protocol_class_set_adapter_verified
+protocol_class_set_adapter_volt_and_curr
+provide_qseecom_kernel_fun_ops
+put_si_object
+pwrkey_irq_notifier_list
+qce_ablk_cipher_req
+qce_aead_req
+qce_clear_driver_stats
+qce_close
+qce_disable_clk
+qce_enable_clk
+qce_get_crypto_status
+qce_get_driver_stats
+qce_hw_support
+qce_manage_timeout
+qce_open
+qce_pm_table
+qce_process_sha_req
+qce_set_irqs
+qcom_adc5_hw_scale
+qcom_adc5_prescaling_from_dt
+qcom_add_glink_subdev
+qcom_add_smd_subdev
+qcom_add_ssr_subdev
+qcom_add_sysmon_subdev
+qcom_alloc_io_pgtable_ops
+qcom_arm_lpae_map_sg
+qcom_arm_lpae_unmap_pages
+qcom_cc_map
+qcom_cc_really_probe
+qcom_cc_runtime_init
+qcom_cc_runtime_resume
+qcom_cc_runtime_suspend
+qcom_cc_sync_state
+qcom_clk_crm_set_rate
+qcom_clk_crmb_set_rate
+qcom_clk_dump
+qcom_clk_get_voltage
+qcom_clk_set_flags
+qcom_create_ramdump_device
+qcom_dcvs_get_ddr_child_node
+qcom_dcvs_hw_minmax_get
+qcom_dcvs_kobject_get
+qcom_dcvs_register_voter
+qcom_dcvs_unregister_voter
+qcom_dcvs_update_votes
+qcom_destroy_ramdump_device
+qcom_device_shutdown_in_progress
+qcom_dump
+qcom_elf_dump
+qcom_free_io_pgtable_ops
+qcom_get_cpucp_id
+qcom_glink_early_ssr_notify
+qcom_glink_get_signals
+qcom_glink_is_wakeup
+qcom_glink_mem_entry_free
+qcom_glink_mem_entry_init
+qcom_glink_native_probe
+qcom_glink_native_remove
+qcom_glink_native_rx
+qcom_glink_native_start
+qcom_glink_register_signals_cb
+qcom_glink_rx_done
+qcom_glink_rx_done_supported
+qcom_glink_set_signals
+qcom_glink_smem_early_ssr_notify
+qcom_glink_smem_register
+qcom_glink_smem_start
+qcom_glink_smem_unregister
+qcom_glink_spss_register
+qcom_glink_spss_unregister
+qcom_glink_ssr_notify
+qcom_iommu_enable_s1_translation
+qcom_iommu_get_asid_nr
+qcom_iommu_get_context_bank_nr
+qcom_iommu_get_fault_ids
+qcom_iommu_get_mappings_configuration
+qcom_iommu_iova_to_phys_hard
+qcom_iommu_register_device_fault_handler_irq
+qcom_iommu_set_fault_model
+qcom_iommu_set_secure_vmid
+qcom_iommu_sid_switch
+qcom_is_dma_buf_file
+qcom_mdt_get_size
+qcom_mdt_load
+qcom_mdt_load_no_init
+qcom_mdt_pas_init
+qcom_minidump
+qcom_mpam_config_monitor
+qcom_mpam_get_cache_partition
+qcom_mpam_get_platform_bw_ctrl
+qcom_mpam_get_version
+qcom_mpam_set_cache_partition
+qcom_mpam_set_platform_bw_ctrl
+qcom_mpam_set_platform_bw_monitor
+qcom_msc_lookup
+qcom_notify_early_ssr_clients
+qcom_pil_info_store
+qcom_pil_timeouts_disabled
+qcom_pmu_event_supported
+qcom_pmu_idle_register
+qcom_pmu_read
+qcom_pmu_read_all_local
+qcom_q6v5_deinit
+qcom_q6v5_init
+qcom_q6v5_panic
+qcom_q6v5_prepare
+qcom_q6v5_register_ssr_subdev
+qcom_q6v5_request_stop
+qcom_q6v5_unprepare
+qcom_q6v5_wait_for_start
+qcom_register_dump_segments
+qcom_register_early_ssr_notifier
+qcom_register_ssr_notifier
+qcom_remove_glink_subdev
+qcom_remove_smd_subdev
+qcom_remove_ssr_subdev
+qcom_remove_sysmon_subdev
+qcom_rproc_update_recovery_status
+qcom_scm_assign_mem
+qcom_scm_camera_update_camnoc_qos
+qcom_scm_dcvs_ca_available
+qcom_scm_dcvs_core_available
+qcom_scm_dcvs_init_ca_v2
+qcom_scm_dcvs_init_v2
+qcom_scm_dcvs_reset
+qcom_scm_dcvs_update
+qcom_scm_dcvs_update_ca_v2
+qcom_scm_dcvs_update_v2
+qcom_scm_get_sec_dump_state
+qcom_scm_get_tz_feat_id_version
+qcom_scm_get_tz_log_feat_id
+qcom_scm_invoke_callback_response
+qcom_scm_invoke_smc
+qcom_scm_io_readl
+qcom_scm_io_reset
+qcom_scm_io_writel
+qcom_scm_is_available
+qcom_scm_kgsl_dcvs_tuning
+qcom_scm_kgsl_init_regs
+qcom_scm_kgsl_set_smmu_aperture
+qcom_scm_kgsl_set_smmu_lpac_aperture
+qcom_scm_mem_protect_region_id
+qcom_scm_mem_protect_sd_ctrl
+qcom_scm_mem_protect_video_var
+qcom_scm_pas_auth_and_reset
+qcom_scm_pas_metadata_release
+qcom_scm_pas_shutdown
+qcom_scm_pas_shutdown_retry
+qcom_scm_query_encrypted_log_feature
+qcom_scm_register_qsee_log_buf
+qcom_scm_request_encrypted_log
+qcom_scm_set_remote_state
+qcom_scm_smmu_notify_secure_lut
+qcom_skip_tlb_management
+qcom_smd_register_edge
+qcom_smd_unregister_edge
+qcom_smem_alloc
+qcom_smem_get
+qcom_smem_get_free_space
+qcom_smem_is_available
+qcom_smem_virt_to_phys
+qcom_spss_set_fw_name
+qcom_sysmon_get_txn_id
+qcom_sysmon_shutdown_acked
+qcom_unregister_early_ssr_notifier
+qcom_unregister_ssr_notifier
+qcom_va_md_add_region
+qcom_va_md_enabled
+qcom_va_md_register
+qcom_va_md_unregister
+qmi_add_lookup
+qmi_add_server
+qmi_handle_init
+qmi_handle_release
+qmi_response_type_v01_ei
+qmi_rmnet_ps_ind_deregister
+qmi_rmnet_ps_ind_register
+qmi_send_indication
+qmi_send_request
+qmi_send_response
+qmi_txn_cancel
+qmi_txn_init
+qmi_txn_wait
+qmp_get
+qmp_put
+qmp_send
+qrtr_endpoint_post
+qrtr_endpoint_register
+qrtr_endpoint_unregister
+qrtr_print_wakeup_reason
+qseecom_process_listener_from_smcinvoke
+qseecom_send_command
+qseecom_shutdown_app
+qseecom_start_app
+qtee_shmbridge_allocate_shm
+qtee_shmbridge_deregister
+qtee_shmbridge_free_shm
+qtee_shmbridge_is_enabled
+qtee_shmbridge_register
+qti_battery_charger_get_prop
+qti_flash_led_prepare
+qti_flash_led_set_param
+qti_smmu_proxy_register_callbacks
+register_cld_cmd_cb
+register_hboost_event_notifier
+register_mi_cx_stats_get_ss_vote_info
+register_mi_dflt_bw_update_cb
+register_mi_dflt_lat_update_cb
+register_mi_llc_stats_get_ss_vote_info
+register_mtd_blktrans
+register_mtd_user
+register_touch_panel
+register_ucsi_glink_notifier
+register_xiaomi_input_dev
+regulator_proxy_consumer_sync_state
+regulatory_pre_cac_allowed
+regulatory_set_wiphy_regd
+regulatory_set_wiphy_regd_sync
+rfc1042_header
+rfkill_alloc
+rfkill_blocked
+rfkill_destroy
+rfkill_init_sw_state
+rfkill_register
+rfkill_resume_polling
+rfkill_set_hw_state_reason
+rfkill_unregister
+rmnet_ctl_get_stats
+rmnet_ctl_if
+rmnet_frag_deliver
+rmnet_frag_descriptor_add_frags_from
+rmnet_frag_header_ptr
+rmnet_frag_ipv6_skip_exthdr
+rmnet_get_port
+rmnet_is_real_dev_registered
+rmnet_map_dl_ind_deregister
+rmnet_map_dl_ind_register
+rmnet_map_pb_ind_deregister
+rmnet_map_pb_ind_register
+rmnet_mem_get_pages_entry
+rmnet_mem_get_pool_size
+rmnet_mem_pb_ind
+rmnet_mem_put_page_entry
+rmnet_mem_register_notifier
+rmnet_mem_unregister_notifier
+rmnet_module_hook_is_set
+rmnet_module_hook_perf_ingress
+rmnet_module_hook_perf_set_thresh
+rmnet_module_hook_register
+rmnet_module_hook_unregister_no_sync
+rmnet_qmap_next_txid
+rmnet_qmap_send
+rmnet_recycle_frag_descriptor
+rmnet_rx_handler
+rndis_ipa_cleanup_module
+rndis_ipa_init_module
+rpmh_drv_start
+rpmh_drv_stop
+rpmh_get_device
+rpmh_write_sleep_and_wake_no_child
+rproc_recovery_set_fn
+rproc_set_state
+sched_lpm_disallowed_time
+schedule_resume_suspend_work
+sdca_devices_debugfs_dentry_create
+sdca_devices_debugfs_dentry_remove
+set_adreno_gflt_load
+set_smartpa_codec
+set_smartpa_type
+should_boost_bus_dcvs
+si_object_do_invoke
+slim_alloc_txn_tid
+slim_driver_unregister
+slim_free_txn_tid
+slim_get_logical_addr
+slim_msg_response
+slim_readb
+slim_register_controller
+slim_report_absent
+slim_stream_allocate
+slim_stream_disable
+slim_stream_enable
+slim_stream_prepare
+slim_stream_unprepare_disconnect_port
+slim_unregister_controller
+slim_writeb
+smem_mailbox_start
+smem_mailbox_stop
+smem_mailbox_write
+smmu_proxy_get_csf_version
+smmu_proxy_switch_sid
+snd_event_client_deregister
+snd_event_client_register
+snd_event_master_deregister
+snd_event_master_register
+snd_event_mstr_add_client
+snd_event_notify
+socinfo_get_feature_code
+socinfo_get_part_count
+socinfo_get_part_info
+socinfo_get_partinfo_chip_id
+socinfo_get_partinfo_part_name
+socinfo_get_partinfo_vulkan_id
+socinfo_get_pcode
+socinfo_get_serial_number
+socinfo_get_subpart_info
+spec_sync_wait_bind_array
+spf_core_apm_close_all
+spf_core_is_apm_ready
+spmi_pmic_arb_map_address
+sps_alloc_endpoint
+sps_bam_disable_irqs
+sps_bam_enable_irqs
+sps_connect
+sps_deregister_bam_device
+sps_disconnect
+sps_free_endpoint
+sps_get_config
+sps_pipe_reset
+sps_register_bam_device
+sps_register_event
+sps_transfer
+sps_transfer_one
+stm_data_write
+stm_register_device
+stm_register_protocol
+stm_source_register_device
+stm_source_unregister_device
+stm_source_write
+stm_unregister_device
+stm_unregister_protocol
+strategy_class_fg_dual_is_chip_ok
+strategy_class_fg_get_comp_fcc
+strategy_class_fg_get_comp_rm
+strategy_class_fg_get_dc
+strategy_class_fg_get_fastcharge
+strategy_class_fg_get_first_termination
+strategy_class_fg_get_health
+strategy_class_fg_get_model_name
+strategy_class_fg_get_soh
+strategy_class_fg_get_temp_offset_flag
+strategy_class_fg_is_chip_ok
+strategy_class_fg_ops_get_charging_done
+strategy_class_fg_ops_get_current
+strategy_class_fg_ops_get_cyclecount
+strategy_class_fg_ops_get_rsoc
+strategy_class_fg_ops_get_soc
+strategy_class_fg_ops_get_soc_decimal
+strategy_class_fg_ops_get_temperature
+strategy_class_fg_ops_get_thermal_temperature
+strategy_class_fg_ops_get_voltage
+strategy_class_fg_ops_is_init_ok
+strategy_class_fg_ops_register
+strategy_class_fg_ops_set_charging_done
+strategy_class_fg_set_allow_new_soc_smooth
+strategy_class_fg_set_dynamic_fv
+strategy_class_fg_set_fastcharge
+strategy_class_wireless_op_get_rx_iout_limit
+strategy_class_wireless_ops_get_adapter_charger_mode
+strategy_class_wireless_ops_get_adapter_power
+strategy_class_wireless_ops_get_wls_type
+strategy_class_wireless_ops_set_parallel_charge
+strategy_wireless_enable_cp_error_irq
+subsystem_sleep_debug_enable
+subsystem_sleep_stats_dbg_register
+subsystem_sleep_stats_dbg_unregister
+swr_connect_port
+swr_device_down
+swr_device_up
+swr_device_wakeup_unvote
+swr_device_wakeup_vote
+swr_disconnect_port
+swr_driver_register
+swr_driver_unregister
+swr_get_logical_dev_num
+swr_init_port_params
+swr_master_add_boarddevices
+swr_port_response
+swr_read
+swr_register_master
+swr_remove_device
+swr_remove_from_group
+swr_reset_device
+swr_set_device_group
+swr_slvdev_datapath_control
+swr_unregister_master
+swr_write
+swrm_wcd_notify
+synx_async_wait
+synx_cancel_async_wait
+synx_create
+synx_enable_resources
+synx_get_status
+synx_hwfence_enable_resources
+synx_hwfence_init_interops
+synx_hwfence_init_ops
+synx_hwfence_initialize
+synx_hwfence_recover
+synx_import
+synx_initialize
+synx_recover
+synx_release
+synx_signal
+synx_uninitialize
+synx_wait
+sysstats_register_kgsl_stats_cb
+sysstats_unregister_kgsl_stats_cb
+tmelog_process_request
+to_pdrv_policy_node
+typec_analog_acc_init
+tzdbg_log_wq
+ufs_ffu_reboot_reason_reboot
+unregister_hboost_event_notifier
+unregister_mtd_user
+unregister_touch_panel
+unregister_ucsi_glink_notifier
+unregister_xiaomi_input_dev
+update_fod_press_status
+usb_add_redriver
+usb_add_repeater_dev
+usb_get_redriver_by_phandle
+usb_get_repeater_by_phandle
+usb_gsi_ep_op
+usb_put_redriver
+usb_qdss_alloc_req
+usb_qdss_close
+usb_qdss_free_req
+usb_qdss_open
+usb_qdss_write
+usb_redriver_gadget_pullup_enter
+usb_redriver_gadget_pullup_exit
+usb_redriver_host_powercycle
+usb_redriver_notify_connect
+usb_redriver_notify_disconnect
+usb_redriver_release_lanes
+usb_remove_redriver
+usb_remove_repeater_dev
+walt_get_cpus_in_state1
+walt_get_cpus_taken
+walt_get_halted_cpus
+wcd9378_codec_get_dev_num
+wcd9378_info_create_codec_entry
+wcd9378_mbhc_hs_detect
+wcd939x_codec_force_enable_micbias_v2
+wcd939x_codec_get_dev_num
+wcd939x_get_codec_variant
+wcd939x_info_create_codec_entry
+wcd939x_mbhc_hs_detect
+wcd939x_slave_register_notify
+wcd939x_swr_dmic_register_notifier
+wcd_cal_create_hwdep
+wcd_cls_h_fsm
+wcd_cls_h_init
+wcd_clsh_set_hph_mode
+wcd_disable_irq
+wcd_enable_irq
+wcd_free_irq
+wcd_irq_exit
+wcd_irq_init
+wcd_mbhc_deinit
+wcd_mbhc_get_impedance
+wcd_mbhc_init
+wcd_mbhc_start
+wcd_mbhc_stop
+wcd_request_irq
+wcd_usbss_audio_config
+wcd_usbss_dpdm_switch_update
+wcd_usbss_get_sbu_switch_orientation
+wcd_usbss_reg_notifier
+wcd_usbss_register_update
+wcd_usbss_set_linearizer_sw_tap
+wcd_usbss_set_switch_settings_enable
+wcd_usbss_switch_update
+wcd_usbss_unreg_notifier
+wcd_usbss_update_default_trim
+wcdcal_get_fw_cal
+wcnss_check_pool_lists
+wcnss_prealloc_get
+wcnss_prealloc_put
+wiphy_delayed_work_cancel
+wiphy_delayed_work_flush
+wiphy_delayed_work_queue
+wiphy_delayed_work_timer
+wiphy_free
+wiphy_new_nm
+wiphy_register
+wiphy_unregister
+wiphy_work_cancel
+wiphy_work_flush
+wiphy_work_queue
+wlfw_antenna_grant_req_msg_v01_ei
+wlfw_antenna_grant_resp_msg_v01_ei
+wlfw_antenna_switch_req_msg_v01_ei
+wlfw_antenna_switch_resp_msg_v01_ei
+wlfw_athdiag_read_req_msg_v01_ei
+wlfw_athdiag_read_resp_msg_v01_ei
+wlfw_athdiag_write_req_msg_v01_ei
+wlfw_athdiag_write_resp_msg_v01_ei
+wlfw_aux_uc_info_req_msg_v01_ei
+wlfw_aux_uc_info_resp_msg_v01_ei
+wlfw_bdf_download_req_msg_v01_ei
+wlfw_bdf_download_resp_msg_v01_ei
+wlfw_cal_done_ind_msg_v01_ei
+wlfw_cal_report_req_msg_v01_ei
+wlfw_cal_report_resp_msg_v01_ei
+wlfw_cap_req_msg_v01_ei
+wlfw_cap_resp_msg_v01_ei
+wlfw_device_info_req_msg_v01_ei
+wlfw_device_info_resp_msg_v01_ei
+wlfw_driver_async_data_ind_msg_v01_ei
+wlfw_dynamic_feature_mask_req_msg_v01_ei
+wlfw_dynamic_feature_mask_resp_msg_v01_ei
+wlfw_fw_init_done_ind_msg_v01_ei
+wlfw_fw_mem_ready_ind_msg_v01_ei
+wlfw_fw_ready_ind_msg_v01_ei
+wlfw_get_info_req_msg_v01_ei
+wlfw_get_info_resp_msg_v01_ei
+wlfw_host_cap_req_msg_v01_ei
+wlfw_host_cap_resp_msg_v01_ei
+wlfw_ind_register_req_msg_v01_ei
+wlfw_ind_register_resp_msg_v01_ei
+wlfw_ini_req_msg_v01_ei
+wlfw_ini_resp_msg_v01_ei
+wlfw_m3_dump_upload_done_req_msg_v01_ei
+wlfw_m3_dump_upload_done_resp_msg_v01_ei
+wlfw_m3_dump_upload_segments_req_ind_msg_v01_ei
+wlfw_m3_info_req_msg_v01_ei
+wlfw_m3_info_resp_msg_v01_ei
+wlfw_mac_addr_req_msg_v01_ei
+wlfw_mac_addr_resp_msg_v01_ei
+wlfw_msa_info_req_msg_v01_ei
+wlfw_msa_info_resp_msg_v01_ei
+wlfw_msa_ready_ind_msg_v01_ei
+wlfw_msa_ready_req_msg_v01_ei
+wlfw_msa_ready_resp_msg_v01_ei
+wlfw_pcie_gen_switch_req_msg_v01_ei
+wlfw_pcie_gen_switch_resp_msg_v01_ei
+wlfw_pin_connect_result_ind_msg_v01_ei
+wlfw_power_save_req_msg_v01_ei
+wlfw_qdss_trace_config_download_req_msg_v01_ei
+wlfw_qdss_trace_config_download_resp_msg_v01_ei
+wlfw_qdss_trace_data_req_msg_v01_ei
+wlfw_qdss_trace_data_resp_msg_v01_ei
+wlfw_qdss_trace_free_ind_msg_v01_ei
+wlfw_qdss_trace_mem_info_req_msg_v01_ei
+wlfw_qdss_trace_mem_info_resp_msg_v01_ei
+wlfw_qdss_trace_mode_req_msg_v01_ei
+wlfw_qdss_trace_mode_resp_msg_v01_ei
+wlfw_qdss_trace_req_mem_ind_msg_v01_ei
+wlfw_qdss_trace_save_ind_msg_v01_ei
+wlfw_rejuvenate_ack_req_msg_v01_ei
+wlfw_rejuvenate_ack_resp_msg_v01_ei
+wlfw_rejuvenate_ind_msg_v01_ei
+wlfw_request_mem_ind_msg_v01_ei
+wlfw_respond_get_info_ind_msg_v01_ei
+wlfw_respond_mem_req_msg_v01_ei
+wlfw_respond_mem_resp_msg_v01_ei
+wlfw_shutdown_req_msg_v01_ei
+wlfw_shutdown_resp_msg_v01_ei
+wlfw_soc_wake_req_msg_v01_ei
+wlfw_soc_wake_resp_msg_v01_ei
+wlfw_soft_sku_info_req_msg_v01_ei
+wlfw_soft_sku_info_resp_msg_v01_ei
+wlfw_subsys_restart_level_req_msg_v01_ei
+wlfw_subsys_restart_level_resp_msg_v01_ei
+wlfw_tme_lite_info_req_msg_v01_ei
+wlfw_tme_lite_info_resp_msg_v01_ei
+wlfw_vbatt_req_msg_v01_ei
+wlfw_vbatt_resp_msg_v01_ei
+wlfw_wfc_call_status_req_msg_v01_ei
+wlfw_wfc_call_status_resp_msg_v01_ei
+wlfw_wfc_call_twt_config_ind_msg_v01_ei
+wlfw_wlan_cfg_req_msg_v01_ei
+wlfw_wlan_cfg_resp_msg_v01_ei
+wlfw_wlan_hw_init_cfg_req_msg_v01_ei
+wlfw_wlan_hw_init_cfg_resp_msg_v01_ei
+wlfw_wlan_mode_req_msg_v01_ei
+wlfw_wlan_mode_resp_msg_v01_ei
+wsa883x_codec_get_dev_num
+wsa883x_codec_info_create_codec_entry
+wsa883x_set_channel_map
+wsa884x_codec_get_dev_num
+wsa884x_codec_info_create_codec_entry
+wsa884x_set_channel_map
+xhci_sideband_add_endpoint
+xhci_sideband_create_interrupter
+xhci_sideband_get_endpoint_buffer
+xhci_sideband_get_event_buffer
+xhci_sideband_register
+xhci_sideband_remove_endpoint
+xhci_sideband_remove_interrupter
+xhci_sideband_stop_endpoint
+xhci_sideband_unregister
+xiaomi_get_gesture_type
+xiaomi_register_panel_notifier
+xiaomi_touch_mievent_report_int
+xiaomi_touch_mievent_report_str
+xiaomi_unregister_panel_notifier

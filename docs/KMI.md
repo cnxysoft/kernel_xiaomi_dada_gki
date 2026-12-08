@@ -177,6 +177,10 @@ Android GKI 对「受保护符号」有一套机制（`kernel/module/gki_module.
    **这些符号在 ACK 官方树里根本不存在**（逐个 grep 确认：`NOT-IN-ACK`），
    只存在于小米的私有内核代码树里。
 
+   完整清单（1844 个，按依赖模块数排序）见
+   [docs/vendor-module-symbol-audit.txt](vendor-module-symbol-audit.txt)，
+   可以用 `scripts/check_module_symbols.py` 在自己的机器上复现。
+
    **受影响的、开机必需的原厂模块**：
 
    | 模块 | 作用 | 缺失的典型符号 |

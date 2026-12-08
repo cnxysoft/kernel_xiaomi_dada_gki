@@ -15,6 +15,9 @@ work/
 tmp/
 _extract/
 
+# scratch: the OEM modules pulled off the device for the symbol audit
+.tmp_modules/
+
 # editors
 *.swp
 *~
