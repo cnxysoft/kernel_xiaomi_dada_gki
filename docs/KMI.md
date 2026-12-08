@@ -574,6 +574,87 @@ fastboot flash boot boot-stockheader.img
 
 用户这次是**直接 boot 该镜像**成功的 —— 说明这个镜像本身是完整可引导的。
 
+---
+
+# 10. 二分：逐个把自研特性加回厂商底座
+
+## 10.1 基线
+
+| 编号 | 底座 | 状态 |
+|---|---|---|
+| **V0** | 厂商树 `3aTup0k/android_kernel_qcom_sm8750 @ lineage-23.2`，高通平台驱动**关**，只打 0001 | ✅ **真机开机成功**（run 47966851865） |
+
+V0 就是「厂商底座忠实复刻」。它与原厂内核的 OEM 模块加载行为等价（162/395 vs 原厂 160/395），
+且真机能进系统，所以后续每一步都以它为对照。
+
+## 10.2 lz4kd 补丁到底改了什么（重点怀疑对象）
+
+`SukiSU_patch/other/zram/zram_patch/6.6/lz4kd.patch` 共改动 6 个文件，
+其中 **`kernel/module/main.c` 那一段是上一轮最可疑的地方**：
+
+```c
+ static char *custom_module_blacklist[] = {
+ #if IS_BUILTIN(CONFIG_CRYPTO_LZO)
+     "lzo", "lzo_rle",
+ #endif
+ #if IS_BUILTIN(CONFIG_ZRAM)
+     "zram",
+ #endif
+ #if IS_BUILTIN(CONFIG_ZSMALLOC)
+     "zsmalloc",
+ #endif
+ };
+```
+
+补丁同时把黑名单检查**从 `layout_and_allocate()` 之前挪到了 `early_mod_check()` 之后**。
+
+后果链条：
+
+1. 原厂内核里 `CONFIG_ZRAM` / `CONFIG_ZSMALLOC` 是 **m**（模块），所以原厂不会拉黑这两个名字。
+2. 我们的 ACK 配置里它们是 **y**（内建），于是 `custom_module_blacklist` 生效。
+3. 设备上 OEM 提供的 `zsmalloc.ko` / `zram.ko` 会在加载时被**直接拒绝**（`-EPERM`）。
+4. `zsmalloc` 被拒绝 ⇒ 凡是依赖它的模块（zram、zswap、dm-zsmalloc 等）连锁失败。
+
+这条链路能同时解释「多个 OEM 模块加载失败」和「模块失败后系统起不来」，
+**而它完全落在「ACK 底座 + 自研配置」这一侧**，与之前被排除的
+vermagic / 签名 / CRC / 打包 / 符号缺口全都无关。
+
+⇒ 所以二分的第一刀就切在这里。
+
+## 10.3 二分队列
+
+| 编号 | 相对 V0 只多了 | 变量 | 判定 |
+|---|---|---|---|
+| **V1** | zstd 负等级补丁（0002） | `crypto/zstd.c` 的压缩等级改成可调参数 | 补丁**默认行为与原厂完全一致**（仍是 level 3），只是多了个 clamp 过的 module param，破坏概率很低 |
+| **V2** | lz4kd 全套（zram 内建 + `CRYPTO_LZ4KD=y` + 默认压缩器 lz4kd + main.c 黑名单改动） | 上面 10.2 的整条链路 | 若 V2 起不来 ⇒ 破坏者在 zram/lz4kd 这一侧 |
+| **V3** | 只把 `CONFIG_ZRAM` / `CONFIG_ZSMALLOC` 改成 **m**（与原厂一致），不引入 lz4kd | 单独验证「zram 内建」 | 若 V3 能开机、V2 不能 ⇒ 破坏者是 lz4kd 补丁本身（尤其 main.c 黑名单） |
+| **V4** | KPM | | |
+| **V5** | SukiSU / SUSFS | | |
+| **V6** | WSF | | |
+
+## 10.4 构建脚本的一个缺陷（已修）
+
+第一轮「vendor + lz4kd」的 CI（run 47972403990）其实**没有真正启用 lz4kd**：
+
+- `config/vendor.config` 只改版本串，不含任何 `ZRAM` / `CRYPTO_LZ4KD` 符号；
+- `scripts/30_apply_lz4kd.sh` 只把源码复制进树并打补丁，**不写 defconfig**；
+- 补丁里的 `config CRYPTO_LZ4KD` 没有 `default`，所以它在 `.config` 里是 `n`。
+
+结果就是那个产物和基线 V0 一模一样，测了等于没测。
+
+修法（commit `21637d4`）：
+
+1. 新增 `config/vendor-lz4kd.config`，内容与 ACK 侧 `config/dada.config` 的 zram 段一致；
+2. `scripts/50_config.sh` 在 vendor + lz4kd 时把它追加进 `gki_defconfig`；
+3. `scripts/60_build.sh` 在 vendor + lz4kd 时**断言** `CONFIG_CRYPTO_LZ4KD=y`、
+   `CONFIG_ZRAM_DEF_COMP_LZ4KD=y`、`CONFIG_ZRAM=y` —— 没真正开启就直接构建失败，
+   不会再产出假对照；
+4. `scripts/80_package.sh` 把生成的 `.config` 作为 `kernel.config` 放进产物，
+   刷机前可以自己核对特性是否真的在里面。
+
+修正后的构建：run **47973670625**。
+
+
 
 
 
