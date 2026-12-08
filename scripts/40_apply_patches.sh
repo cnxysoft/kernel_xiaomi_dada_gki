@@ -22,11 +22,23 @@ USE_WSF="${USE_WSF:-true}"
 KERNEL_SOURCE="${KERNEL_SOURCE:-ack}"
 
 if [ "${KERNEL_SOURCE}" = "vendor" ]; then
-	# The local patches are written against the ACK tree.  The vendor tree
-	# carries its own module/KMI handling (CONFIG_APEX_RELAX_GKI_MODULE_KMI)
-	# and its own versions of the touched files, so the patches do not apply
-	# there.  They are re-implemented against the vendor tree separately.
-	log "vendor base: skipping the local ACK patches"
+	# Only the CRC skip is ported to the vendor tree.  It patches
+	# kernel/module/version.c, and the vendor tree carries the very same
+	# function, so it applies cleanly there.
+	#
+	# The other patches are written against the ACK tree (0002 crypto/zstd,
+	# 0004 the ashmem shim) or are the experimental WSF lock (0003); they
+	# are re-implemented against the vendor tree separately.
+	log "vendor base: applying only the CRC skip (0001)"
+	p="${PATCH_DIR}/0001-kernel-module-skip-symbol-crc-compare.patch"
+	require_file "${p}" "the CRC skip patch"
+	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${p}" >/dev/null \
+		|| die "the CRC skip patch does not apply to the vendor tree"
+	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${p}" >/dev/null \
+		|| die "the CRC skip patch failed to apply"
+	grep -q 'vendor-module CRC parity\|skip the symbol CRC comparison' "${KDIR}/kernel/module/version.c" \
+		|| die "the CRC skip patch did not stub check_version()"
+	log "  0001 applied"
 	exit 0
 fi
 
