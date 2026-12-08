@@ -749,6 +749,37 @@ zram、zswap、`dm-zsmalloc`、以及大量用到 zsmalloc 的文件系统与 bi
 （模块加载器会不会按名字拒绝 `zram` / `zsmalloc`），
 这正是 10.7 那条黑名单假设所预测的差别。
 
+## 10.9 静态坐实：黑名单字面量确实进了内核
+
+`custom_module_blacklist` 是个字符串数组，编译进内核后能在 `Image` 里找到这些字面量。
+用 `strings` 对三个产物做精确匹配：
+
+| 产物 | `zram` | `zsmalloc` | `lzo_rle` |
+|---|---|---|---|
+| `vendortrace-faithful`（基线） | 无 | 无 | 无 |
+| `vendortrace-zstdneg` | 无 | 无 | 无 |
+| `vendortrace-lz4kd` | **2 处** | **1 处** | **1 处** |
+
+数量与补丁里的数组完全对应：
+
+```c
+#if IS_BUILTIN(CONFIG_CRYPTO_LZO)
+    "lzo", "lzo_rle",
+#endif
+#if IS_BUILTIN(CONFIG_ZRAM)
+    "zram",
+#endif
+#if IS_BUILTIN(CONFIG_ZSMALLOC)
+    "zsmalloc",
+#endif
+```
+
+⇒ 基线与 zstd 版本的模块加载器**根本没有这套黑名单**，
+只有 lz4kd 版本有；而设备上确实存在 `zram.ko` 与 `zsmalloc.ko`（见 10.7）。
+这两个事实合起来，等于「V2 产物会在启动时按名字拒绝这两个模块」已经成立，
+剩下的就只是真机验证它是否致命。
+
+
 
 
 ## 10.6 zstd 负等级：可以基本排除
