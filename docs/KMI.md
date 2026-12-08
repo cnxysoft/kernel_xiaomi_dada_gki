@@ -731,6 +731,25 @@ zram、zswap、`dm-zsmalloc`、以及大量用到 zsmalloc 的文件系统与 bi
 是 ACK 侧的 `config/dada.config` 把它改成了 `y`。
 ⇒ 修法不是把 lz4kd 去掉，而是**别把 zram 内建**（或者至少别在内建时拉黑这两个模块）。
 
+## 10.8 三个产物的符号面完全相同
+
+用 `scripts/check_module_loadability.py` 对三个产物各跑一遍
+（395 个 OEM 模块 + 各自的 `vmlinux.symvers` / `Module.symvers`）：
+
+| 产物 | 被拒的模块与缺符号 |
+|---|---|
+| `vendortrace-faithful`（基线） | `msm_drm`(`altmode_*`,`cdev_tevent_*`)、`xiaomi_touch`(`cdev_tevent_*`)、`qcom-hv-haptics`、`swr_haptics_dlkm`、`cnss2`、`icnss2`、`adsp_loader_dlkm`、`mca_qcom_smem`、`mca_hwid`、`mca_charge_mievent`、`pci-msm-drv`、`frpc-adsprpc` |
+| `vendortrace-lz4kd` | **完全相同** |
+| `vendortrace-zstdneg` | **完全相同** |
+
+内建 zram 并没有改变任何 OEM 模块的可加载性，
+而且这份「被拒清单」与原厂内核的 160/395 处在同一量级（原厂同样缺 `cdev_tevent_*` 等符号）。
+
+⇒ **破坏不在符号层**。三个变体之间唯一的差别是**运行时行为**
+（模块加载器会不会按名字拒绝 `zram` / `zsmalloc`），
+这正是 10.7 那条黑名单假设所预测的差别。
+
+
 
 ## 10.6 zstd 负等级：可以基本排除
 
