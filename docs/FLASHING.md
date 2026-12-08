@@ -182,24 +182,48 @@ adb shell cat /proc/version
 ### 5.2 原厂模块是否加载（最关键）
 
 ```bash
-adb shell ls /sys/module | wc -l
-```
-期望：**几百条**。如果是几十条，说明大部分原厂模块没加载 —— 显示/震动/WiFi 会跟着失效。
-
-```bash
-adb shell lsmod 2>/dev/null | wc -l
 adb shell cat /proc/modules | wc -l
 ```
-期望：同样几百条。
+期望：**几百条**（2026-12-08 的 V2 实测是 **609** 条）。如果是几十条，说明大部分原厂模块没加载 —— 显示/震动/WiFi 会跟着失效。
 
 ```bash
-# 关键模块逐个确认
-for m in msm_drm msm_kgsl qcom-hv-haptics swr_haptics_dlkm xiaomi_touch cnss2 icnss2 binder_linux; do
-  adb shell "ls -d /sys/module/$m 2>/dev/null || echo MISSING:$m"
+# 关键模块逐个确认（注意模块名用的是下划线，不是连字符）
+for m in msm_drm msm_kgsl qcom_hv_haptics swr_haptics_dlkm xiaomi_touch cnss2 adsp_loader_dlkm mca_qcom_smem; do
+  adb shell "grep -q \"^$m \" /proc/modules && echo LOADED:\$m || echo MISSING:\$m"
 done
 ```
-期望：`msm_drm`（显示）、`xiaomi_touch`（触摸）、`qcom-hv-haptics` / `swr_haptics_dlkm`（震动）
-**都不是 MISSING**。
+期望：`msm_drm`（显示）、`xiaomi_touch`（触摸）、`qcom_hv_haptics` / `swr_haptics_dlkm`（震动）
+**都是 LOADED**。
+
+```bash
+# 有没有模块加载失败
+adb shell su -c "dmesg | grep -Ei 'Failed to load module|Unknown symbol|version magic|disagrees|blacklisted'"
+```
+期望：**没有任何输出**。
+
+### 5.2.1 lz4kd zram 是否真的在用
+
+```bash
+adb shell su -c "cat /sys/block/zram0/comp_algorithm"   # 需要 root，SELinux 可能拦 cat，用 dd
+adb shell su -c "dd if=/sys/block/zram0/comp_algorithm bs=64 count=1 2>/dev/null"
+```
+期望：看到 `lzo lzo-rle lz4 lz4hc [lz4kd] deflate zstd`，**`[lz4kd]` 外面带方括号**（= 当前选中的压缩器）。
+
+```bash
+adb shell cat /proc/swaps
+```
+期望：`/dev/block/zram0` 在 swap 列表里并且 `Used` 非 0。
+
+### 5.2.2 KPM / SUSFS 是否在内核里
+
+```bash
+adb shell su -c "grep -ci kpm /proc/kallsyms"           # KPM：应大于 0（注意 clkpm 也会匹配，看函数名）
+adb shell su -c "grep -c lz4kd /proc/kallsyms"           # lz4kd
+adb shell su -c "dmesg | grep -i wsf"                   # WSF 锁（如果编了）
+```
+SukiSU 的 SUSFS 默认会**隐藏自己的符号**（`CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y`），
+所以 `grep susfs /proc/kallsyms` 为 0 是正常的，不代表 SUSFS 没编进去。
+
 
 ### 5.3 失败时看内核拒绝模块的原因
 
