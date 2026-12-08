@@ -19,6 +19,8 @@ _extract/
 .tmp_modules/
 # scratch: the vendor tree sources fetched for the symbol export lists
 .tmp_vendor_src/
+# scratch: the stock boot image and the stock /system_dlkm modules
+.tmp_stock/
 # scratch: the throwaway analysis scripts
 tmp_*.sh
 tmp_*.py

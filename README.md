@@ -16,25 +16,27 @@
 > 与原厂 `vendor_dlkm` / `system_dlkm` 模块的兼容性是这个仓库最核心的部分，
 > 做法和原因都写在 [docs/KMI.md](docs/KMI.md)，**改动配置前请先读一遍**。
 
-> ### ⚠️ 已知问题：2026-12 真机启动失败 —— **根因已定位：底座不对**
+> ### ⚠️ 已知问题：2026-12 真机启动失败 —— **根因仍未最终锁定，但已排除大半**
 >
 > 上一轮产物在真机上**起不来**：刷 AnyKernel3 包卡在第一屏无震动，直接
 > `fastboot flash boot boot.img` 反复重启。设备未变砖（刷回原厂 boot 正常）。
 >
-> **根因**：底座用的是**纯 ACK 树**，它不包含高通厂商私有实现
-> （`ipc_log_*`、`mca_*`、`qcom_smem_*`、`altmode_*` …）。
-> 原厂 `msm_drm.ko`（显示）、`xiaomi_touch.ko`（触摸）、
-> `qcom-hv-haptics.ko`（震动）、`cnss2.ko`（WiFi）都 import 这些符号，
-> 加载即失败 → **显示/触摸/震动/WiFi 全起不来 → 卡第一屏、无震动**，
-> 随后看门狗重启 → **反复重启**。两个症状同一个原因。
+> **已排除**（源码 + 原厂数据双重依据）：
 >
-> 已排除：内核代际不匹配、vermagic/release 串、模块签名与 AVB、符号 CRC。
-> 完整证据链见 [docs/KMI.md 第 7 节](docs/KMI.md#7-2026-12-根因结论底座错了不是补丁错了)。
+> - 内核代际不匹配、vermagic/release 串、模块签名与 AVB、符号 CRC；
+> - **打包方式**：原厂 `boot_a.img` = header v4 + raw kernel + **ramdisk 0 + dtb 0**，
+>   boot 分区确实只有内核，我们从零合成的做法是对的；
+> - **符号缺口**：用原厂内核自己的符号集（从裸 Image 里提取 kallsyms）做同样的
+>   模块可加载性分析，**原厂内核也是 160/395**，与我们完全一致 ——
+>   那 235 个模块在原厂设备上同样加载不了，设备照样正常开机。
 >
-> **修法**：改用**厂商底座**（CI 输入 `kernel_source=vendor`），
-> 它带 `CONFIG_APEX_RELAX_GKI_MODULE_KMI`，原厂模块可以原样加载。
-> 另外，**优先用原厂 `boot.img` 重打包**再刷（见
-> [docs/FLASHING.md](docs/FLASHING.md)），彻底排除打包方式这个次因。
+> **剩下的两条线**：① 我们自研的补丁/配置（zram 我们编进内核、原厂是模块；
+> lz4kd / zstd 负等级 / SukiSU / WSF）；② 我们和原厂的配置差异
+> （原厂内核带 `CONFIG_IKCONFIG_PROC=y`，整份配置能提取出来，只差 56 项）。
+>
+> **当前推荐**：先用 `kernel_source=vendor` 的**忠实复刻**产物
+> （等价于那个已知能进系统的内核）验证流水线，再逐项加回我们的特性做二分。
+> 完整记录见 [docs/KMI.md 第 8 节](docs/KMI.md#8-结论更正2026-12-08用户提供原厂-bootimg-与-system_dlkm-之后)。
 
 ---
 
