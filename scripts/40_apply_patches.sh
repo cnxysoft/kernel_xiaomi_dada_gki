@@ -122,7 +122,10 @@ for p in "${PATCH_DIR}"/0*.patch; do
 	[ -f "${p}" ] || continue
 	base="$(basename "${p}")"
 	case "${base}" in
-	0003-*)
+	0003-*|0006-*)
+		# 0003 creates the WSF driver, 0006 adds the runtime unlock to
+		# it.  Both belong together: without 0003 there is nothing for
+		# 0006 to patch.
 		if [ "${USE_WSF}" != "true" ]; then
 			log "skipping ${base} (WSF disabled)"
 			continue
