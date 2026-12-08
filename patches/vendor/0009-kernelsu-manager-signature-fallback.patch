@@ -1,0 +1,245 @@
+Let the tree crown the manager by signature, and name the package the
+released manager actually uses
+
+The vendor tree only ever crowns the APK whose package name equals
+KSU_PACKAGE_NAME: maybe_manager_apk_dir() skips every other directory and
+crown_manager() looks the package up in packages.list.  The released
+SukiSU-Nova manager is com.sukisu.nova (see manager/app/build.gradle.kts
+in SukiSU-Nova/SukiSU-Nova), while the kernel was told com.sukisu.ultra,
+which is a stale default that names no released build.  The result is that
+nothing is ever crowned, ksu_manager_appid stays KSU_INVALID_APPID,
+is_manager() stays false and the manager app reports "not installed" -
+even though the kernel side (the supercall, the extension ioctl and the
+KPM bridge) is complete.
+
+Two changes:
+
+  1. KSU_PACKAGE_NAME is com.sukisu.nova (and com.sukisu.nova.pr for the
+     PR build), the applicationId of the released manager;
+
+  2. a signature fallback, the same idea as the one upstream SukiSU-Nova
+     carries in kernel/extension/dynamic_sig_fallback.c: a second pass
+     over /data/app that crowns any APK whose v2 signing certificate is
+     in the known manager signature table, whatever its package name is.
+     The scan mirrors search_manager(), including the s_magic pinning, so
+     a bind mount inside /data/app cannot feed us an APK from another
+     filesystem.
+
+With this the official managers (SukiSU-Nova, the official KernelSU
+manager and the other signatures in the table) are all crowned, and the
+manager can reach the KPM extension ioctl.
+
+diff --git a/drivers/kernelsu/Kbuild b/drivers/kernelsu/Kbuild
+index 63a7e194f..b1d997f36 100644
+--- a/drivers/kernelsu/Kbuild
++++ b/drivers/kernelsu/Kbuild
+@@ -130,9 +130,9 @@ $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
+ 
+ KSU_IS_PR_BUILD ?= 0
+ ifeq ($(KSU_IS_PR_BUILD),0)
+-KSU_PACKAGE_NAME ?= com.sukisu.ultra
++KSU_PACKAGE_NAME ?= com.sukisu.nova
+ else
+-KSU_PACKAGE_NAME ?= com.sukisu.ultra.pr
++KSU_PACKAGE_NAME ?= com.sukisu.nova.pr
+ endif
+ KSU_EXPECTED_SIZE ?= 0x033b
+ KSU_EXPECTED_HASH ?= c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6
+diff --git a/drivers/kernelsu/manager/throne_tracker.c b/drivers/kernelsu/manager/throne_tracker.c
+index a827212c3..d51ae8aa8 100644
+--- a/drivers/kernelsu/manager/throne_tracker.c
++++ b/drivers/kernelsu/manager/throne_tracker.c
+@@ -228,6 +228,170 @@ static bool is_uid_exist(uid_t uid, char *package, void *data)
+     return exist;
+ }
+ 
++/*
++ * Signature fallback for the manager crown.
++ *
++ * track_throne() only crowns the APK whose package name equals
++ * KSU_PACKAGE_NAME.  The signature table in apk_sign.c is wider than that:
++ * the released manager, a renamed build and the official KernelSU manager
++ * all carry one of those certificates, but only one of them carries the
++ * package name the kernel was told about.  Without a second chance the
++ * manager stays uncrowned, is_manager() stays false and the manager app
++ * reports "not installed" even though the kernel side is complete.
++ *
++ * This pass looks for *any* APK under /data/app whose v2 signing
++ * certificate is in the table and crowns the package it belongs to.  It
++ * mirrors search_manager(): same root, same depth and the same s_magic
++ * pinning, so a bind mount inside /data/app cannot feed us an APK that
++ * does not live on the real data partition.
++ */
++struct sig_path {
++    char dirpath[DATA_PATH_LEN];
++    int depth;
++    struct list_head list;
++};
++
++struct sig_dir_ctx {
++    struct dir_context ctx;
++    struct list_head *path_list;
++    char *parent_dir;
++    int depth;
++    char matched[DATA_PATH_LEN];
++};
++
++static FILLDIR_RETURN_TYPE sig_actor(struct dir_context *ctx, const char *name, int namelen, loff_t off, u64 ino,
++                                     unsigned int d_type)
++{
++    struct sig_dir_ctx *c = container_of(ctx, struct sig_dir_ctx, ctx);
++    char dirpath[DATA_PATH_LEN];
++
++    if (!strncmp(name, "..", namelen) || !strncmp(name, ".", namelen))
++        return FILLDIR_ACTOR_CONTINUE;
++
++    if (d_type == DT_DIR && namelen >= 8 && !strncmp(name, "vmdl", 4) && !strncmp(name + namelen - 4, ".tmp", 4))
++        return FILLDIR_ACTOR_CONTINUE;
++
++    if (snprintf(dirpath, DATA_PATH_LEN, "%s/%.*s", c->parent_dir, namelen, name) >= DATA_PATH_LEN)
++        return FILLDIR_ACTOR_CONTINUE;
++
++    if (d_type == DT_REG && namelen == 8 && !memcmp(name, "base.apk", 8)) {
++        if (!c->matched[0])
++            strscpy(c->matched, dirpath, sizeof(c->matched));
++        return FILLDIR_ACTOR_CONTINUE;
++    }
++
++    if (d_type == DT_DIR && c->depth > 0) {
++        struct sig_path *p = kzalloc(sizeof(*p), GFP_KERNEL);
++
++        if (!p)
++            return FILLDIR_ACTOR_CONTINUE;
++
++        strscpy(p->dirpath, dirpath, DATA_PATH_LEN);
++        p->depth = c->depth - 1;
++        list_add_tail(&p->list, c->path_list);
++    }
++
++    return FILLDIR_ACTOR_CONTINUE;
++}
++
++/* Crown the uid that owns the package the signed APK belongs to. */
++static bool crown_by_package(const char *pkg, struct list_head *uid_data)
++{
++    struct uid_data *np;
++
++    list_for_each_entry(np, uid_data, list) {
++        if (strncmp(np->package, pkg, KSU_MAX_PACKAGE_NAME) == 0) {
++            pr_info("crowning manager %s (uid=%u) by signature\n", pkg, np->uid);
++            ksu_set_manager_appid(np->uid);
++            return true;
++        }
++    }
++
++    pr_warn("signed manager %s is not in packages.list\n", pkg);
++    return false;
++}
++
++static bool search_manager_by_signature(struct list_head *uid_data)
++{
++    struct list_head path_list;
++    struct sig_path root;
++    struct sig_path *pos, *n;
++    unsigned long data_app_magic = 0;
++    int i;
++    bool crowned = false;
++
++    INIT_LIST_HEAD(&path_list);
++    memset(&root, 0, sizeof(root));
++    strscpy(root.dirpath, "/data/app", DATA_PATH_LEN);
++    root.depth = 2;
++    list_add_tail(&root.list, &path_list);
++
++    for (i = 2; i >= 0 && !crowned; i--) {
++        list_for_each_entry_safe(pos, n, &path_list, list) {
++            struct sig_dir_ctx ctx = {
++                .ctx.actor = sig_actor,
++                .path_list = &path_list,
++                .parent_dir = pos->dirpath,
++                .depth = pos->depth,
++            };
++            struct file *file;
++            char pkg[KSU_MAX_PACKAGE_NAME];
++
++            if (crowned)
++                goto skip_iterate;
++
++            file = ksu_filp_open_nonotify(pos->dirpath, O_RDONLY | O_NOFOLLOW | O_NOATIME | O_DIRECTORY);
++            if (IS_ERR(file))
++                goto skip_iterate;
++
++            if (!data_app_magic) {
++                if (file->f_inode->i_sb->s_magic) {
++                    data_app_magic = file->f_inode->i_sb->s_magic;
++                } else {
++                    filp_close(file, NULL);
++                    goto skip_iterate;
++                }
++            }
++
++            if (file->f_inode->i_sb->s_magic != data_app_magic) {
++                filp_close(file, NULL);
++                goto skip_iterate;
++            }
++
++            iterate_dir(file, &ctx.ctx);
++            filp_close(file, NULL);
++
++            if (!ctx.matched[0])
++                goto skip_iterate;
++
++            if (!is_manager_apk(ctx.matched))
++                goto skip_iterate;
++
++            if (get_pkg_from_apk_dir_path(pkg, pos->dirpath) < 0)
++                goto skip_iterate;
++
++            crowned = crown_by_package(pkg, uid_data);
++
++        skip_iterate:
++            list_del(&pos->list);
++            if (pos != &root)
++                kfree(pos);
++        }
++    }
++
++    // whatever is left in the list was never visited
++    list_for_each_entry_safe(pos, n, &path_list, list) {
++        list_del(&pos->list);
++        if (pos != &root)
++            kfree(pos);
++    }
++
++    if (crowned)
++        pr_info("manager crowned by signature\n");
++
++    return crowned;
++}
++
+ void track_throne(bool prune_only)
+ {
+     mutex_lock(&throne_tracker_mutex);
+@@ -312,6 +476,11 @@ void track_throne(bool prune_only)
+             ksu_invalidate_manager_uid();
+             goto prune;
+         }
++        // The package the kernel was told about is not installed.  A
++        // manager build with a different package name still carries one of
++        // the known signatures, so give it a second chance.
++        if (search_manager_by_signature(&uid_list))
++            goto prune;
+     } else {
+         if (!ksu_is_manager_appid_valid()) {
+             need_rescan = true;
+@@ -344,6 +513,10 @@ void track_throne(bool prune_only)
+         pr_info("Searching manager " KSU_PACKAGE_NAME "...\n");
+         search_manager("/data/app", 2, &uid_list);
+         pr_info("Search manager finished\n");
++        // The package matched but its certificate is not one we know, so
++        // fall back to the signature scan and let it pick another build.
++        if (!ksu_is_manager_appid_valid() && search_manager_by_signature(&uid_list))
++            goto prune;
+     }
+ 
+ prune:

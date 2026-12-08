@@ -210,6 +210,23 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 		|| die "the KPM port patch failed to apply"
 	log "  the KPM feature, the extension ioctl and UAPI 6 are in"
 
+	# The tree crowns the manager by package name, and the name it was told
+	# (com.sukisu.ultra) is not the one the released manager uses.  The
+	# patch points it at com.sukisu.nova and adds the signature fallback
+	# that upstream SukiSU-Nova carries, so a manager whose certificate is
+	# in the known table is crowned whatever its package name is.
+	MANAGER_PATCH="${HERE}/../patches/vendor/0009-kernelsu-manager-signature-fallback.patch"
+	require_file "${MANAGER_PATCH}" "the manager crown patch"
+	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${MANAGER_PATCH}" >/dev/null \
+		|| die "the manager crown patch does not apply to the vendor tree"
+	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${MANAGER_PATCH}" >/dev/null \
+		|| die "the manager crown patch failed to apply"
+	grep -q 'KSU_PACKAGE_NAME ?= com.sukisu.nova' "${KDIR}/drivers/kernelsu/Kbuild" \
+		|| die "the manager crown patch did not set the manager package name"
+	grep -q 'search_manager_by_signature' "${KDIR}/drivers/kernelsu/manager/throne_tracker.c" \
+		|| die "the manager crown patch did not add the signature fallback"
+	log "  the manager is crowned by package name or by signature"
+
 	# The tree brings its own SUSFS; there is nothing to fetch for it.
 	SUSFS_VER="$(sed -n -E 's/^#define SUSFS_VERSION[[:space:]]+"(.*)"/\1/p' \
 		"${KDIR}/include/linux/susfs.h" | head -n1 || true)"

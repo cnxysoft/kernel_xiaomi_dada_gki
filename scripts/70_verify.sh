@@ -91,6 +91,12 @@ if [ "${USE_KPM:-true}" = "true" ]; then
 	# be in the image.
 	check_symbol 'ksu_extension_ioctl' 'the extension ioctl'
 	check_symbol 'do_kpm|sukisu_kpm_bridge' 'the KPM implementation'
+	if [ "${KERNEL_SOURCE}" = "vendor" ]; then
+		# The manager crown: the tree only crowns the package it was told
+		# about, so the signature fallback has to be in the image or the
+		# manager app reports "not installed".
+		check_symbol 'search_manager_by_signature' 'the manager signature fallback'
+	fi
 fi
 if [ "${USE_LZ4KD:-true}" = "true" ]; then
 	check_symbol 'lz4kd' 'lz4kd compressor'
