@@ -24,7 +24,9 @@ KERNEL_BRANCH="${KERNEL_BRANCH:-android15-6.6-2026-01}"
 # The sublevel the device runs (6.6.118).  Leave it empty to accept any
 # sublevel of the same KMI generation - the stock kernel of the device was
 # built in 2026-08 and a newer android15-6.6 tag can match it better.
-EXPECTED_SUBLEVEL="${EXPECTED_SUBLEVEL:-118}"
+# Note: ${VAR-default} and not ${VAR:-default}: an explicitly empty value
+# has to stay empty.
+EXPECTED_SUBLEVEL="${EXPECTED_SUBLEVEL-118}"
 EXPECTED_KMI="${EXPECTED_KMI:-8}"
 
 KDIR="${WORK}/common"
