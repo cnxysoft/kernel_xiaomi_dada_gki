@@ -21,6 +21,9 @@ source "${HERE}/lib.sh"
 WORK="${WORK:?WORK is not set}"
 KERNEL_TAG="${KERNEL_TAG:?KERNEL_TAG is not set}"
 KERNEL_BRANCH="${KERNEL_BRANCH:-android15-6.6-2026-01}"
+# The sublevel the device runs (6.6.118).  Leave it empty to accept any
+# sublevel of the same KMI generation - the stock kernel of the device was
+# built in 2026-08 and a newer android15-6.6 tag can match it better.
 EXPECTED_SUBLEVEL="${EXPECTED_SUBLEVEL:-118}"
 EXPECTED_KMI="${EXPECTED_KMI:-8}"
 
@@ -67,10 +70,20 @@ KMI="$(sed -n 's/^KMI_GENERATION=//p' "${KDIR}/build.config.common" | head -n1 |
 [ -n "${KMI}" ] || die "cannot read KMI_GENERATION from ${KDIR}/build.config.common"
 
 log "kernel sublevel: ${SUBLEVEL}   KMI generation: ${KMI}"
-[ "${SUBLEVEL}" = "${EXPECTED_SUBLEVEL}" ] \
-	|| die "expected sublevel ${EXPECTED_SUBLEVEL} (android15-6.6 KMI gen ${EXPECTED_KMI}), got ${SUBLEVEL}"
+# The KMI generation is the property that actually decides whether the OEM
+# modules of the device keep working, so it is always enforced.  The sublevel
+# is only enforced when the caller knows it (the device runs 6.6.118); a newer
+# android15-6.6 tag has a higher sublevel but the same KMI generation, and the
+# stock kernel of the device was built in 2026-08, i.e. from a much newer
+# source snapshot than the 2026-01 tag.
 [ "${KMI}" = "${EXPECTED_KMI}" ] \
 	|| die "expected KMI generation ${EXPECTED_KMI}, got ${KMI}"
+if [ -n "${EXPECTED_SUBLEVEL}" ]; then
+	[ "${SUBLEVEL}" = "${EXPECTED_SUBLEVEL}" ] \
+		|| die "expected sublevel ${EXPECTED_SUBLEVEL} (android15-6.6 KMI gen ${EXPECTED_KMI}), got ${SUBLEVEL}"
+else
+	warn "no expected sublevel given: accepting ${SUBLEVEL} as long as the KMI generation is ${EXPECTED_KMI}"
+fi
 
 require_file "${KDIR}/arch/arm64/configs/gki_defconfig" "gki_defconfig"
 require_file "${KDIR}/android/abi_gki_aarch64" "the KMI symbol list"

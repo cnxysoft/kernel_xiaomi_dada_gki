@@ -14,12 +14,15 @@ on:
   workflow_dispatch:
     inputs:
       kernel_tag:
-        description: "GKI source tag (all of them are 6.6.118 / android15-8)"
+        description: "GKI source tag (all of them are KMI generation android15-8)"
         type: choice
         options:
-          - android15-6.6-2026-01_r37   # closest to the stock build date
+          - android15-6.6-2026-01_r37   # 6.6.118, the sublevel the device runs
           - android15-6.6-2026-01_r38
           - android15-6.6-2026-01_r1
+          - android15-6.6-2026-07_r12   # newer source snapshot, same KMI generation
+          - android15-6.6-2026-07
+          - android15-6.6-lts
         default: android15-6.6-2026-01_r37
       use_susfs:
         description: "SUSFS root hiding"
@@ -35,6 +38,10 @@ on:
         default: true
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
+        type: boolean
+        default: false
+      plain:
+        description: "Bare ACK kernel: no SukiSU/SUSFS/KPM/lz4kd/WSF (bisect a boot failure)"
         type: boolean
         default: false
       kernel_name:
@@ -101,6 +108,11 @@ jobs:
       - name: Fetch the kernel source
         env:
           KERNEL_TAG: ${{ inputs.kernel_tag }}
+          # The device runs 6.6.118 (2026-01 tag).  A newer android15-6.6 tag
+          # has the same KMI generation but a higher sublevel; the stock kernel
+          # of the device was built in 2026-08, so a newer tag can match it
+          # better.  Only the 2026-01 tags are pinned to the sublevel.
+          EXPECTED_SUBLEVEL: ${{ startsWith(inputs.kernel_tag, 'android15-6.6-2026-01') && '118' || '' }}
         run: bash ./scripts/00_fetch_kernel.sh
 
       - name: Fetch the toolchain
@@ -108,39 +120,41 @@ jobs:
 
       - name: Integrate SukiSU, SUSFS and KPM
         env:
-          USE_SUSFS: ${{ inputs.use_susfs }}
-          USE_KPM: ${{ inputs.use_kpm }}
+          USE_SUKISU: ${{ !inputs.plain }}
+          USE_SUSFS: ${{ !inputs.plain && inputs.use_susfs || false }}
+          USE_KPM: ${{ !inputs.plain && inputs.use_kpm || false }}
         run: bash ./scripts/20_apply_sukisu_susfs.sh
 
       - name: Integrate lz4kd
         env:
-          USE_LZ4KD: ${{ inputs.use_lz4kd }}
+          USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
         run: bash ./scripts/30_apply_lz4kd.sh
 
       - name: Apply the local patches
         env:
           PATCH_DIR: ${{ github.workspace }}/patches
-          USE_WSF: ${{ inputs.use_wsf }}
+          USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
         run: bash ./scripts/40_apply_patches.sh
 
       - name: Apply the configuration
         env:
-          USE_WSF: ${{ inputs.use_wsf }}
+          USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
         env:
-          USE_SUSFS: ${{ inputs.use_susfs }}
-          USE_KPM: ${{ inputs.use_kpm }}
-          USE_LZ4KD: ${{ inputs.use_lz4kd }}
-          USE_WSF: ${{ inputs.use_wsf }}
+          USE_SUKISU: ${{ !inputs.plain }}
+          USE_SUSFS: ${{ !inputs.plain && inputs.use_susfs || false }}
+          USE_KPM: ${{ !inputs.plain && inputs.use_kpm || false }}
+          USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
+          USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
         run: bash ./scripts/60_build.sh
 
       - name: Verify the kernel
         env:
-          USE_SUSFS: ${{ inputs.use_susfs }}
-          USE_LZ4KD: ${{ inputs.use_lz4kd }}
-          USE_WSF: ${{ inputs.use_wsf }}
+          USE_SUSFS: ${{ !inputs.plain && inputs.use_susfs || false }}
+          USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
+          USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
         run: bash ./scripts/70_verify.sh
 
       - name: Package the artifacts
@@ -150,16 +164,16 @@ jobs:
           KERNEL_NAME: ${{ inputs.kernel_name }}
           FORMATS: ${{ inputs.formats }}
           KERNEL_TAG: ${{ inputs.kernel_tag }}
-          USE_SUSFS: ${{ inputs.use_susfs }}
-          USE_KPM: ${{ inputs.use_kpm }}
-          USE_LZ4KD: ${{ inputs.use_lz4kd }}
-          USE_WSF: ${{ inputs.use_wsf }}
+          USE_SUSFS: ${{ !inputs.plain && inputs.use_susfs || false }}
+          USE_KPM: ${{ !inputs.plain && inputs.use_kpm || false }}
+          USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
+          USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
         run: bash ./scripts/80_package.sh
 
       - name: Upload the artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Mi15-Dada-${{ inputs.kernel_tag }}-${{ inputs.use_susfs && 'susfs' || 'nosusfs' }}
+          name: Mi15-Dada-${{ inputs.kernel_tag }}-${{ inputs.plain && 'plain' || inputs.use_susfs && 'susfs' || 'nosusfs' }}
           path: /home/runner/gki-work/artifacts/*
           if-no-files-found: error
           retention-days: 30

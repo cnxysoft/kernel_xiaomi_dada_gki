@@ -1,0 +1,264 @@
+# 刷机指南（Xiaomi 15 / dada）
+
+本文只讲**怎么把内核刷进去、怎么安全回退、以及刷完怎么确认模块加载是否恢复**。
+刷不起来的根因分析见 [docs/KMI.md](KMI.md)。
+
+---
+
+## 0. 先备份原厂 boot（必做，2 分钟）
+
+设备变砖时唯一的救命稻草就是原厂 `boot` 镜像。
+
+```bash
+# 1) 手机进 fastboot（关机后按住 音量下 + 电源，或用 adb reboot bootloader）
+fastboot devices                       # 期望输出：<序列号>	fastboot
+
+# 2) 备份原厂 boot（如果设备是 A/B 分区，两个 slot 都备份）
+fastboot fetch boot boot_stock.img
+fastboot fetch --slot=b boot boot_stock_b.img
+
+# 3) 顺便确认分区布局（关键：要确认 boot 分区里到底有没有 ramdisk / dtb）
+fastboot getvar all 2>&1 | grep -Ei 'partition-size:(boot|init_boot|vendor_boot|vbmeta|system_dlkm|vendor_dlkm)|has-slot|slot-count'
+```
+
+**期望输出**（不同固件会有差异，重点看 `partition-size:init_boot` 是否 > 0）：
+
+```
+partition-size:boot:        0x0000000008000000
+partition-size:init_boot:   0x0000000002000000
+partition-size:vendor_boot: 0x0000000008000000
+has-slot: yes
+slot-count: 2
+```
+
+### 2 分钟看懂原厂 boot.img 里有什么
+
+在电脑上（仓库根目录）：
+
+```bash
+python3 scripts/inspect_bootimg.py boot_stock.img
+```
+
+输出会告诉你：
+
+| 字段 | 含义 | 为什么要看 |
+|---|---|---|
+| `header version` | 0/1/2/3/4 | v3+ 没有 load address 和 page size，v0–v2 有 |
+| `page size` | 2048 / 4096 | 决定 payload 怎么对齐 |
+| `ramdisk size` | 通常 0 | **非 0 就说明 boot 分区里带 ramdisk**，从零合成的 boot.img 会缺东西 |
+| `kernel address` / `ramdisk address` | v0–v2 才有 | bootloader 按这个地址加载 |
+| `compression` | raw / gzip / lz4 / zstd | 原厂内核是不是压缩过的 |
+| `appended DTB` | yes/no | 原厂内核后面是不是**拼了设备树**（`Image.gz-dtb` 这种） |
+| `stock release` | 原厂 `uname -r` | 用来对齐内核 release 串 |
+
+> **这是本仓库最重要的一次检查。**
+> 之前我们默认「boot 分区只有内核、ramdisk 在 init_boot」，**这个假设从未在真机上验证过**；
+> 从零合成的 boot.img 一旦缺 ramdisk 或缺设备树，现象就是「卡第一屏、连震动都没有」。
+
+---
+
+## 1. 推荐的刷法：用原厂 boot.img 重打包（推荐）
+
+不要用从零合成的 boot.img。用原厂镜像重打包，**只换内核**，其余（ramdisk / 设备树 /
+cmdline / os_version / load address）**逐字节保留**。
+
+```bash
+# 1) 从 CI 产物里取内核
+#    Artifacts → Mi15-Dada-<tag>-<flags> → Image-Mi15-Dada-<release>
+
+# 2) 重打包
+python3 scripts/mkbootimg.py \
+    --kernel  Image-Mi15-Dada-6.6.118-android15-8-4k \
+    --stock   boot_stock.img \
+    --out     boot.img
+
+# 3) 确认结果
+python3 scripts/inspect_bootimg.py boot.img
+```
+
+然后按下面第 3 节刷入。
+
+---
+
+## 2. 备选：直接刷从零合成的 boot.img
+
+CI 产物里的 `boot.img` 就是这种（header v3、只有内核）。
+**只有在 `inspect_bootimg.py` 确认原厂 boot 里 ramdisk=0 且没有附加设备树时才可用。**
+
+---
+
+## 3. 刷入步骤
+
+### 3.1 进 fastboot 并确认当前 slot
+
+```bash
+adb reboot bootloader
+fastboot getvar current-slot        # 期望：a 或 b
+fastboot getvar unlocked             # 期望：yes
+```
+
+### 3.2 AVB / vbmeta
+
+这台机器之前能直接刷第三方内核 img，说明**解锁状态下 bootloader 已经接受未签名镜像**，
+**vbmeta 那一步多半不需要**。但如果出现下面任一现象，就补上 vbmeta：
+
+- `fastboot flash boot boot.img` 直接报 `Verification failed`
+- 能刷进去但卡在开机图，日志里有 `dm-verity` / `Verification failed`
+
+```bash
+# 只有需要时才做。CI 产物里有 vbmeta_disabled.img（flags 3 = disable-verity + disable-verification）
+fastboot flash vbmeta vbmeta_disabled.img
+# A/B 设备如果提示找不到分区，按当前 slot 指定：
+fastboot flash --slot=all vbmeta vbmeta_disabled.img
+```
+
+> 分区名是 `vbmeta`（不是 `vbmeta_a`/`vbmeta_b`，除非 fastboot 明确报错要求）。
+> **顺序：先 vbmeta，后 boot。** 反过来刷，bootloader 会先用旧 vbmeta 去校验新 boot，
+> 结果一样失败。
+
+### 3.3 刷内核
+
+```bash
+# 方案 A：boot.img（推荐用第 1 节重打包出来的那个）
+fastboot flash boot boot.img
+# 如果是 A/B 设备，另一个 slot 也刷一份，避免 OTA 切回去
+fastboot flash --slot=all boot boot.img
+
+# 方案 B：只刷内核本体（AnyKernel3 也走这条路）
+fastboot flash boot Image-Mi15-Dada-6.6.118-android15-8-4k
+```
+
+### 3.4 重启
+
+```bash
+fastboot reboot
+```
+
+---
+
+## 4. 回退（起不来时）
+
+**只要原厂 boot 还在原位，回退是一秒钟的事：**
+
+```bash
+adb reboot bootloader
+fastboot flash boot boot_stock.img
+fastboot reboot
+```
+
+如果刷了 vbmeta_disabled.img，也刷回原厂 vbmeta：
+
+```bash
+fastboot fetch vbmeta vbmeta_stock.img     # 备份过才用
+fastboot flash vbmeta vbmeta_stock.img
+```
+
+**不要**动 `init_boot` / `vendor_boot` / `system_dlkm` / `vendor_dlkm` —— 本仓库只换 `boot`。
+
+---
+
+## 5. 刷完的验证清单
+
+刷完开机后，用下面这组命令确认「原厂模块加载是否恢复」。
+**每条都写了期望输出**，对照着看。
+
+### 5.1 内核本身
+
+```bash
+adb shell uname -r
+```
+期望：`6.6.118-android15-8-4k`（或你改过的 release 串），**必须是 `6.6.118` 开头**。
+
+```bash
+adb shell cat /proc/version
+```
+期望：能看到 `clang version 18.0.0`、内核版本 `6.6.118`、以及 `#1 SMP PREEMPT`。
+
+### 5.2 原厂模块是否加载（最关键）
+
+```bash
+adb shell ls /sys/module | wc -l
+```
+期望：**几百条**。如果是几十条，说明大部分原厂模块没加载 —— 显示/震动/WiFi 会跟着失效。
+
+```bash
+adb shell lsmod 2>/dev/null | wc -l
+adb shell cat /proc/modules | wc -l
+```
+期望：同样几百条。
+
+```bash
+# 关键模块逐个确认
+for m in msm_drm msm_kgsl qcom-hv-haptics swr_haptics_dlkm xiaomi_touch cnss2 icnss2 binder_linux; do
+  adb shell "ls -d /sys/module/$m 2>/dev/null || echo MISSING:$m"
+done
+```
+期望：`msm_drm`（显示）、`xiaomi_touch`（触摸）、`qcom-hv-haptics` / `swr_haptics_dlkm`（震动）
+**都不是 MISSING**。
+
+### 5.3 失败时看内核拒绝模块的原因
+
+```bash
+adb shell dmesg | grep -Ei 'version magic|Unknown symbol|disagrees about version|invalid module format|module verification failed' | tail -40
+```
+- 出现 `version magic '...' should be '...'` → 内核 release 串对不上（见 KMI.md）
+- 出现 `Unknown symbol: xxx` → 内核缺少原厂模块需要的导出符号（多为厂商私有符号）
+- 出现 `disagrees about version of symbol` → 符号 CRC 不一致（本仓库已跳过该检查，出现即异常）
+- 出现 `module verification failed` → 模块签名问题（本仓库默认 `CONFIG_MODULE_SIG_PROTECT=n`，不该出现）
+
+### 5.4 系统是否真的起来了
+
+```bash
+adb shell getprop sys.boot_completed
+```
+期望：`1`。
+
+```bash
+adb shell dumpsys SurfaceFlinger --list 2>/dev/null | head
+adb shell dumpsys display 2>/dev/null | grep -i 'mDisplayId\|device' | head
+```
+期望：能列出显示设备。
+
+---
+
+## 6. 起不来时的最小成本排查顺序
+
+按这个顺序做，每一步只改一个变量：
+
+1. **先确认是内核还是打包**：`fastboot flash boot boot_stock.img` 能开机 → 打包/内核问题；
+   不能开机 → 与本仓库无关（分区或固件问题）。
+2. **换成用原厂 boot 重打包的镜像**（第 1 节）。如果这样能开机 → 之前是 boot.img 缺
+   ramdisk / 设备树，不是内核的问题。
+3. **关掉所有自研特性再试**：CI 里把 `use_susfs`、`use_kpm`、`use_lz4kd`、`use_wsf`
+   全部设为 false，只留最纯的 ACK 内核（+SukiSU）。能开机 → 某个自研补丁的问题；
+   仍不能开机 → 与自研补丁无关。
+4. **换基线**：把 `kernel_tag` 换成更接近原厂构建时间的 android15-6.6 tag
+   （例如 6.6.139 一代），原厂内核是 2026-08 构建的，2026-01 的 r37 偏旧。
+5. **拿日志**：`adb shell dmesg`（如果能进系统）或从 ramoops 里取：
+
+```bash
+adb shell su -c 'ls -l /sys/fs/pstore/ 2>/dev/null'
+adb shell su -c 'cat /sys/fs/pstore/console-ramoops-0 2>/dev/null | tail -100'
+```
+期望：能看到上一次启动的内核日志（panic / oops / 模块加载失败原因）。
+
+---
+
+## 7. 模块符号体检（定位「Unknown symbol」）
+
+仓库里带了工具，可以把原厂模块和我们的内核导出符号表对比：
+
+```bash
+# 1) 原厂模块（adb pull /vendor/lib/modules 或 /vendor_dlkm/lib/modules）
+adb pull /vendor/lib/modules ./vendor_modules
+
+# 2) 我们内核的完整符号表（CI 里加 build_modules=true，或本地 make modules）
+#    Module.symvers = 所有模块的导出；vmlinux.symvers = 内建的导出
+python3 scripts/check_module_symbols.py \
+    --modules ./vendor_modules \
+    --symvers out/Module.symvers out/vmlinux.symvers
+```
+
+输出会列出**我们内核没有导出、但原厂模块需要的符号**，并按「有多少模块依赖它」排序。
+纯 ACK 树缺的大多是厂商私有符号（`altmode_*`、`ipc_log_*`、`mca_*`、`llcc_*`、
+`drm_dp_atomic_get_mst_payload_state` …），这类符号只能由厂商自己的内核提供。

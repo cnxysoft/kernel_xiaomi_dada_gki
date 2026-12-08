@@ -74,7 +74,9 @@ assert_config CONFIG_TRIM_UNUSED_KSYMS n
 assert_config CONFIG_RANDSTRUCT n
 assert_config CONFIG_ZRAM y
 assert_config CONFIG_CRYPTO_ZSTD y
-assert_config CONFIG_KSU y
+if [ "${USE_SUKISU:-true}" = "true" ]; then
+	assert_config CONFIG_KSU y
+fi
 if [ "${USE_KPM:-true}" = "true" ]; then
 	assert_config CONFIG_KPM y
 fi

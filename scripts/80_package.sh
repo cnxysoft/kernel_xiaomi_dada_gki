@@ -7,9 +7,19 @@
 #   vbmeta_disabled.img       optional, lets an unlocked bootloader accept
 #                             the unsigned boot image
 #
-# The boot image is built from scratch (header v3, kernel only) because the
-# boot partition of the Xiaomi 15 carries nothing but the kernel: the generic
-# ramdisk is on init_boot and the vendor ramdisk on vendor_boot.
+# The boot image is normally built from scratch (header v3, kernel only).
+#
+# That is only correct when the boot partition of the device carries nothing
+# but the kernel: on a GKI device the generic ramdisk is on init_boot and the
+# vendor ramdisk on vendor_boot.  That layout was assumed, never verified on
+# the device, and a boot image without the ramdisk or without the device tree
+# does not boot.
+#
+# When a stock boot image is available (STOCK_BOOT=/path/to/stock_boot.img)
+# the packaging repacks it instead: the stock image is kept byte for byte and
+# only the kernel payload is replaced.  That is the safe way to produce a
+# bootable image, and scripts/inspect_bootimg.py shows what the stock image
+# actually contains.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +38,9 @@ BOOT_CMDLINE="${BOOT_CMDLINE:-}"
 # understands v4.  A v4 image without the GKI signature is the one case that
 # some ABL implementations reject outright.
 BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-3}"
+# Optional: the stock boot image of the device.  When it is given, the boot
+# image is produced by replacing the kernel inside the stock image.
+STOCK_BOOT="${STOCK_BOOT:-}"
 
 require_file "${IMAGE}" "the kernel image"
 mkdir -p "${OUTDIR}"
@@ -46,13 +59,26 @@ fi
 
 # ------------------------------------------------------------------- boot.img
 if has bootimg; then
-	log "building boot.img"
-	python3 "${HERE}/mkbootimg.py" \
-		--kernel "${IMAGE}" \
-		--out "${OUTDIR}/boot.img" \
-		--cmdline "${BOOT_CMDLINE}" \
-		--header-version "${BOOT_HEADER_VERSION}"
+	if [ -n "${STOCK_BOOT}" ]; then
+		[ -f "${STOCK_BOOT}" ] || die "the stock boot image ${STOCK_BOOT} does not exist"
+		log "building boot.img from the stock image ${STOCK_BOOT}"
+		python3 "${HERE}/mkbootimg.py" \
+			--kernel "${IMAGE}" \
+			--stock "${STOCK_BOOT}" \
+			--out "${OUTDIR}/boot.img"
+		python3 "${HERE}/inspect_bootimg.py" "${OUTDIR}/boot.img"
+	else
+		log "building boot.img"
+		warn "no stock boot image given: the boot image is synthesised from scratch (header v3, kernel only)."
+		warn "If the device does not boot with it, repack it with scripts/mkbootimg.py --stock."
+		python3 "${HERE}/mkbootimg.py" \
+			--kernel "${IMAGE}" \
+			--out "${OUTDIR}/boot.img" \
+			--cmdline "${BOOT_CMDLINE}" \
+			--header-version "${BOOT_HEADER_VERSION}"
+	fi
 
+	if [ -z "${STOCK_BOOT}" ]; then
 	# The header has to follow the AOSP layout exactly, otherwise the
 	# bootloader refuses the image.  Check it instead of trusting it.
 	python3 - "${OUTDIR}/boot.img" "${IMAGE}" "${BOOT_HEADER_VERSION}" <<'PY' || die "the boot.img header is broken"
@@ -94,6 +120,7 @@ if payload != open(kernel_path, "rb").read():
 print("boot.img header: v%d, header_size %d, os_version 0x%08x, kernel %d bytes"
       % (hversion, hsize, os_version, ksize))
 PY
+	fi
 
 	# A self built image carries no valid AVB footer, so the stock
 	# bootloader refuses it.  On an unlocked device the standard way out is

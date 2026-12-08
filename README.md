@@ -16,6 +16,20 @@
 > 与原厂 `vendor_dlkm` / `system_dlkm` 模块的兼容性是这个仓库最核心的部分，
 > 做法和原因都写在 [docs/KMI.md](docs/KMI.md)，**改动配置前请先读一遍**。
 
+> ### ⚠️ 已知问题：2026-12 真机启动失败（尚未定位到唯一根因）
+>
+> 上一轮产物在真机上**起不来**：刷 AnyKernel3 包卡在第一屏无震动，直接
+> `fastboot flash boot boot.img` 反复重启。设备未变砖（刷回原厂 boot 正常）。
+>
+> 已用源码和原厂模块逐条排查，**已排除**：内核代际不匹配、vermagic/release 串、
+> 模块签名与 AVB、符号 CRC。**仍未定位**，剩余候选与验证顺序见
+> [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)。
+>
+> **在定位之前，请按 [docs/FLASHING.md](docs/FLASHING.md) 的流程操作**：
+> 先 `fastboot fetch boot` 备份原厂镜像，再用
+> `scripts/mkbootimg.py --stock boot_stock.img` 重打包后刷。
+> 之前从零合成的 boot.img 依赖「boot 分区只有内核」这个**从未在真机上验证过**的假设。
+
 ---
 
 ## 特性
@@ -79,18 +93,37 @@ gh workflow run Build_Kernel.yml -R cnxysoft/kernel_xiaomi_dada_gki \
 
 ## 刷入方法
 
-> **先备份原厂 `boot.img`**（`fastboot flash backup` 或从原厂固件里提取）。
-> 刷坏变砖责任自负；本仓库的内核只做本地编译验证，**没有在真机上做过完整测试**。
+> **先备份原厂 `boot.img`**：`fastboot fetch boot boot_stock.img`（见 [docs/FLASHING.md](docs/FLASHING.md)）。
+> 刷坏变砖责任自负；本仓库的内核**在真机上启动失败过一次**，根因排查见
+> [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)。
 
-### 方式一：fastboot（推荐先试这个）
+### 方式零：用原厂 boot.img 重打包（**当前最推荐**）
+
+原厂 `boot.img` 里到底有没有 ramdisk、有没有拼在后面的设备树，之前**从未验证过**。
+从零合成的 boot.img 一旦缺东西，表现就是「卡第一屏、连震动都没有」。
+所以先抓原厂镜像，再只换内核：
+
+```bash
+fastboot fetch boot boot_stock.img
+python3 scripts/inspect_bootimg.py boot_stock.img        # 看清楚里面有什么
+
+python3 scripts/mkbootimg.py \
+    --kernel Image-Mi15-Dada-6.6.118-android15-8-4k \
+    --stock  boot_stock.img \
+    --out    boot.img
+```
+
+重打包只替换内核 payload，**头部版本、加载地址、page size、ramdisk、附加设备树、
+cmdline、os_version 全部逐字节保留**。
+
+### 方式一：fastboot
 
 ```bash
 adb reboot bootloader
 fastboot devices
 
-# 小米 15 的 bootloader 会校验 boot 分区的 AVB 签名，自编译镜像没有 OEM 签名，
-# 需要先刷一个关闭校验的 vbmeta（仅在已解锁的设备上有效）
-fastboot flash --disable-verity --disable-verification vbmeta vbmeta_disabled.img
+# 只有在 bootloader 拒绝未签名镜像时才需要（这台机器实测不需要）：
+# fastboot flash --disable-verity --disable-verification vbmeta vbmeta_disabled.img
 
 fastboot flash boot boot.img
 fastboot reboot
@@ -100,16 +133,22 @@ fastboot reboot
 
 1. 先确认 `fastboot getvar unlocked` 输出 `unlocked`；
 2. 用原厂 `boot.img` 先刷回去验证 bootloader 本身没问题；
-3. 确认已按上面刷了关闭校验的 vbmeta。
+3. 确认已按上面刷了关闭校验的 vbmeta；
+4. 改用「方式零」重打包后再试。
 
-### 方式二：Recovery / 管理器刷 AnyKernel3（更保守，推荐先用这个）
+### 方式二：Recovery / 管理器刷 AnyKernel3
 
 用 SukiSU / KernelSU 管理器自带的「刷入内核」功能，或者在任意 TWRP/OrangeFox recovery 里刷
 `AnyKernel3-*.zip`（脚本只改 `boot`，不动 `init_boot` 和 `vendor_boot`）。
 
-这条路径更稳的原因：AnyKernel3 是用 `magiskboot` **拆开原厂 `boot.img` 再把新内核塞回去**，
+这条路径会用 `magiskboot` **拆开原厂 `boot.img` 再把新内核塞回去**，
 所以原厂的头部版本、加载地址、分区布局全部保留，只是 kernel 换掉了。而 `方式一` 的
 `boot.img` 是从零合成的，格式对不对全看打包器。
+
+> ⚠️ **但这条路径也有坑**：AnyKernel3 只拿到一个裸 `Image` 时，如果原厂内核是
+> `Image.gz-dtb`（设备树拼在压缩内核后面），AK3 只会把内核换成我们的裸 `Image`，
+> **附加的设备树就丢了** —— 表现同样是「卡第一屏、没震动」。
+> 所以先用 `scripts/inspect_bootimg.py` 看清原厂镜像里有什么，再决定怎么刷。
 
 > 关于 `boot.img` 的头部格式：Android 的 boot image 从 **v3** 开始就不再带加载地址、
 > 页大小和产品名了（改成 `header_size` / `reserved` / `cmdline[1536]`），只有 v0~v2 才有
@@ -120,6 +159,9 @@ fastboot reboot
 > 选 v3 而不是 v4 的原因：v4 多了 `signature_size` 字段，本仓库不签 GKI 签名
 > （`signature_size = 0`），而**没有签名的 v4 镜像是部分 ABL 会直接拒绝的**；
 > v3 没有签名概念，未签名的内核反而是最容易被接受的。
+>
+> 带 `--stock` 时，打包器会保留原厂镜像的**全部**头部字段（v0~v4 都支持），
+> 只替换 kernel payload，因此不存在「头部猜错」的问题。
 
 ---
 
@@ -157,8 +199,11 @@ scripts/50_config.sh                 应用本地配置
 scripts/60_build.sh                  make gki_defconfig && make Image
 scripts/70_verify.sh                 校验产物里的特性
 scripts/80_package.sh                生成 boot.img / AnyKernel3 / Image
-scripts/mkbootimg.py                 按 AOSP v3 布局写 boot image 的打包器
-docs/KMI.md                          模块兼容性与 KMI 说明
+scripts/mkbootimg.py                 boot image 打包器（支持 --stock 用原厂镜像重打包）
+scripts/inspect_bootimg.py           boot image 解析器（头部、ramdisk、设备树、release 串）
+scripts/check_module_symbols.py      原厂模块 vs 我们内核的导出符号体检
+docs/KMI.md                          模块兼容性与 KMI 说明（含真机启动失败排查记录）
+docs/FLASHING.md                     刷机、备份、回退与验证清单
 docs/WSF.md                          WSF 防降级锁说明
 ```
 
@@ -182,13 +227,20 @@ docs/WSF.md                          WSF 防降级锁说明
 - `vbmeta_disabled.img` 用 AOSP 官方 `avbtool` 生成，`avbtool info_image` 读回 `Flags: 3`
   （disable verity + disable verification）；
 - `crypto/zstd.c`、`kernel/module/version.c`、`kernel/module/gki_module.c`、`drivers/block/zram/Kconfig` 等关键文件已逐行核对；
-- 模块加载路径（vermagic、`same_magic()`、`check_version()`、protected exports 机制）已对着源码确认。
+- 模块加载路径（vermagic、`same_magic()`、`check_version()`、protected exports 机制）已对着源码确认；
+- **原厂 `vendor/lib/modules` 的 395 个模块已逐个解析**，与本内核的完整导出符号表
+  （17116 个符号）比对，缺失符号清单见 [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)；
+- `scripts/inspect_bootimg.py` / `mkbootimg.py --stock` / `check_module_symbols.py`
+  已在 395 个真实模块和真实 boot image 上跑通。
 
 **未验证**
 
-- **没有在真机上刷过**：本轮没有 Xiaomi 15 设备可用，产物只做到「编译通过 + 静态校验通过」；
-- AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同）；
-- 合成的 `boot.img` 未做实机验证（AnyKernel3 那条路径风险更低，因为它是拿原厂 `boot.img` 改的）；
+- ⚠️ **真机启动失败过一次**（2026-12）：AnyKernel3 与 `fastboot flash boot` 两种刷法都起不来。
+  根因**尚未定位**，剩余候选与验证顺序见 [docs/KMI.md 第 6 节](docs/KMI.md#6-2026-12-真机启动失败排查记录)；
+- 原厂 `boot.img` 的实际布局（有没有 ramdisk、有没有附加设备树）**尚未在真机上确认**，
+  请按 [docs/FLASHING.md](docs/FLASHING.md) 抓一份原厂镜像再看；
+- AVB：`vbmeta_disabled.img` 能否被小米 15 的 ABL 接受未做实机验证（不同 ROM/解锁状态表现可能不同），
+  但这台机器实测本来就能接受未签名的第三方内核，**大概率不需要**；
 - WSF 防降级锁是**实验性功能，默认不编译**（工作流 `use_wsf=false`）。即使手动打开，它也是本仓库自研、无公开上游、没有真机验证的代码，见 [docs/WSF.md](docs/WSF.md)；
 - `memcomp`（6.12 → 6.6 回移）不在本轮范围内，可行性评估见下面的「关于 memcomp」。
 

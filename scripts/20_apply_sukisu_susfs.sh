@@ -24,6 +24,9 @@ KDIR="${WORK}/common"
 
 USE_SUSFS="${USE_SUSFS:-true}"
 USE_KPM="${USE_KPM:-true}"
+# A bare ACK build (no root, no SUSFS, no KPM) is the reference point when a
+# boot failure has to be bisected.
+USE_SUKISU="${USE_SUKISU:-true}"
 KSU_REF="${KSU_REF:-6c5603f0}"
 KSU_REPOS=(
 	"${KSU_REPO:-https://github.com/SukiSU-Nova/SukiSU-Nova.git}"
@@ -44,6 +47,13 @@ SUSFS_REPOS=(
 
 [ -d "${KDIR}/drivers" ] || die "expected the kernel tree at ${KDIR}"
 KSU_DIR="${WORK}/KernelSU"
+
+if [ "${USE_SUKISU}" != "true" ]; then
+	log "SukiSU disabled: building a bare ACK kernel (no root, no SUSFS, no KPM)"
+	echo "KSU_SHA=none" >>"${GITHUB_ENV:-/dev/null}"
+	echo "SUSFS_VERSION=none" >>"${GITHUB_ENV:-/dev/null}"
+	exit 0
+fi
 
 # ------------------------------------------------------------------- SukiSU
 if [ ! -d "${KSU_DIR}/.git" ]; then

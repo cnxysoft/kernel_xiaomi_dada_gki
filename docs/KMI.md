@@ -119,3 +119,97 @@ Android GKI 对「受保护符号」有一套机制（`kernel/module/gki_module.
   内建的 `zram`/`zsmalloc`/`lzo` 加进模块黑名单，避免原厂 `zram.ko` 与内建 zram 冲突。
 - **没有改 `init_boot` / `vendor_boot`**：这两个分区保持原厂，所以
   Magisk / KernelSU 的 ramdisk 注入、vendor 服务都保持原样。
+
+---
+
+# 6. 2026-12 真机启动失败：排查记录
+
+> 这一节记录 2026-12 那次「刷完起不来」的完整排查结论，
+> **已确认的**和**仍待确认的**分开写，避免把推测当结论。
+
+## 6.1 现象
+
+| 刷法 | 现象 |
+|---|---|
+| AnyKernel3 包（保留原厂头部与 ramdisk，只换内核） | 连开机震动都没有，卡在第一屏，进不了系统 |
+| `fastboot flash boot boot.img` | 反复重启 |
+
+设备未变砖：刷回原厂 `boot.img` 可正常开机。
+设备环境：HyperOS 4 / Android 17，已解锁，之前用第三方内核 img 直接刷 `boot_a` 可以开机，
+**没动过 AVB / vbmeta**。
+
+## 6.2 已排除的假设（有源码或实测依据）
+
+| 假设 | 结论 | 依据 |
+|---|---|---|
+| 内核代际不匹配（设备是 6.12 / android16） | ❌ 排除 | 真机 `uname -r` = `6.6.118-android15-8-gf72a02f47f4b-abogki551678766-4k`，KMI 就是 android15-8、6.6.118、4K 页、clang r510928，与本仓库基线一致 |
+| vermagic / release 串不匹配 | ❌ 排除 | `kernel/module/version.c` 的 `same_magic()` 在模块带 CRC 时**跳过 UTS_RELEASE 那一段**再比后面的 token；实测原厂模块 vermagic 是 `6.6.57-android15-8-4k`，跑在 6.6.118 内核上照样加载 |
+| 模块签名 / AVB | ❌ 排除 | `kernel/module/signing.c` 有 Android GKI 补丁：`CONFIG_MODULE_SIG_PROTECT=n` 时，签名不可信只 `security_locked_down()`，不拒绝加载；且这台机器本来就接受未签名内核 |
+| 符号 CRC 不一致 | ❌ 排除 | `patches/0001` 已经跳过 `check_version()` 的 CRC 比对 |
+| boot.img 头部字段错 | ❓ 未排除 | 之前**从未在真机上验证过**原厂 boot 分区里有没有 ramdisk / 附加设备树；AnyKernel3 也失败说明问题不在头部，但两种刷法共用同一个内核镜像 |
+
+## 6.3 已确认的事实
+
+1. **设备原厂内核**：6.6.118 / KMI android15-8 / 4K 页 / clang r510928，
+   构建于 2026-08-27，`kleaf` 构建（`+pgo +bolt +lto +mlgo`）。
+2. **原厂 `vendor/lib/modules` 一共 395 个 `.ko`**（已拉到本地分析）。
+   其中 279 个 vermagic 是 `6.6.57-android15-8-gac38060c57b2-4k`，
+   103 个是 `6.6.57-android15-8-4k`，13 个是 `6.6.57-4k-gac38060c57b2`。
+3. **符号缺口**：把 395 个模块的未定义符号和本内核的完整导出表
+   （`vmlinux.symvers` + `Module.symvers`，共 17116 个符号）对比，
+   **有 1834 个符号本内核没有导出**，其中被多个模块依赖的有：
+
+   | 缺失符号 | 依赖模块数 | 性质 |
+   |---|---|---|
+   | `__mca_log_err` / `__mca_log_info` / `mca_*` | 44 / 39 / 26 | 厂商私有（高通 MCA 框架） |
+   | `ipc_log_context_create` / `ipc_log_string` / `ipc_log_context_destroy` | 40 / 41 / 33 | 厂商私有（高通 IPC log） |
+   | `qcom_register_ssr_notifier` / `qcom_unregister_ssr_notifier` | 19 / 17 | 厂商私有（高通 SSR） |
+   | `cdev_tevent_*` | 16 | 厂商私有（充电/音频事件） |
+   | `coresight_*` | 16 | 厂商私有 |
+   | `qmi_handle_init` / `qmi_response_type_v01_ei` | 16 / 16 | 厂商私有（高通 QMI） |
+   | `qcom_smem_get` | 15 | 厂商私有 |
+   | `altmode_register_client` / `altmode_send_data` | — | 厂商私有（USB-C altmode） |
+   | `drm_dp_atomic_get_mst_payload_state` / `drm_dp_mst_*` | — | 厂商私有（高通 DRM 扩展） |
+   | `llcc_*` / `mmrm_*` / `synx_*` / `qtee_shmbridge_*` | — | 厂商私有 |
+   | `walt_get_cpus_in_state1` | — | 厂商私有调度器 |
+   | `__traceiter_*` / `__tracepoint_rmnet_*` | — | 厂商私有 tracepoint |
+
+   **这些符号在 ACK 官方树里根本不存在**（逐个 grep 确认：`NOT-IN-ACK`），
+   只存在于小米的私有内核代码树里。
+
+   **受影响的、开机必需的原厂模块**：
+
+   | 模块 | 作用 | 缺失的典型符号 |
+   |---|---|---|
+   | `msm_drm.ko` | **显示** | `altmode_*`、`drm_dp_mst_*`、`llcc_*`、`hdcp1_*`、`synx_*` …（上百个） |
+   | `xiaomi_touch.ko` | **触摸** | `cdev_tevent_*`、`panel_event_notifier_*` |
+   | `qcom-hv-haptics.ko` / `swr_haptics_dlkm.ko` | **震动/触感** | `cdev_tevent_*`、`qcom_register_ssr_notifier` |
+   | `cnss2.ko` / `icnss2.ko` | **WiFi** | `mhi_*`、`qmi_*`、`wlfw_*`（上百个） |
+   | `adsp_loader_dlkm.ko` / `frpc-adsprpc.ko` | **音频/ADSP** | `spf_core_is_apm_ready`、`pdr_*`、`qcom_scm_*` |
+   | `rmnet_*.ko` | **移动网络** | `rmnet_module_hook_*`、`qmi_*`、`ipa_*` |
+
+   ⇒ **「无震动 + 卡第一屏」与「显示 / 触摸 / 震动 / WiFi 全部起不来」完全吻合。**
+
+4. **社区可用底座**：`zesshiru/android_kernel_xiaomi_sm8750` 是一棵**纯 ACK android15-6.6
+   6.6.139**（KMI_GENERATION=8）加一段自己重写的 `memfd ashmem` 兼容层，
+   据其 README 记录在 dada 上可开机。说明**纯 ACK 树本身是能起机的**，
+   它并不提供上面那些厂商私有符号。
+
+## 6.4 仍待确认的关键分歧
+
+社区树（纯 ACK 6.6.139）能开机，我们（纯 ACK 6.6.118 + 自研补丁）不能。
+两边都缺同一批厂商私有符号，所以**「缺符号」本身不足以解释失败** ——
+差异只可能在这几处：
+
+| 候选 | 说明 | 怎么验证 |
+|---|---|---|
+| A. 打包方式 | 从零合成的 boot.img 缺 ramdisk 或缺设备树；AnyKernel3 会把原厂内核整体换成我们的裸 `Image`，同样丢掉设备树 | `fastboot fetch boot` 拿到原厂镜像，用 `scripts/inspect_bootimg.py` 看里面到底有什么；再用 `scripts/mkbootimg.py --stock` 重打包后刷 |
+| B. 基线太旧 | 原厂内核是 2026-08 构建的，我们是 2026-01 的 r37（6.6.118）；社区树用的是 6.6.139 | 把 `kernel_tag` 换成 2026-07 系列的 tag 重编 |
+| C. 自研补丁 | SukiSU / SUSFS / KPM / lz4kd / zstd 负等级 / WSF 里有一个破坏了启动路径 | CI 里把 `use_susfs`、`use_kpm`、`use_lz4kd`、`use_wsf` 全关，只留最纯的内核再刷 |
+| D. 设备 `/system_dlkm` 内容 | 如果原厂 GKI 模块在 `/system_dlkm/lib/modules`，它们可能提供 `drm_dp_*` 之类的新 KMI 符号 | `adb shell ls /system_dlkm/lib/modules` |
+
+**验证顺序**：A → B → C，每步只改一个变量。
+A 的成本最低（2 分钟抓一个原厂 boot.img），而且**无论 A 是不是根因，
+用原厂镜像重打包都是更安全的做法**。
+
+
