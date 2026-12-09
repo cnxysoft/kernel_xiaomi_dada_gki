@@ -59,6 +59,10 @@ on:
         description: "lz4kd only: keep the module blacklist change of the lz4kd patch. It refuses the stock zram.ko/zsmalloc.ko by name when they are built in, so it is the prime suspect when the device does not boot"
         type: boolean
         default: true
+      use_memcomp:
+        description: "memcomp (in-memory compression; replaces zram+lz4kd, vendor base only, stage A build check - see docs/MEMCOMP-6.6-BACKPORT.md)"
+        type: boolean
+        default: false
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
@@ -156,6 +160,16 @@ jobs:
           USE_LZ4KD_BLACKLIST: ${{ inputs.lz4kd_module_blacklist != false }}
         run: bash ./scripts/30_apply_lz4kd.sh
 
+      - name: Integrate memcomp
+        if: ${{ inputs.use_memcomp }}
+        env:
+          MEMCOMP: "true"
+          # memcomp replaces the compression stack: its Kconfig needs ZRAM=n
+          # and !ZSWAP, so the lz4kd compressor cannot be in the same build.
+          USE_LZ4KD: "false"
+          VENDOR_ZRAM_BUILTIN: "false"
+        run: bash ./scripts/35_apply_memcomp.sh
+
       - name: Apply the local patches
         env:
           PATCH_DIR: ${{ github.workspace }}/patches
@@ -170,6 +184,7 @@ jobs:
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           VENDOR_PLATFORM_DRIVERS: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_platform_drivers || false }}
           VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
+          MEMCOMP: ${{ inputs.use_memcomp || false }}
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
@@ -180,6 +195,7 @@ jobs:
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
           VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
+          MEMCOMP: ${{ inputs.use_memcomp || false }}
           # The modules are only built for the symbol audit (Module.symvers).
           BUILD_MODULES: ${{ inputs.kernel_source == 'vendor' && 'true' || 'false' }}
         run: bash ./scripts/60_build.sh
