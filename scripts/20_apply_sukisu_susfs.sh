@@ -99,6 +99,22 @@ clone_sukisu() {
 	KSU_SHA="$(git -C "${KSU_DIR}" rev-parse HEAD)"
 	log "SukiSU revision: ${KSU_SHA}"
 
+	# The driver is wired into the kernel tree as a symlink, so the version
+	# lookups in the SukiSU Makefile (git rev-parse inside the driver dir)
+	# cannot find .git and the image reports "SukiSU-Ultra-unknown@unknown".
+	# Feed the values in: the manager shows them on the home screen, and
+	# "unknown@unknown" reads like a broken build.
+	export KSU_GIT_SHA="${KSU_GIT_SHA:-$(git -C "$(dirname "${HERE}")" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
+	export KSU_GIT_BRANCH="${KSU_GIT_BRANCH:-${GITHUB_REF_NAME:-dada-6.6}}"
+	log "  version metadata: v${KSU_BUILD_SHA}@${KSU_BUILD_BRANCH} (the Kbuild puts the numeric version in front)"
+	KSU_MK="${KSU_DIR}/kernel/Makefile"
+	[ -f "${KSU_MK}" ] || die "the SukiSU tree has no kernel/Makefile"
+	sed -i \
+		-e 's|^\(git_short_sha *\)= .*|\1= $(or $(KSU_GIT_SHA),$(shell cd $(KSU_SRC) \&\& $(GIT_BIN) rev-parse --short=8 HEAD 2>/dev/null))|' \
+		-e 's|^\(git_branch *\)= .*|\1= $(or $(KSU_GIT_BRANCH),$(shell cd $(KSU_SRC) \&\& $(GIT_BIN) rev-parse --abbrev-ref HEAD 2>/dev/null))|' \
+		"${KSU_MK}"
+	grep -q '$(or $(KSU_GIT_SHA)' "${KSU_MK}" || die "could not inject the version metadata into the SukiSU Makefile"
+
 	[ -f "${KSU_DIR}/kernel/Kconfig" ] || die "SukiSU tree is broken: no kernel/Kconfig"
 
 	# Wire the driver into the kernel build system.
@@ -273,6 +289,27 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 		"${KDIR}/drivers/kernelsu/manager/apk_sign.c" \
 		|| die "the cpu_spoof/dynamic_manager patch did not add the signature helper"
 	log "  cpu_spoof and dynamic_manager are in"
+	# The manager prints KSU_VERSION_FULL on its home screen.  The extension
+	# patch derives it inside the vendor Kbuild, which has no access to this
+	# repository, so every build fell back to "v32680-unknown@unknown".  Hand
+	# the Kbuild the identity of the commit that produced the image instead.
+	KSU_BUILD_SHA="${KSU_BUILD_SHA:-$(git -C "$(dirname "${HERE}")" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
+	KSU_BUILD_BRANCH="${KSU_BUILD_BRANCH:-${GITHUB_REF_NAME:-dada-6.6}}"
+	export KSU_BUILD_SHA KSU_BUILD_BRANCH
+	# The build runs in a later CI step, so the values also have to go through
+	# GITHUB_ENV or the Kbuild sees nothing and prints "v32680-@".
+	{
+		echo "KSU_BUILD_SHA=${KSU_BUILD_SHA}"
+		echo "KSU_BUILD_BRANCH=${KSU_BUILD_BRANCH}"
+	} >>"${GITHUB_ENV:-/dev/null}"
+	KSU_KB="${KDIR}/drivers/kernelsu/Kbuild"
+	if grep -q '^KSU_VERSION_FULL ?=' "${KSU_KB}" 2>/dev/null; then
+		sed -i 's|^KSU_VERSION_FULL ?= .*|KSU_VERSION_FULL ?= v$(KSU_VERSION)-$(KSU_BUILD_SHA)@$(KSU_BUILD_BRANCH)|' "${KSU_KB}"
+		grep -q 'KSU_BUILD_SHA' "${KSU_KB}" || die "could not inject the version metadata into the vendor Kbuild"
+	else
+		warn "the vendor Kbuild has no KSU_VERSION_FULL line; the manager will show unknown@unknown"
+	fi
+	log "  version metadata: v${KSU_BUILD_SHA}@${KSU_BUILD_BRANCH} (the Kbuild puts the numeric version in front)"
 
 	# The tree brings its own SUSFS; there is nothing to fetch for it.
 	SUSFS_VER="$(sed -n -E 's/^#define SUSFS_VERSION[[:space:]]+"(.*)"/\1/p' \
