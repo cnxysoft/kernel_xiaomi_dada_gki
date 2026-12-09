@@ -8,6 +8,9 @@ MODDIR=${0%/*}
 CTL="$MODDIR/bin/memctl.sh"
 
 if [ -f "$CTL" ]; then
+	# Stop the cold-page daemon first: nobody would restart it after the
+	# module directory is gone, and it would keep writing to zram.
+	sh "$CTL" stop >/dev/null 2>&1 || true
 	sh "$CTL" unlock 70 >/dev/null 2>&1 || true
 else
 	if command -v nsenter >/dev/null 2>&1; then

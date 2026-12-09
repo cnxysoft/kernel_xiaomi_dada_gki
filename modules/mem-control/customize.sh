@@ -8,7 +8,7 @@ MODDIR=${MODPATH:-/data/adb/modules/mem_control}
 STATE_DIR=/data/adb/mem_control
 CFG="$STATE_DIR/config.env"
 
-ui_print "- 安装 内核控制模块 (Mem Control) v2.1.4"
+ui_print "- 安装 内核控制模块 (Mem Control) v2.1.5"
 
 mkdir -p "$STATE_DIR" 2>/dev/null
 

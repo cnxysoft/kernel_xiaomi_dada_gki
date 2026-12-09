@@ -21,7 +21,9 @@
 MODDIR=/data/adb/modules/mem_control
 [ -d "$MODDIR" ] || MODDIR=$(cd "${0%/*}/.." 2>/dev/null && pwd)
 
-STATE_DIR=/data/adb/mem_control
+# The state directory can be overridden only so the offline self test can run
+# against a temporary directory; on the device the default is always used.
+STATE_DIR=${MEMCTL_STATE_DIR:-/data/adb/mem_control}
 CFG="$STATE_DIR/config.env"
 LOG="$STATE_DIR/mem_control.log"
 
@@ -62,8 +64,11 @@ SWAPPINESS_ENABLED=1
 SWAPPINESS=150
 SWAPPINESS_LOCK=0
 # Selected zram compressor.  Empty means "leave the kernel default alone".
-# It is only written in the boot path while the device is still empty: that
-# path never resets zram, because a reset drops the whole swap content.
+# The boot path only writes it while the device is still empty.  The single
+# exception is post-fs-data (early-boot): it may rebuild zram once, inside its
+# first 240 seconds, when the saved setup does not match the device yet - the
+# secondary compressor can only be registered on an empty device, and that is
+# the only window in which the device is certainly still empty.
 ZRAM_ALGO_SEL=""
 # Selected zstd compression level.  Empty means "leave the kernel default alone".
 ZSTD_LEVEL=""
@@ -141,45 +146,206 @@ load_cfg() {
 	# A config written by an older release has no line for a new key, and
 	# an empty value must never replace the built-in default: an empty
 	# number makes the status JSON invalid, and the next save would freeze
-	# it.  Only a present, non-empty value wins.
-	_t=$(cfg_get ENABLED); [ -n "$_t" ] && ENABLED=$_t
-	_t=$(cfg_get WSF); [ -n "$_t" ] && WSF=$_t
-	_t=$(cfg_get SWAPPINESS_ENABLED); [ -n "$_t" ] && SWAPPINESS_ENABLED=$_t
-	_t=$(cfg_get SWAPPINESS); [ -n "$_t" ] && SWAPPINESS=$_t
-	_t=$(cfg_get SWAPPINESS_LOCK); [ -n "$_t" ] && SWAPPINESS_LOCK=$_t
-	_t=$(cfg_get ZRAM_ALGO); [ -n "$_t" ] && ZRAM_ALGO_SEL=$_t
-	_t=$(cfg_get ZSTD_LEVEL); [ -n "$_t" ] && ZSTD_LEVEL=$_t
-	_t=$(cfg_get ZRAM_ALGO2); [ -n "$_t" ] && ZRAM_ALGO2_SEL=$_t
-	_t=$(cfg_get ZRAM_ALGO2_PRIO); [ -n "$_t" ] && ZRAM_ALGO2_PRIO=$_t
-	_t=$(cfg_get RECOMP_IDLE); [ -n "$_t" ] && RECOMP_IDLE=$_t
-	_t=$(cfg_get RECOMP_THRESH); [ -n "$_t" ] && RECOMP_THRESH=$_t
-	_t=$(cfg_get RECOMP_INTERVAL); [ -n "$_t" ] && RECOMP_INTERVAL=$_t
+	# it.  Only a present, non-empty value wins, and every numeric key is
+	# range checked: one corrupted value must not break the JSON output (the
+	# UI would then fail on every command) or the daemon's sleep.
+	_t=$(cfg_get ENABLED)
+	if [ -n "$_t" ]; then
+		if cfg_bool "$_t"; then ENABLED=$_t; else log "config: invalid ENABLED=$_t, keeping $ENABLED"; fi
+	fi
+	_t=$(cfg_get WSF)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 10 500; then WSF=$_t; else log "config: invalid WSF=$_t, keeping $WSF"; fi
+	fi
+	_t=$(cfg_get SWAPPINESS_ENABLED)
+	if [ -n "$_t" ]; then
+		if cfg_bool "$_t"; then SWAPPINESS_ENABLED=$_t; else log "config: invalid SWAPPINESS_ENABLED=$_t, keeping $SWAPPINESS_ENABLED"; fi
+	fi
+	_t=$(cfg_get SWAPPINESS)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 0 200; then SWAPPINESS=$_t; else log "config: invalid SWAPPINESS=$_t, keeping $SWAPPINESS"; fi
+	fi
+	_t=$(cfg_get SWAPPINESS_LOCK)
+	if [ -n "$_t" ]; then
+		if cfg_bool "$_t"; then SWAPPINESS_LOCK=$_t; else log "config: invalid SWAPPINESS_LOCK=$_t, keeping $SWAPPINESS_LOCK"; fi
+	fi
+	_t=$(cfg_get ZRAM_ALGO)
+	if [ -n "$_t" ]; then
+		if cfg_algo_name "$_t"; then ZRAM_ALGO_SEL=$_t; else log "config: invalid ZRAM_ALGO=$_t, keeping ${ZRAM_ALGO_SEL:-<empty>}"; fi
+	fi
+	_t=$(cfg_get ZSTD_LEVEL)
+	if [ -n "$_t" ]; then
+		if cfg_zstd_level "$_t"; then ZSTD_LEVEL=$_t; else log "config: invalid ZSTD_LEVEL=$_t, keeping ${ZSTD_LEVEL:-<empty>}"; fi
+	fi
+	_t=$(cfg_get ZRAM_ALGO2)
+	if [ -n "$_t" ]; then
+		if cfg_algo_name "$_t"; then ZRAM_ALGO2_SEL=$_t; else log "config: invalid ZRAM_ALGO2=$_t, keeping ${ZRAM_ALGO2_SEL:-<empty>}"; fi
+	fi
+	_t=$(cfg_get ZRAM_ALGO2_PRIO)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 1 3; then ZRAM_ALGO2_PRIO=$_t; else log "config: invalid ZRAM_ALGO2_PRIO=$_t, keeping $ZRAM_ALGO2_PRIO"; fi
+	fi
+	_t=$(cfg_get RECOMP_IDLE)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 60 86400; then RECOMP_IDLE=$_t; else log "config: invalid RECOMP_IDLE=$_t, keeping $RECOMP_IDLE"; fi
+	fi
+	_t=$(cfg_get RECOMP_THRESH)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 0 1073741824; then RECOMP_THRESH=$_t; else log "config: invalid RECOMP_THRESH=$_t, keeping $RECOMP_THRESH"; fi
+	fi
+	_t=$(cfg_get RECOMP_INTERVAL)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 60 86400; then RECOMP_INTERVAL=$_t; else log "config: invalid RECOMP_INTERVAL=$_t, keeping $RECOMP_INTERVAL"; fi
+	fi
 	_t=$(cfg_get KERNEL_ID); [ -n "$_t" ] && KERNEL_ID=$_t
 	return 0
 }
 
+# Write the config atomically and report failures: a half written file or a
+# silent failure means the next boot silently falls back to the defaults.
+# The temporary file is created next to the target so mv stays a rename.
 save_cfg() {
 	mkdir -p "$STATE_DIR" 2>/dev/null
+	_tmp="$CFG.tmp.$$"
+	_bad=0
 	# Quote every value: the kernel id contains a pipe and a hash, which would
 	# otherwise be parsed as shell syntax when the file is sourced again.
-	{
-		echo "ENABLED='$ENABLED'"
-		echo "WSF='$WSF'"
-		echo "SWAPPINESS_ENABLED='$SWAPPINESS_ENABLED'"
-		echo "SWAPPINESS='$SWAPPINESS'"
-		echo "SWAPPINESS_LOCK='$SWAPPINESS_LOCK'"
-		echo "ZRAM_ALGO='$ZRAM_ALGO_SEL'"
-		echo "ZSTD_LEVEL='$ZSTD_LEVEL'"
-		echo "ZRAM_ALGO2='$ZRAM_ALGO2_SEL'"
-		echo "ZRAM_ALGO2_PRIO='$ZRAM_ALGO2_PRIO'"
-		echo "RECOMP_IDLE='$RECOMP_IDLE'"
-		echo "RECOMP_THRESH='$RECOMP_THRESH'"
-		echo "RECOMP_INTERVAL='$RECOMP_INTERVAL'"
-		echo "KERNEL_ID='$KERNEL_ID'"
-	} > "$CFG" 2>/dev/null
-	chmod 644 "$CFG" 2>/dev/null
+	if ! {
+		echo "ENABLED='$ENABLED'" || _bad=1
+		echo "WSF='$WSF'" || _bad=1
+		echo "SWAPPINESS_ENABLED='$SWAPPINESS_ENABLED'" || _bad=1
+		echo "SWAPPINESS='$SWAPPINESS'" || _bad=1
+		echo "SWAPPINESS_LOCK='$SWAPPINESS_LOCK'" || _bad=1
+		echo "ZRAM_ALGO='$ZRAM_ALGO_SEL'" || _bad=1
+		echo "ZSTD_LEVEL='$ZSTD_LEVEL'" || _bad=1
+		echo "ZRAM_ALGO2='$ZRAM_ALGO2_SEL'" || _bad=1
+		echo "ZRAM_ALGO2_PRIO='$ZRAM_ALGO2_PRIO'" || _bad=1
+		echo "RECOMP_IDLE='$RECOMP_IDLE'" || _bad=1
+		echo "RECOMP_THRESH='$RECOMP_THRESH'" || _bad=1
+		echo "RECOMP_INTERVAL='$RECOMP_INTERVAL'" || _bad=1
+		echo "KERNEL_ID='$KERNEL_ID'" || _bad=1
+	} >"$_tmp" 2>/dev/null; then
+		_bad=1
+	fi
+	if [ "$_bad" = "0" ]; then
+		chmod 644 "$_tmp" 2>/dev/null
+		mv -f "$_tmp" "$CFG" 2>/dev/null || _bad=1
+	fi
+	if [ "$_bad" != "0" ]; then
+		rm -f "$_tmp" 2>/dev/null || true
+		return 1
+	fi
 	return 0
 }
+
+# ------------------------------------------------------------------- lock
+
+# Only one command may touch zram or write the config at a time: two WebUI
+# sessions (or a WebUI command and the boot path) interleaving swapoff ->
+# reset -> disksize -> mkswap -> swapon leave the device in a state that
+# matches neither caller.  mkdir is the atomic test; the owner file inside
+# carries the pid and the boot id so a lock left behind by a crashed or
+# rebooted process is recognised as stale instead of deadlocking everything.
+LOCK_DIR="$STATE_DIR/lock"
+LOCK_HELD=0
+
+# 1 when the owner file still belongs to a live memctl of this boot.
+lock_owner_alive() {
+	[ -f "$1/owner" ] || return 1
+	_pid=$(sed -n '1p' "$1/owner" 2>/dev/null)
+	_bid=$(sed -n '2p' "$1/owner" 2>/dev/null)
+	case "$_pid" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$_bid" = "$(boot_id)" ] || return 1
+	kill -0 "$_pid" 2>/dev/null || return 1
+	_cmd=$(tr '\0' ' ' <"/proc/$_pid/cmdline" 2>/dev/null)
+	case "$_cmd" in *memctl.sh*) return 0 ;; esac
+	return 1
+}
+
+# 1 when nobody owns the lock any more.  A missing owner file may be the
+# short window between mkdir and its write, so give the creator a moment.
+lock_is_stale() {
+	lock_owner_alive "$1" && return 1
+	if [ ! -f "$1/owner" ]; then
+		sleep 1
+		[ -f "$1/owner" ] && lock_owner_alive "$1" && return 1
+	fi
+	return 0
+}
+
+lock_acquire() {
+	# A command that already owns the lock (boot -> early-boot -> cfg-set,
+	# daemon restart inside zram-config) must not deadlock against itself.
+	[ "$LOCK_HELD" = "1" ] && return 0
+	mkdir -p "$STATE_DIR" 2>/dev/null
+	_try=0
+	while :; do
+		if mkdir "$LOCK_DIR" 2>/dev/null; then
+			printf '%s\n%s\n' "$$" "$(boot_id)" >"$LOCK_DIR/owner" 2>/dev/null || :
+			LOCK_HELD=1
+			trap 'lock_release' EXIT INT TERM
+			return 0
+		fi
+		if lock_is_stale "$LOCK_DIR"; then
+			log "lock: removing the stale lock in $LOCK_DIR"
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			_try=$((_try + 1))
+			[ "$_try" -lt 3 ] || fail "another memctl is running (the stale lock cannot be cleared)"
+			continue
+		fi
+		fail "another memctl is running, try again later"
+	done
+}
+
+lock_release() {
+	[ "$LOCK_HELD" = "1" ] || return 0
+	LOCK_HELD=0
+	trap - 0 1 2 15 2>/dev/null || true
+	_owner=$(sed -n '1p' "$LOCK_DIR/owner" 2>/dev/null)
+	if [ "$_owner" = "$$" ]; then
+		rm -f "$LOCK_DIR/owner" 2>/dev/null || true
+		rmdir "$LOCK_DIR" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# ------------------------------------------------------- config validation
+
+# $1 value, $2 min, $3 max (empty = no bound).  The length guard keeps a
+# hostile value away from the shell's integer arithmetic (32 bit on some
+# Android shells): 1073741824 is the largest value we ever accept.
+cfg_uint() {
+	is_uint "$1" || return 1
+	[ "${#1}" -le 10 ] || return 1
+	[ -z "${2:-}" ] || [ "$1" -ge "$2" ] || return 1
+	[ -z "${3:-}" ] || [ "$1" -le "$3" ] || return 1
+	return 0
+}
+
+cfg_bool() {
+	case "$1" in
+	0 | 1) return 0 ;;
+	esac
+	return 1
+}
+
+cfg_algo_name() {
+	case "$1" in
+	'' | *[!a-z0-9_-]*) return 1 ;;
+	esac
+	return 0
+}
+
+# -2 / -1 / 1..19, the levels the kernel accepts.
+cfg_zstd_level() {
+	case "$1" in
+	-2 | -1) return 0 ;;
+	1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10) return 0 ;;
+	11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19) return 0 ;;
+	esac
+	return 1
+}
+
 
 # Identity of the running kernel build: the release plus the build stamp the
 # compiler puts into /proc/version.  Flashing a new boot image changes it.
@@ -210,8 +376,12 @@ cfg_reset_to_defaults() {
 	RECOMP_THRESH=2048
 	RECOMP_INTERVAL=1800
 	KERNEL_ID=$(kernel_id)
-	save_cfg
+	if ! save_cfg; then
+		log "config: could not persist the reset configuration ($CFG)"
+		return 1
+	fi
 	log "config: the kernel changed (${_old} -> ${KERNEL_ID}), settings reset to the defaults"
+	return 0
 }
 
 # ------------------------------------------------------- mount namespace
@@ -415,35 +585,78 @@ zram_primary_active() {
 	printf '%s' "$ZRAM_ACTIVE"
 }
 
+# The priority of the active secondary slot.  recomp_algorithm marks the slot
+# under its "#N:" line, so N is the priority the kernel is actually using.
+zram_secondary_active_prio() {
+	_raw=$(zram_secondary_raw) || return 1
+	[ -n "$_raw" ] || return 1
+	printf '%s\n' "$_raw" | awk '
+		/^#[0-9]+:/ {
+			if (index($0, "[") > 0) {
+				line = $0
+				sub(/^#/, "", line)
+				sub(/:.*/, "", line)
+				print line
+				exit
+			}
+		}'
+	return 0
+}
+
 # 1 when the idle node exists, i.e. the kernel tracks page access times and
 # can recompress only the cold pages (CONFIG_ZRAM_TRACK_ENTRY_ACTIME).
 zram_idle_supported() {
 	[ -e "$ZRAM_IDLE_FILE" ]
 }
 
-# Best effort undo of a failed rebuild: put the old compressors, the old
-# size and (when it was on) swap back, so a refused switch does not leave
-# the system without swap until the next reboot.
+# Best effort undo of a failed rebuild: put the old compressors (and their
+# priority), the old size and (when it was on) swap back, so a refused switch
+# does not leave the system without swap until the next reboot.
+# $1 = disksize, $2 = 1 when swap was on, $3 = swap device, $4 = old priority.
 zram_recover() {
 	_disk=${1:-0}
 	_swap=${2:-0}
 	_swap_dev=${3:-}
+	_old_prio=${4:-1}
+	is_uint "$_old_prio" && [ "$_old_prio" -ge 1 ] && [ "$_old_prio" -le 3 ] || _old_prio=1
+	# Start from a clean, empty device: a compressor written by the failed
+	# attempt has to be cleared as well, including the case where the old
+	# primary was "kernel default" (there is no value to write back).
+	zram_reset >/dev/null 2>&1 || true
 	if [ -n "$_old_primary" ]; then
-		printf '%s\n' "$_old_primary" >"$ZRAM_ALGO_FILE" 2>/dev/null
+		printf '%s\n' "$_old_primary" >"$ZRAM_ALGO_FILE" 2>/dev/null ||
+			log "zram: recovery could not restore the primary compressor $_old_primary"
 	fi
 	if [ -n "$_old_secondary" ] && zram_secondary_supported; then
-		printf 'algo=%s priority=%s\n' "$_old_secondary" 1 >"$ZRAM_RECOMP_FILE" 2>/dev/null
+		printf 'algo=%s priority=%s\n' "$_old_secondary" "$_old_prio" >"$ZRAM_RECOMP_FILE" 2>/dev/null ||
+			log "zram: recovery could not restore the secondary compressor $_old_secondary"
 	fi
 	if is_pos "$_disk"; then
-		printf '%s\n' "$_disk" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null
+		printf '%s\n' "$_disk" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null ||
+			log "zram: recovery could not restore disksize=$_disk"
 	fi
 	if [ "$_swap" = "1" ] && [ -n "$_swap_dev" ]; then
 		mkswap "$_swap_dev" >/dev/null 2>&1 || true
-		swapon "$_swap_dev" 2>/dev/null && log "zram: swap restored on $_swap_dev"
+		if swapon "$_swap_dev" 2>/dev/null; then
+			log "zram: swap restored on $_swap_dev"
+		else
+			log "zram: recovery could not re-enable swap on $_swap_dev, a reboot is needed"
+		fi
 	fi
 	_new=$(zram_read_disksize)
 	if is_pos "$_disk" && [ "$_new" != "$_disk" ]; then
 		log "zram: recovery could not restore disksize=$_disk (now ${_new:-0})"
+	fi
+	# Read the compressors back: a recovery that silently did nothing is
+	# worse than one that says so.
+	zram_read_algos
+	if [ -n "$_old_primary" ] && [ "$ZRAM_ACTIVE" != "$_old_primary" ]; then
+		log "zram: recovery ended with primary=${ZRAM_ACTIVE:-unknown} instead of $_old_primary"
+	fi
+	if [ -n "$_old_secondary" ] && zram_secondary_supported; then
+		_sec_now=$(zram_secondary_active)
+		[ "$_sec_now" = "$_old_secondary" ] ||
+			log "zram: recovery ended with secondary=${_sec_now:-none} instead of $_old_secondary"
 	fi
 }
 
@@ -466,6 +679,8 @@ zram_rebuild() {
 	# through can be undone.
 	_old_primary=$(zram_primary_active)
 	_old_secondary=$(zram_secondary_active)
+	_old_prio=$(zram_secondary_active_prio)
+	is_uint "$_old_prio" || _old_prio=1
 	if zram_swap_active; then
 		_swap_dev=$(zram_swap_dev)
 		[ -n "$_swap_dev" ] || _swap_dev=/dev/block/zram0
@@ -484,27 +699,27 @@ zram_rebuild() {
 	if [ -n "$_primary" ]; then
 		if ! printf '%s\n' "$_primary" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
 			LAST_ERROR="the kernel refused the primary compressor $_primary"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 	fi
 	if [ -n "$_secondary" ]; then
 		if ! printf 'algo=%s priority=%s\n' "$_secondary" "$_prio" >"$ZRAM_RECOMP_FILE" 2>/dev/null; then
 			LAST_ERROR="the kernel refused the secondary compressor $_secondary"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 	fi
 	if is_pos "$_disk"; then
 		if ! printf '%s\n' "$_disk" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null; then
 			LAST_ERROR="restoring the disksize $_disk failed"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 		_new=$(zram_read_disksize)
 		if [ "$_new" != "$_disk" ]; then
 			LAST_ERROR="the disksize came back as ${_new:-0} instead of $_disk"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 	fi
@@ -512,7 +727,7 @@ zram_rebuild() {
 		mkswap "$_swap_dev" >/dev/null 2>&1 || true
 		if ! swapon "$_swap_dev" 2>/dev/null; then
 			LAST_ERROR="swapon $_swap_dev failed, the swap stays off until the next reboot"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 		log "zram: swap enabled again on $_swap_dev"
@@ -542,6 +757,26 @@ daemon_pid() {
 	return 1
 }
 
+# Remove the pid file only when it still names $1: a process that stops a
+# daemon must never delete the pid file of its replacement.
+daemon_pid_remove() {
+	[ -f "$DAEMON_PID" ] || return 0
+	_pid=$(sed -n '1p' "$DAEMON_PID" 2>/dev/null)
+	[ "$_pid" = "$1" ] && rm -f "$DAEMON_PID" 2>/dev/null
+	return 0
+}
+
+# Write the pid file atomically so a reader never sees a half written file and
+# therefore never believes the daemon is gone while it is starting.
+daemon_pid_write() {
+	_tmp="$DAEMON_PID.tmp.$$"
+	if printf '%s\n%s\n' "$1" "$(boot_id)" >"$_tmp" 2>/dev/null; then
+		mv -f "$_tmp" "$DAEMON_PID" 2>/dev/null && return 0
+	fi
+	rm -f "$_tmp" 2>/dev/null
+	return 1
+}
+
 # Stop the recompression daemon, if this boot started one.
 stop_daemon() {
 	_pid=$(daemon_pid)
@@ -558,13 +793,16 @@ stop_daemon() {
 		_i=$((_i + 1))
 	done
 	kill -0 "$_pid" 2>/dev/null && kill -9 "$_pid" 2>/dev/null
-	rm -f "$DAEMON_PID" 2>/dev/null
+	daemon_pid_remove "$_pid"
 	return 0
 }
 
 # (Re)start the daemon when a secondary compressor is configured and the
 # kernel has the idle node.  Both "boot" and "zram-config" use this: a runtime
 # change has to bring the daemon back without waiting for a reboot.
+# The old pid file is removed before the spawn and the new one is waited for,
+# so a fork that dies before writing its pid cannot leave a daemon that the
+# next start does not know about.
 start_daemon() {
 	stop_daemon
 	if [ -z "$ZRAM_ALGO2_SEL" ]; then
@@ -575,9 +813,21 @@ start_daemon() {
 		log "daemon: this kernel has no idle node (CONFIG_ZRAM_TRACK_ENTRY_ACTIME)"
 		return 0
 	fi
+	rm -f "$DAEMON_PID" 2>/dev/null
 	( nohup sh "$0" daemon >/dev/null 2>&1 & ) 2>/dev/null || true
-	log "daemon: requested (secondary=$ZRAM_ALGO2_SEL)"
-	return 0
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		_pid=$(daemon_pid)
+		if [ -n "$_pid" ]; then
+			log "daemon: started (pid $_pid, secondary=$ZRAM_ALGO2_SEL)"
+			return 0
+		fi
+		sleep 1
+		_i=$((_i + 1))
+	done
+	log "daemon: ERROR the daemon did not come up within 10s, stopping the attempt"
+	stop_daemon
+	return 1
 }
 
 daemon_running() {
@@ -719,6 +969,7 @@ cmd_status() {
 	ZRAM_SECONDARY_SUPPORTED=0
 	ZRAM_SECONDARY_RAW=""
 	ZRAM_SECONDARY_ACTIVE=""
+	ZRAM_SECONDARY_ACTIVE_PRIO=0
 	ZRAM_IDLE=0
 	if [ -d "$ZRAM_DEV" ]; then
 		ZRAM_PRESENT=1
@@ -739,6 +990,9 @@ cmd_status() {
 			ZRAM_SECONDARY_SUPPORTED=1
 			ZRAM_SECONDARY_RAW=$(zram_secondary_raw)
 			ZRAM_SECONDARY_ACTIVE=$(zram_secondary_active)
+			_sec_prio=$(zram_secondary_active_prio)
+			is_uint "$_sec_prio" || _sec_prio=0
+			ZRAM_SECONDARY_ACTIVE_PRIO=$_sec_prio
 		fi
 		zram_idle_supported && ZRAM_IDLE=1
 	fi
@@ -825,6 +1079,7 @@ cmd_status() {
     "secondary_supported": $ZRAM_SECONDARY_SUPPORTED,
     "secondary_raw": "$(json_escape "$ZRAM_SECONDARY_RAW")",
     "secondary_active": "$(json_escape "$ZRAM_SECONDARY_ACTIVE")",
+    "secondary_active_prio": $ZRAM_SECONDARY_ACTIVE_PRIO,
     "idle_supported": $ZRAM_IDLE,
     "daemon_running": $ZRAM_DAEMON
   },
@@ -932,10 +1187,12 @@ cmd_apply() {
 	_swp=${3:-$SWAPPINESS}
 	_swp_lock=${4:-$SWAPPINESS_LOCK}
 
-	if ! is_uint "$_wsf" || [ "$_wsf" -lt 10 ] || [ "$_wsf" -gt 500 ]; then
+	# The length guards keep a hostile value away from the shell's integer
+	# arithmetic before it is compared.
+	if ! is_uint "$_wsf" || [ "${#_wsf}" -gt 3 ] || [ "$_wsf" -lt 10 ] || [ "$_wsf" -gt 500 ]; then
 		fail "watermark_scale_factor must be between 10 and 500"
 	fi
-	if ! is_uint "$_swp" || [ "$_swp" -gt 200 ]; then
+	if ! is_uint "$_swp" || [ "${#_swp}" -gt 3 ] || [ "$_swp" -gt 200 ]; then
 		fail "swappiness must be between 0 and 200"
 	fi
 	[ "$_swp_en" = "1" ] || _swp_en=0
@@ -949,7 +1206,9 @@ cmd_apply() {
 
 	# Save first: the applied value has to survive even when the lock itself
 	# fails half way.
-	save_cfg
+	if ! save_cfg; then
+		fail "cannot write $CFG: the settings were not saved"
+	fi
 
 	if ! apply_lock; then
 		fail "could not lock watermark_scale_factor"
@@ -971,7 +1230,13 @@ cmd_zram_reset() {
 	# switch, so it drops the current swap content - which is the only way the
 	# kernel accepts a compressor change on an initialised device.
 	if [ "$_disk" != "0" ]; then
-		zram_rebuild "" "" 1 || fail "$LAST_ERROR"
+		if ! zram_rebuild "" "" 1; then
+			# The setup did not change, so the daemon that was stopped above
+			# has to come back: leaving it dead would silently disable the
+			# cold-page recompression of the still configured secondary.
+			start_daemon || true
+			fail "resetting zram failed: ${LAST_ERROR:-unknown error}. The previous state was restored when possible; reboot if the swap stays off"
+		fi
 	fi
 	# The zstd level belongs to the compressor setup as well: leaving it at
 	# the value the user picked made "cleared" look half-done in the UI.
@@ -980,8 +1245,11 @@ cmd_zram_reset() {
 	fi
 	ZRAM_ALGO_SEL=""
 	ZRAM_ALGO2_SEL=""
+	ZRAM_ALGO2_PRIO=1
 	ZSTD_LEVEL=""
-	save_cfg
+	if ! save_cfg; then
+		fail "zram was reset but $CFG could not be written: the old setup comes back on the next boot"
+	fi
 	log "zram-reset ok: device back on the kernel default compressor, secondary compressor and saved settings cleared"
 	cmd_status
 }
@@ -1002,7 +1270,9 @@ cmd_unlock() {
 	SWAPPINESS=$SWAPPINESS_DEFAULT
 	SWAPPINESS_LOCK=0
 	ENABLED=0
-	save_cfg
+	if ! save_cfg; then
+		fail "cannot write $CFG: the lock was released but the boot path may re-apply it"
+	fi
 	log "unlock ok: restored wsf=$_restore and swappiness=$SWAPPINESS_DEFAULT, released the WSF/swappiness lock"
 
 	cmd_status
@@ -1022,6 +1292,10 @@ cmd_zram_apply() {
 	case "$_algo" in
 	*[!a-z0-9_-]*) fail "invalid compression algorithm name" ;;
 	esac
+	case "$_reset" in
+	0 | 1) ;;
+	*) fail "the reset flag must be 0 or 1" ;;
+	esac
 	if [ ! -d "$ZRAM_DEV" ]; then
 		fail "no zram device at $ZRAM_DEV"
 	fi
@@ -1032,80 +1306,46 @@ cmd_zram_apply() {
 		fail "$_algo is not offered by this kernel (available: $ZRAM_LIST)"
 	fi
 
-	_old_size=$(zram_read_disksize)
-	is_uint "$_old_size" || _old_size=0
-	_swap_was=0
+	# A reset is only needed on an initialized device: on an empty one the
+	# compressor can be written directly, and resetting it would fail.
+	_cur_size=$(zram_read_disksize)
+	is_uint "$_cur_size" || _cur_size=0
+	[ "$_reset" = "1" ] && [ "$_cur_size" = "0" ] && _reset=0
 
 	if [ "$_reset" = "1" ]; then
-		# A reset throws away everything zram currently holds and it also
-		# resets the compressor to the kernel default, so the algorithm has
-		# to be written again afterwards.  The device must not be in use.
-		if zram_swap_active; then
-			_swap_was=1
-			_swap_dev=$(zram_swap_dev)
-			[ -n "$_swap_dev" ] || _swap_dev=/dev/block/zram0
-			log "zram: swapoff $_swap_dev"
-			if ! swapoff "$_swap_dev" 2>/dev/null; then
-				fail "swapoff $_swap_dev failed, the zram device is still in use"
-			fi
+		# Reuse the one rebuild path: it remembers the size and the swap,
+		# puts them back afterwards and undoes a half done switch.  This is
+		# exactly what the duplicated copy of this flow used to get wrong.
+		if ! zram_rebuild "$_algo" "" 1; then
+			# Keep the wish so the UI can show it as "selected but not
+			# effective"; the old compressor is back in place.
+			ZRAM_ALGO_SEL=$_algo
+			save_cfg || log "config: could not save the requested compressor $_algo"
+			fail "switching to $_algo failed: ${LAST_ERROR:-unknown error}. The previous state was restored when possible; reboot if the swap stays off"
 		fi
-		if ! zram_reset; then
-			if [ "$_swap_was" = "1" ]; then
-				swapon "$_swap_dev" 2>/dev/null || true
+	else
+		if ! printf '%s\n' "$_algo" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
+			# Keep the wish: the UI shows it as "selected but not effective".
+			ZRAM_ALGO_SEL=$_algo
+			save_cfg || log "config: could not save the requested compressor $_algo"
+			if is_pos "$_cur_size"; then
+				fail "the kernel refused the switch: the zram device is already initialized (disksize>0). Use \"switch and reset\"."
 			fi
-			fail "zram reset failed (the device is busy)"
+			fail "the kernel refused to switch to $_algo"
 		fi
-		log "zram: reset done, the previous content was dropped"
+		# Read it back and confirm.
 		zram_read_algos
-	fi
-
-	if ! printf '%s\n' "$_algo" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
-		# Keep the wish: the UI shows it as "selected but not effective".
-		ZRAM_ALGO_SEL=$_algo
-		save_cfg
-		if is_pos "$_old_size" && [ "$_reset" != "1" ]; then
-			fail "the kernel refused the switch: the zram device is already initialized (disksize>0). Use \"switch and reset\"."
-		fi
-		fail "the kernel refused to switch to $_algo"
-	fi
-
-	# Read it back and confirm.
-	zram_read_algos
-	if [ "$ZRAM_ACTIVE" != "$_algo" ]; then
-		fail "the kernel did not switch to $_algo (active is still ${ZRAM_ACTIVE:-unknown})"
-	fi
-
-	# After a reset the device is empty and its size is zero again: put the
-	# size back so that the zram keeps working with the new compressor.
-	if [ "$_reset" = "1" ] && is_pos "$_old_size"; then
-		if printf '%s\n' "$_old_size" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null; then
-			_new_size=$(zram_read_disksize)
-			if [ "$_new_size" = "$_old_size" ]; then
-				log "zram: disksize restored to $_old_size"
-			else
-				log "zram: the disksize was restored to ${_new_size:-0} instead of $_old_size"
-			fi
-		else
-			log "zram: could not restore the disksize ($_old_size)"
-		fi
-	fi
-
-	if [ "$_swap_was" = "1" ]; then
-		# A reset wipes the device, so the swap signature has to be put back
-		# before the swap can be enabled again.
-		mkswap "$_swap_dev" >/dev/null 2>&1 || true
-		if swapon "$_swap_dev" 2>/dev/null; then
-			log "zram: swap enabled again on $_swap_dev"
-		else
-			log "zram: swapon failed, the swap stays off until the next reboot"
-			fail "the compressor was switched but swapon $_swap_dev failed: the swap stays off until the next reboot"
+		if [ "$ZRAM_ACTIVE" != "$_algo" ]; then
+			fail "the kernel did not switch to $_algo (active is still ${ZRAM_ACTIVE:-unknown})"
 		fi
 	fi
 
 	ZRAM_ALGO_SEL=$_algo
-	# Applying a setting is the persistent state.
-	ENABLED=1
-	save_cfg
+	# Switching the compressor is not the same as the "lock WSF/swappiness at
+	# boot" switch: ENABLED must stay untouched here.
+	if ! save_cfg; then
+		fail "the compressor was switched to $_algo but $CFG could not be written"
+	fi
 	log "zram: switched to $_algo (reset=$_reset)"
 	cmd_status
 }
@@ -1133,7 +1373,10 @@ cmd_zram_config() {
 	case "$_s" in
 	*[!a-z0-9_-]*) fail "invalid secondary compressor name" ;;
 	esac
-	is_uint "$_prio" && [ "$_prio" -ge 1 ] && [ "$_prio" -le 3 ] || fail "the secondary priority must be 1, 2 or 3"
+	case "$_prio" in
+	1 | 2 | 3) ;;
+	*) fail "the secondary priority must be 1, 2 or 3" ;;
+	esac
 	[ -d "$ZRAM_DEV" ] || fail "no zram device at $ZRAM_DEV"
 
 	zram_read_algos
@@ -1156,8 +1399,13 @@ cmd_zram_config() {
 		if [ "$_reset" != "1" ]; then
 			fail "zram is initialized (disksize>0): switching needs a reset that drops the current swap content"
 		fi
+		# The daemon writes idle/recompress while it runs, so it must not be
+		# in the middle of a pass while the device is reset.  Its pid file
+		# and configuration are untouched, so a failed rebuild restarts it.
+		stop_daemon
 		if ! zram_rebuild "$_p" "$_s" "$_prio"; then
-			fail "the zram setup failed: $LAST_ERROR"
+			start_daemon || true
+			fail "the zram setup failed: ${LAST_ERROR:-unknown error}. The previous state was restored when possible; reboot if the swap stays off"
 		fi
 	else
 		if [ -n "$_p" ] && ! printf '%s\n' "$_p" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
@@ -1168,16 +1416,33 @@ cmd_zram_config() {
 		fi
 	fi
 
-	# Read the result back: the kernel's view is the truth.
+	# Read the result back: the kernel's view is the truth.  A mismatch here
+	# means the saved configuration would not describe the running device.
 	zram_read_algos
+	if [ -n "$_p" ] && [ "$ZRAM_ACTIVE" != "$_p" ]; then
+		fail "the primary compressor is ${ZRAM_ACTIVE:-kernel default}, not the requested $_p"
+	fi
+	if [ -n "$_s" ]; then
+		_sec_now=$(zram_secondary_active)
+		if [ "$_sec_now" != "$_s" ]; then
+			fail "the secondary compressor is ${_sec_now:-none}, not the requested $_s"
+		fi
+		_prio_now=$(zram_secondary_active_prio)
+		if [ -n "$_prio_now" ] && [ "$_prio_now" != "$_prio" ]; then
+			fail "the secondary priority is $_prio_now, not the requested $_prio"
+		fi
+	fi
+
 	ZRAM_ALGO_SEL=$_p
 	ZRAM_ALGO2_SEL=$_s
 	ZRAM_ALGO2_PRIO=$_prio
-	save_cfg
+	if ! save_cfg; then
+		fail "the zram setup was applied but $CFG could not be written"
+	fi
 	# Start/stop/restart the daemon right away: a compressor change is a
 	# configuration change, and making the user reboot for the daemon would be
 	# surprising (it also means the UI's daemon status is truthful at once).
-	start_daemon
+	start_daemon || log "zram: the setup is applied but the daemon did not start"
 	log "zram: configured primary=${_p:-kernel default} secondary=${_s:-none} prio=$_prio"
 	cmd_status
 }
@@ -1197,8 +1462,21 @@ cmd_daemon() {
 		log "daemon: this kernel has no idle node (CONFIG_ZRAM_TRACK_ENTRY_ACTIME)"
 		return 0
 	fi
+	# A second daemon must never run: when the pid file already names a live
+	# daemon, this process is a duplicate and has to disappear.
+	_other=$(daemon_pid)
+	if [ -n "$_other" ] && [ "$_other" != "$$" ]; then
+		log "daemon: pid $_other is already running, refusing to start a second one"
+		return 0
+	fi
 	mkdir -p "$STATE_DIR" 2>/dev/null
-	printf '%s\n%s\n' "$$" "$(boot_id)" >"$DAEMON_PID" 2>/dev/null || :
+	if ! daemon_pid_write "$$"; then
+		log "daemon: cannot write the pid file $DAEMON_PID"
+		return 1
+	fi
+	# The pid file belongs to this process from now on; an exit through a
+	# signal must not delete somebody else's file either.
+	trap 'daemon_pid_remove "$$"' EXIT INT TERM
 	log "daemon: started (pid $$, idle=${RECOMP_IDLE}s threshold=${RECOMP_THRESH}B interval=${RECOMP_INTERVAL}s)"
 	while :; do
 		sleep "$RECOMP_INTERVAL"
@@ -1216,8 +1494,19 @@ cmd_daemon() {
 			continue
 		fi
 		log "daemon: recompression pass done"
+		# Pick a configuration change up before the next long sleep: a
+		# zram-reset has to stop this daemon, not wait one interval.
+		load_cfg
+		if [ -z "$ZRAM_ALGO2_SEL" ]; then
+			log "daemon: the configuration changed, stopping"
+			break
+		fi
+		if ! zram_idle_supported; then
+			log "daemon: the kernel lost the idle node, stopping"
+			break
+		fi
 	done
-	rm -f "$DAEMON_PID" 2>/dev/null
+	daemon_pid_remove "$$"
 	return 0
 }
 
@@ -1232,8 +1521,9 @@ cmd_zstd_apply() {
 		fail "invalid zstd compression level"
 	fi
 	# The kernel clamps the level to what zstd accepts; -1 and -2 are the
-	# documented fast modes, 1..19 the regular ones.
-	if [ "$_level" -lt -2 ] || [ "$_level" -gt 19 ] || [ "$_level" = "0" ]; then
+	# documented fast modes, 1..19 the regular ones.  "00" and other spellings
+	# of zero are rejected as well, only the exact strings count.
+	if ! cfg_zstd_level "$_level"; then
 		fail "zstd level must be -1, -2 or between 1 and 19"
 	fi
 	if ! zstd_present; then
@@ -1252,7 +1542,9 @@ cmd_zstd_apply() {
 
 	ZSTD_LEVEL=$_level
 	# A saved level is the persistent state; ENABLED only gates the WSF lock.
-	save_cfg
+	if ! save_cfg; then
+		fail "the zstd level was set but $CFG could not be written"
+	fi
 	log "zstd: level set to $_level"
 	cmd_status
 }
@@ -1279,27 +1571,24 @@ cmd_cfg_set() {
 		ZRAM_ALGO2_SEL=$_val
 		;;
 	zram_algo2_prio)
-		is_uint "$_val" && [ "$_val" -ge 1 ] && [ "$_val" -le 3 ] || fail "the secondary priority must be 1, 2 or 3"
+		cfg_uint "$_val" 1 3 || fail "the secondary priority must be 1, 2 or 3"
 		ZRAM_ALGO2_PRIO=$_val
 		;;
 	recomp_idle)
-		is_uint "$_val" && [ "$_val" -ge 60 ] || fail "the idle threshold must be at least 60 seconds"
+		cfg_uint "$_val" 60 86400 || fail "the idle threshold must be between 60 and 86400 seconds"
 		RECOMP_IDLE=$_val
 		;;
 	recomp_thresh)
-		is_uint "$_val" || fail "invalid recompression threshold"
+		cfg_uint "$_val" 0 1073741824 || fail "invalid recompression threshold"
 		RECOMP_THRESH=$_val
 		;;
 	recomp_interval)
-		is_uint "$_val" && [ "$_val" -ge 60 ] || fail "the interval must be at least 60 seconds"
+		cfg_uint "$_val" 60 86400 || fail "the interval must be between 60 and 86400 seconds"
 		RECOMP_INTERVAL=$_val
 		;;
 	zstd_level)
 		if [ -n "$_val" ]; then
-			is_int "$_val" || fail "invalid zstd compression level"
-			if [ "$_val" -lt -2 ] || [ "$_val" -gt 19 ] || [ "$_val" = "0" ]; then
-				fail "zstd level must be -1, -2 or between 1 and 19"
-			fi
+			cfg_zstd_level "$_val" || fail "zstd level must be -1, -2 or between 1 and 19"
 		fi
 		ZSTD_LEVEL=$_val
 		;;
@@ -1311,6 +1600,15 @@ cmd_cfg_set() {
 	save_cfg || fail "cannot write $CFG"
 	log "cfg: $_key=$_val"
 	cmd_status
+}
+
+# "stop": stop the cold-page recompression daemon without touching any saved
+# setting.  uninstall.sh uses this so a removed module cannot leave it behind.
+cmd_stop() {
+	load_cfg
+	stop_daemon
+	log "stop: the recompression daemon is stopped"
+	printf '{"ok":true,"daemon_running":false}\n'
 }
 
 # ------------------------------------------------------------------- boot
@@ -1351,13 +1649,19 @@ cmd_boot() {
 	# A new boot image is a new kernel: a compressor, a level or a limit that
 	# the old one accepted may be gone, so the stored settings are dropped
 	# back to the defaults on this first boot and nothing is applied.
+	# The reset rewrites the whole config, so it must not race another command.
 	_now_id=$(kernel_id)
-	if [ -z "$KERNEL_ID" ]; then
-		KERNEL_ID=$_now_id
-		save_cfg
-	elif [ "$KERNEL_ID" != "$_now_id" ]; then
-		cfg_reset_to_defaults "$KERNEL_ID"
+	if [ -z "$KERNEL_ID" ] || [ "$KERNEL_ID" != "$_now_id" ]; then
+		lock_acquire
 		load_cfg
+		if [ -z "$KERNEL_ID" ]; then
+			KERNEL_ID=$_now_id
+			save_cfg || log "boot: could not write the kernel id to $CFG"
+		elif [ "$KERNEL_ID" != "$_now_id" ]; then
+			cfg_reset_to_defaults "$KERNEL_ID" || true
+			load_cfg
+		fi
+		lock_release
 	fi
 
 	# There is no separate "apply on boot" switch: a saved configuration
@@ -1379,6 +1683,10 @@ cmd_boot() {
 		fi
 	fi
 
+	# The zram side takes the lock: a WebUI command may already be touching
+	# the device, and the daemon start has to be serialized as well.
+	lock_acquire
+	load_cfg
 	# The zstd level is a plain module parameter: restoring it is always safe.
 	if [ -n "$ZSTD_LEVEL" ] && zstd_present; then
 		printf '%s\n' "$ZSTD_LEVEL" >"$ZSTD_PARAM" 2>/dev/null ||
@@ -1391,7 +1699,8 @@ cmd_boot() {
 
 	# Start the cold-page recompression daemon when a secondary compressor is
 	# configured; the helper is also used by zram-config at runtime.
-	start_daemon
+	start_daemon || log "boot: the daemon did not start"
+	lock_release
 
 	log "boot: done"
 	exit 0
@@ -1406,9 +1715,9 @@ cmd_early_boot() {
 	_now_id=$(kernel_id)
 	if [ -z "$KERNEL_ID" ]; then
 		KERNEL_ID=$_now_id
-		save_cfg
+		save_cfg || log "early-boot: could not write the kernel id to $CFG"
 	elif [ "$KERNEL_ID" != "$_now_id" ]; then
-		cfg_reset_to_defaults "$KERNEL_ID"
+		cfg_reset_to_defaults "$KERNEL_ID" || true
 		load_cfg
 	fi
 
@@ -1424,8 +1733,15 @@ cmd_early_boot() {
 		exit 0
 	fi
 	if [ -n "$_secondary" ] && ! zram_secondary_supported; then
-		log "early-boot: $_secondary requested but this kernel has no CONFIG_ZRAM_MULTI_COMP"
-		exit 0
+		# The kernel cannot take a second compressor, but that must not stop
+		# the primary one from being applied: keep the secondary in the config
+		# (a newer kernel may offer it) and configure the primary only.
+		log "early-boot: $_secondary requested but this kernel has no CONFIG_ZRAM_MULTI_COMP, applying the primary only"
+		_secondary=""
+		if [ -z "$_primary" ]; then
+			log "early-boot: no primary compressor either, nothing to apply"
+			exit 0
+		fi
 	fi
 
 	zram_read_algos
@@ -1435,6 +1751,14 @@ cmd_early_boot() {
 	fi
 	if [ -n "$_secondary" ] && [ "$(zram_secondary_active)" != "$_secondary" ]; then
 		_need=1
+	fi
+	if [ -n "$_secondary" ]; then
+		# The priority is part of the setup: same compressor at a different
+		# priority means the cold pages are recompressed to the wrong slot.
+		_prio_now=$(zram_secondary_active_prio)
+		if [ -n "$_prio_now" ] && [ "$_prio_now" != "$ZRAM_ALGO2_PRIO" ]; then
+			_need=1
+		fi
 	fi
 	if [ "$_need" != "1" ]; then
 		log "early-boot: zram already matches the configuration"
@@ -1458,32 +1782,48 @@ cmd_early_boot() {
 case "$1" in
 status | "") cmd_status ;;
 apply)
+	lock_acquire
 	shift
 	cmd_apply "$@"
 	;;
 unlock)
+	lock_acquire
 	shift
 	cmd_unlock "$@"
 	;;
 zram-apply)
+	lock_acquire
 	shift
 	cmd_zram_apply "$@"
 	;;
 zram-config)
+	lock_acquire
 	shift
 	cmd_zram_config "$@"
 	;;
-zram-reset) cmd_zram_reset ;;
+zram-reset)
+	lock_acquire
+	cmd_zram_reset
+	;;
 zstd-apply)
+	lock_acquire
 	shift
 	cmd_zstd_apply "$@"
 	;;
 cfg-set)
+	lock_acquire
 	shift
 	cmd_cfg_set "$@"
 	;;
+stop)
+	lock_acquire
+	cmd_stop
+	;;
 boot) cmd_boot ;;
-early-boot) cmd_early_boot ;;
+early-boot)
+	lock_acquire
+	cmd_early_boot
+	;;
 daemon) cmd_daemon ;;
 *) fail "unknown command" ;;
 esac
