@@ -482,6 +482,7 @@ description=P2/P3/P4: UXN redirect + maps hide + VMA-less ghost + fs-hide (statf
 
 - `pftm10-kprobe.kpm` 需要的 `printk`/`kpver`/`kallsyms_lookup_name`/`current_uid`/`compat_copy_to_user`/`kf_snprintf`/`kf_strcmp`/`kf_strlen`/`kf_strncmp` **全部在表内**，预期能过重定位、真正跑进 `init`，是「外部模块能装载」的正样本；
 - `shpte.kpm` 另外需要 `fp_wrap_syscalln`/`fp_unwrap_syscalln`（KP 的 fphook 路径，LKM 没有编进去），这张表里没有 → 预期 `unknown symbol: fp_wrap_syscalln` + `-ENOENT`，在 `init` 之前干净失败，是「缺符号不挂死」的对照；
+- 同样的情况也出现在**上游官方 demo 自己身上**：新编出来的 `kp_demo_syscallhook.kpm` 导入 `fp_wrap_syscalln`/`fp_unwrap_syscalln`/`inline_wrap_syscalln`/`inline_unwrap_syscalln`（kpimg 的 syscall hook helper，不在 62 项表里），另有 `__stack_chk_fail`/`__stack_chk_guard`（内核符号，回落 kallsyms 能解析）、`kf_strcmp`/`printk`/`kallsyms_lookup_name`/`sp_el0_*`/`thread_*`（表内）。也就是说官方 demo 里只有 `demo-hello` 能过我们的重定位，`demo-syscallhook` 也会在 `simplify_symbols` 处 `-ENOENT`。这本身就是对「能不能装载别人的 `.kpm`」的第一层回答：**结构合法（ELF REL + `.kpm.info/.init/.exit`）的都能进加载器，但依赖 KP kpimg 内部 helper 的模块过不了我们的兼容符号表**，而且失败是干净的错误返回，不是挂死；
 - 两者的 `.kpm.info`/`.kpm.init`/`.kpm.exit`/`.kpm.ctl0` 段都齐全，不会撞上 §12.3 的前置检查。
 
 设备侧定位挂死用这两行打点（`pr_emerg`，`KPLKM_TAG` = `kernelpatch-lkm`）：进入 `init` 前打印
