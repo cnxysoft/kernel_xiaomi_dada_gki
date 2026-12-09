@@ -1,0 +1,251 @@
+Fault memcomp entries back in and teach rmap/migration about them.
+
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -40,6 +40,7 @@
+  */
+ 
+ #include <linux/kernel_stat.h>
++#include <linux/memcomp.h>
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
+ #include <linux/sched/mm.h>
+@@ -825,6 +826,29 @@
+ 			set_pte_at(src_mm, addr, src_pte, pte);
+ 		}
+ 		rss[MM_SWAPENTS]++;
++	} else if (is_memcomp_entry(entry)) {
++		/*
++		 * Not -EIO.  That tells copy_pte_range() a swap count needs a
++		 * continuation page, and it answers by calling
++		 * add_swap_count_continuation() on this entry - whose type is
++		 * past MAX_SWAPFILES, so get_swap_device() logs a bad-entry
++		 * error and returns NULL, add_swap_count_continuation()
++		 * returns 0 rather than a failure, and the loop retries the
++		 * same pte for ever, one pr_err() per pass.
++		 *
++		 * A live memcomp pte holds a reference, so a failed lookup
++		 * here should not be possible; say so, and fail the fork
++		 * rather than hang it.
++		 */
++		if (!memcomp_entry_get(swp_offset(entry))) {
++			VM_WARN_ON_ONCE(1);
++			return -EBUSY;
++		}
++		rss[MM_SWAPENTS]++;
++		if (pte_swp_exclusive(orig_pte)) {
++			pte = pte_swp_clear_exclusive(orig_pte);
++			set_pte_at(src_mm, addr, src_pte, pte);
++		}
+ 	} else if (is_migration_entry(entry)) {
+ 		folio = pfn_swap_entry_folio(entry);
+ 
+@@ -1648,6 +1672,11 @@
+ 			if (is_device_private_entry(entry))
+ 				folio_remove_rmap_pte(folio, page, vma);
+ 			folio_put(folio);
++		} else if (is_memcomp_entry(entry)) {
++			max_nr = (end - addr) / PAGE_SIZE;
++			nr = memcomp_pte_batch(pte, max_nr);
++			rss[MM_SWAPENTS] -= nr;
++			memcomp_invalidate_nr(swp_offset(entry), nr);
+ 		} else if (!non_swap_entry(entry)) {
+ 			max_nr = (end - addr) / PAGE_SIZE;
+ 			nr = swap_pte_batch(pte, max_nr, ptent);
+@@ -4179,7 +4208,14 @@
+ 
+ 	entry = pte_to_swp_entry(vmf->orig_pte);
+ 	if (unlikely(non_swap_entry(entry))) {
+-		if (is_migration_entry(entry)) {
++		if (is_memcomp_entry(entry)) {
++			if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
++				vma_end_read(vma);
++				ret = VM_FAULT_RETRY;
++				goto out;
++			}
++			ret = memcomp_load(vmf, NULL);
++		} else if (is_migration_entry(entry)) {
+ 			migration_entry_wait(vma->vm_mm, vmf->pmd,
+ 					     vmf->address);
+ 		} else if (is_device_exclusive_entry(entry)) {
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -76,6 +76,7 @@
+ #include <linux/userfaultfd_k.h>
+ #include <linux/mm_inline.h>
+ #include <linux/oom.h>
++#include <linux/memcomp.h>
+ 
+ #include <asm/tlb.h>
+ 
+@@ -86,6 +87,9 @@
+ #undef CREATE_TRACE_POINTS
+ #include <trace/hooks/mm.h>
+ #include <trace/hooks/vmscan.h>
++
++#undef CREATE_TRACE_POINTS
++#include <trace/hooks/mm.h>
+ 
+ #include "internal.h"
+ 
+@@ -1632,6 +1636,8 @@
+ #endif
+ }
+ 
++#include "memcomp_rmap.h"
++
+ /* We support batch unmapping of PTEs for lazyfree large folios */
+ static inline bool can_batch_unmap_folio_ptes(unsigned long addr,
+ 			struct folio *folio, pte_t *ptep)
+@@ -1740,6 +1746,16 @@
+ 
+ 		/* Unexpected PMD-mapped THP? */
+ 		VM_BUG_ON_FOLIO(!pvmw.pte, folio);
++#ifdef CONFIG_MEMCOMP
++		{
++			int nr = memcomp_unmap_ptes(&pvmw, folio, vma, flags);
++
++			if (nr < 0)
++				goto walk_abort;
++			if (nr > 1)
++				continue;
++		}
++#endif
+ 
+ 		pfn = pte_pfn(ptep_get(pvmw.pte));
+ 		subpage = folio_page(folio, pfn - folio_pfn(folio));
+@@ -1858,14 +1874,23 @@
+ 			dec_mm_counter(mm, mm_counter(folio));
+ 		} else if (folio_test_anon(folio)) {
+ 			swp_entry_t entry = page_swap_entry(subpage);
++			/* A reserved token, not an incompressible mark. */
++			bool reserved = folio_memcomp_reserved(folio);
+ 			pte_t swp_pte;
+ 			/*
+ 			 * Store the swap location in the pte.
+ 			 * See handle_pte_fault() ...
+ 			 */
+ 			if (unlikely(folio_test_swapbacked(folio) !=
+-					folio_test_swapcache(folio))) {
++					folio_test_swapcache(folio)) && !reserved) {
+ 				WARN_ON_ONCE(1);
++				goto walk_abort;
++			}
++
++			/* Swapbacked folios take their token reference below. */
++			if (reserved && !folio_test_swapbacked(folio) &&
++			    !memcomp_entry_present(swp_offset(entry))) {
++				set_pte_at(mm, address, pvmw.pte, pteval);
+ 				goto walk_abort;
+ 			}
+ 
+@@ -1914,12 +1939,28 @@
+ 				goto discard;
+ 			}
+ 
++#ifdef CONFIG_MEMCOMP
++			if (reserved) {
++				if (!memcomp_entry_get(swp_offset(entry))) {
++					set_pte_at(mm, address, pvmw.pte, pteval);
++					goto walk_abort;
++				}
++			} else if (swap_duplicate(entry) < 0) {
++#else
+ 			if (swap_duplicate(entry) < 0) {
++#endif
+ 				set_pte_at(mm, address, pvmw.pte, pteval);
+ 				goto walk_abort;
+ 			}
+ 			if (arch_unmap_one(mm, vma, address, pteval) < 0) {
++#ifdef CONFIG_MEMCOMP
++				if (reserved)
++					memcomp_invalidate(swp_offset(entry));
++				else
++					swap_free(entry);
++#else
+ 				swap_free(entry);
++#endif
+ 				set_pte_at(mm, address, pvmw.pte, pteval);
+ 				goto walk_abort;
+ 			}
+@@ -1927,7 +1968,10 @@
+ 			/* See folio_try_share_anon_rmap(): clear PTE first. */
+ 			if (anon_exclusive &&
+ 			    folio_try_share_anon_rmap_pte(folio, subpage)) {
+-				swap_free(entry);
++				if (reserved)
++					memcomp_invalidate(swp_offset(entry));
++				else
++					swap_free(entry);
+ 				set_pte_at(mm, address, pvmw.pte, pteval);
+ 				goto walk_abort;
+ 			}
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -14,6 +14,7 @@
+  */
+ 
+ #include <linux/migrate.h>
++#include <linux/memcomp.h>
+ #include <linux/export.h>
+ #include <linux/swap.h>
+ #include <linux/swapops.h>
+@@ -54,6 +55,9 @@
+ #include <asm/tlbflush.h>
+ 
+ #include <trace/events/migrate.h>
++#undef CREATE_TRACE_POINTS
++#include <trace/hooks/mm.h>
++#include <trace/hooks/vmscan.h>
+ 
+ #undef CREATE_TRACE_POINTS
+ #include <trace/hooks/mm.h>
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -6,6 +6,7 @@
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
+ #include <linux/mm.h>
++#include <linux/memcomp.h>
+ #include <linux/sched.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/coredump.h>
+@@ -3409,6 +3410,14 @@
+ 
+ 	if (folio_test_writeback(folio))
+ 		return -EBUSY;
++#ifdef CONFIG_MEMCOMP
++	if (is_anon && folio_test_swapbacked(folio) &&
++	    !folio_test_swapcache(folio) &&
++	    folio_memcomp_reserved(folio)) {
++		memcomp_count_split_refused(folio);
++		return -EBUSY;
++	}
++#endif
+ 
+ 	if (is_anon) {
+ 		/*
+@@ -3661,6 +3670,23 @@
+ 					 deferred_split_shrinker.id);
+ #endif
+ 	}
++	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
++}
++
++void deferred_split_folio_remapped(struct folio *folio)
++{
++	struct deferred_split *ds_queue;
++	unsigned long flags;
++
++	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
++	if (!folio_test_partially_mapped(folio))
++		return;
++
++	ds_queue = get_deferred_split_queue(folio);
++	spin_lock_irqsave(&ds_queue->split_queue_lock, flags);
++	if (folio_test_partially_mapped(folio) &&
++	    folio_nr_pages_mapped(folio) == folio_nr_pages(folio))
++		__folio_clear_partially_mapped(folio);
+ 	spin_unlock_irqrestore(&ds_queue->split_queue_lock, flags);
+ }
+ 

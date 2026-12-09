@@ -52,6 +52,22 @@ if [ "${KSU_IN_TREE}" = "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]
 	require_file "${ZRAM_FRAGMENT}" "the vendor built-in zram configuration"
 	FRAGMENTS+=("${ZRAM_FRAGMENT}")
 fi
+# memcomp replaces the zram stack instead of adding to it: its own Kconfig
+# requires CONFIG_ZRAM=n and !ZSWAP, and it takes a swap entry type out of
+# MAX_SWAPFILES.  Asking for both lz4kd/zram and memcomp is a configuration
+# error, so fail here instead of letting kconfig silently drop one side.
+MEMCOMP="${MEMCOMP:-false}"
+if [ "${MEMCOMP}" = "true" ]; then
+	if [ "${KSU_IN_TREE}" != "true" ]; then
+		die "MEMCOMP=true is only wired up for the vendor base (set KERNEL_SOURCE=vendor)"
+	fi
+	if [ "${USE_LZ4KD:-true}" = "true" ] || [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
+		die "MEMCOMP=true replaces zram: set USE_LZ4KD=false and VENDOR_ZRAM_BUILTIN=false"
+	fi
+	MEMCOMP_FRAGMENT="${REPO_ROOT}/config/vendor-memcomp.config"
+	require_file "${MEMCOMP_FRAGMENT}" "the vendor memcomp configuration"
+	FRAGMENTS+=("${MEMCOMP_FRAGMENT}")
+fi
 if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_WSF:-false}" = "true" ]; then
 	WSF_FRAGMENT="${REPO_ROOT}/config/vendor-wsf.config"
 	require_file "${WSF_FRAGMENT}" "the vendor WSF configuration"
@@ -118,6 +134,12 @@ if [ "${KSU_IN_TREE}" = "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]
 	cat "${ZRAM_FRAGMENT}" >>"${DEFCONFIG}"
 fi
 
+# The memcomp stack (zram disabled, compressed anon pages in zsmalloc).
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${MEMCOMP:-false}" = "true" ]; then
+	printf '\n# --- memcomp (in-memory compression) ---\n' >>"${DEFCONFIG}"
+	cat "${MEMCOMP_FRAGMENT}" >>"${DEFCONFIG}"
+fi
+
 # The WSF anti-downgrade lock on the vendor base.
 if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_WSF:-false}" = "true" ]; then
 	printf '\n# --- WSF anti-downgrade lock ---\n' >>"${DEFCONFIG}"
@@ -166,4 +188,4 @@ if grep -q '^CONFIG_UNUSED_KSYMS_WHITELIST' "${DEFCONFIG}"; then
 fi
 
 log "configuration applied"
-grep -E '^(CONFIG_LOCALVERSION|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_ZRAM|CONFIG_CRYPTO_LZ4KD|CONFIG_KSU|CONFIG_KPM|CONFIG_WSF)' "${DEFCONFIG}" | sed 's/^/    /' || true
+grep -E '^(CONFIG_LOCALVERSION|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_ZRAM|CONFIG_ZSWAP|CONFIG_MEMCOMP|CONFIG_ZSMALLOC_CHAIN_SIZE|CONFIG_CRYPTO_LZ4KD|CONFIG_KSU|CONFIG_KPM|CONFIG_WSF)' "${DEFCONFIG}" | sed 's/^/    /' || true

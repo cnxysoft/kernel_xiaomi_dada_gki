@@ -1,0 +1,557 @@
+# memcomp 6.12 → 6.6 回移（阶段一报告）
+
+> 本文是**阶段一（源码/接口/补丁骨架）**的交付物，不含编译结果，也没有任何真机数据。
+> 文中每条结论都标注了依据类型：
+> **【源码已核实】**＝在本机实际比对过源码（`artifacts/recon/memcomp/` 下的快照）；
+> **【推断】**＝由源码结构推出来的预期，尚未验证；
+> **【上游声明】**＝来自上游仓库 README / 移植笔记的作者自述。
+>
+> 阶段一没有编译过任何东西，所以本文不出现"已编译/已验证"这类说法。
+
+## 0. 结论（先看这里）
+
+| 问题 | 答案 |
+|---|---|
+| 6.6 上做得到吗？ | **能。** 6.6 适配层已经存在（walunt236/oppo_oplus_realme_sm8750 分支 `memcomp-6.6`），且与本仓库的 6.6.144 厂商树只差 **110 行**厂商私有代码，全部是机械合并 **【源码已核实】** |
+| 最大的阻塞是什么？ | **不是 API**。6.12 用例所依赖的内核接口在 6.6.144 厂商树里**全部存在**（含 `set_ptes()`、`swap_pte_batch()`、`folio->swap`、6.6 形态的 `register_shrinker()`）**【源码已核实】**。真正的阻塞是**功能缺失 + 无人验证**：6.6 overlay 没有 swapoff 安全路径、没有 workingset 老化、没有真实回写、没有 zsmalloc 直接写入、主动回收缺失、async 在本树大概率自动降级 **【源码已核实 + 推断】** |
+| 建议继续投入吗？ | **建议继续，但只投"到能出可比数据"为止（约 8～11 人日）**，先拿到真机 A/B，再决定要不要投功能补齐（再 10～15 人日）。理由见 §10、§11 |
+| 能不能直接替代现在的 zram+lz4kd？ | **短期不能**。zram 有 writeback 这条"压缩页写回闪存"的退路，memcomp 没有：内存极端紧张时它只能 OOM。这是架构差异，不是调参能补的 **【源码已核实 + 推断】** |
+
+一句话版本：**API 不是问题，功能和验证才是。** 6.12 的补丁在 6.6.144 上"接口级"是通的，
+但 6.6 这一版是"精简移植"——少了 6.12 的 swapoff/workingset/writeback/defrag 四块，
+等于少了一层退化保护。要不要上车，取决于我们是否接受"没有 swap 设备、也没有回写"的前提。
+
+---
+
+## 1. 背景与动机
+
+目标设备：小米 15（dada，SM8750），GKI 6.6.144 厂商底座，KMI `android15-8`。
+现状内存方案：`zram` + `lz4kd`（`config/dada.config` 里 `CONFIG_ZRAM=y` /
+`CONFIG_ZRAM_DEF_COMP_LZ4KD=y` / `CONFIG_CRYPTO_LZ4KD=y`，见 `config/vendor-lz4kd.config`）。
+
+memcomp 的思路和 zram 不同，值得评估的地方在于：
+
+1. **省掉块设备这一层。** zram 需要 `swapon /dev/zram0`、需要 swap 子系统记账、
+   需要块层 I/O；memcomp 直接把压缩后的匿名页存进 zsmalloc，把句柄编码进
+   PTE 的 swap entry 里，**不需要 swap 设备**（`CONFIG_ZRAM=n`、`CONFIG_ZSWAP=n` 是它的硬性前提）。
+2. **省掉一次拷贝。** 页面换出时不再"压缩 → 写块设备 → 读回 → 解压"，而是
+   "压缩 → zsmalloc 对象"，缺页时直接解压。
+3. **代价是失去 writeback。** zram 在内存压力大时可以把压缩页写回闪存
+   （`CONFIG_ZRAM_WRITEBACK`），memcomp 没有等价能力——这是它最大的架构风险。
+
+所以这不是"换个压缩算法"，而是**换一种内存回收模型**，评估必须落在
+"压力下的行为"而不是"压缩率"上。
+
+---
+
+## 2. 复核 `docs/MEMCOMP.md` 的结论
+
+`docs/MEMCOMP.md` 在另一个分支（`feat/memcomp-experiment`），105 行，是阶段零的评估。
+本次逐条复核，**有五处需要修正**：
+
+| # | 原文结论 | 复核结果 | 依据 |
+|---|---|---|---|
+| 1 | "6.6 回移难度高，**swap 新 API 是最大障碍**" | **对厂商 6.6.144 不成立。** 6.12 用例依赖的接口在 6.6.144 里都有，包括 `set_ptes()`（`include/linux/pgtable.h:261`）、`clear_not_present_full_ptes()`（`:766`）、`swap_pte_batch()`（`mm/internal.h:267`）、`folio->swap`（`include/linux/mm_types.h:340`，本树已有 `union { void *private; swp_entry_t swap; }`）、`kmap_local_folio()`（`include/linux/highmem.h:99`）。6.6 侧走的是"少用新 API"的路线（详见 §5） | **【源码已核实】** |
+| 2 | "全网有公开 6.6 移植，不含任何厂商私有代码" | **成立，但基线要说清。** 该移植是 walunt236/oppo_oplus_realme_sm8750 分支 `memcomp-6.6` 的 `other_patch/memcomp/memcomp-overlay.tar.gz`（52 文件），基线是 OnePlus 13 的 6.6.118 厂商树 + CodeLinaro msm 三方合并 → 自称 6.6.143；**不是纯 ACK**，也不含小米的私有 MM 补丁 | **【源码已核实】** |
+| 3 | "在 ACK 6.6.118 上试编，22 个错误：7 处 `trace_android_vh_*`/`rvh_*` 未声明 + SUSFS 结构体字段缺失" | **这 22 个错误在我们厂商树上不复现。** 厂商 6.6.144 里这些 hook 全都有，而且 hook 调用次数与 overlay 完全一致（`mm/vmscan.c` 60、`mm/memory.c` 15、`mm/shmem.c` 7、`mm/rmap.c` 10、`mm/huge_memory.c` 5、`fs/proc/task_mmu.c` 5、`mm/migrate.c` 7、`mm/madvise.c` 18、`mm/swapfile.c` 6、`mm/swap_state.c` 2 处），SUSFS 字段也在（合并后的 `fs/proc/task_mmu.c` 保留 41 处 SUSFS 引用） | **【源码已核实】** |
+| 4 | "memcomp 与 SUSFS 互斥" | **在源码层面不互斥。** overlay 的 `fs/proc/task_mmu.c` 之所以"删掉"SUSFS 代码，是因为它的基线没有 SUSFS；三方合并后 memcomp 的 20 行与 SUSFS 的 69 行可以共存（已实测合并、无冲突）。真正互斥的是 **memcomp ↔ zram/lz4kd** | **【源码已核实】** |
+| 5 | "有 swap 时 p99 比 zram+lz4 差 4.8×（只有 KVM 数据）" | **无法复核，且引用方式要改。** 该数字不在 nakixii / ltcdz / walunt 的任何文档里，来源只有阶段零自己的 KVM 测试记录；6.6 overlay 的 README 只给了 QEMU 功能数据和一组 zstd vs lz4hc 的 PAGEOUT 时间（256MB：zstd ≈17.2s，lz4hc ≈50.5s），**没有任何 p99 数据**。因此"4.8×"只能作为"我们自己的 KVM 观测"，不能当作项目结论引用 | **【上游源码已核实：数据不存在】** |
+
+**另外两处措辞需要更正**：
+
+- 上游（语义基准）是 **nakixii/memcomp 的 6.12 补丁**，不是 ltcdz5/memcomp；
+  ltcdz5 是第一个下游 6.1 移植。`docs/MEMCOMP.md` §2 把两者关系写反了。
+- `docs/MEMCOMP.md` §2 表格里"相对 ACK 6.6.118 的差异"统计（`mm/vmscan.c +399`、
+  `mm/userfaultfd.c +164`、`mm/task_mmu.c +176`、`mm/shmem.c +151`）里，
+  `task_mmu.c +176` 有 156 行是 SUSFS 代码（因为 ACK 没有 SUSFS）；
+  对**我们**的厂商树，同一文件的实际增量只有 **+20 行** **【源码已核实】**。
+
+---
+
+## 3. 参考源码
+
+| 代号 | 仓库 | 版本 | 在本文中的角色 | 许可 |
+|---|---|---|---|---|
+| **upstream-6.12** | `nakixii/memcomp` | commit `27b3b92`（tag `memcomp-v1-rfc`），基线 6.12.23，16 个补丁 / 51897 行 / 134 文件 | **语义基准**：memcomp 应该有什么功能 | GPL-2.0 + CC-BY-4.0（文档） |
+| **port-6.1** | `ltcdz5/memcomp` 分支 `port/6.1-sm8650` | commit `5e3c8c5`（tag `port-6.1-r90`），基线 6.1.157 | **换名/换语义的参考解**：没有 `set_ptes()`、没有 `folio->swap` 时怎么活；也是"主动回收 + 异步 + zsmalloc 直写"的唯一来源 | GPL-2.0 |
+| **overlay-6.6** | `walunt236/oppo_oplus_realme_sm8750` 分支 `memcomp-6.6` | commit `aec6b9a`，`other_patch/memcomp/memcomp-overlay.tar.gz`，52 文件 / 2.0MB，自称基线 6.6.143 | **本次回移的直接基准**（补丁骨架由它派生） | GPL-2.0 |
+| **ours** | `3aTup0k/android_kernel_qcom_sm8750` 分支 `lineage-23.2` | commit `aa8de852`，Makefile 6.6.144，KMI android15-8 | 移植目标；**本仓库默认底座** | GPL-2.0 |
+
+取回方式、许可、删掉了什么（293MB 的 gt5pro 源码包、`lib/lz4/lz4hc.c`）都记在
+`artifacts/recon/memcomp/SOURCES.md`，可重跑脚本也在那里。
+
+### 3.1 三个版本的功能覆盖
+
+| 能力 | upstream-6.12 | port-6.1 | overlay-6.6 |
+|---|---|---|---|
+| anon 页换出/换入（核心） | ✅ | ✅ | ✅ |
+| shmem/tmpfs 支持 | ✅ | ✅（仅 order-0） | ✅（QEMU 400MB 验证过） |
+| 异步压缩 | ✅ | ✅（私有 workqueue + 同步 crypto_comp） | ✅（`MEMCOMP_ASYNC_PAGES=32`，用 `crypto_alloc_acomp`） |
+| 主动回收（proactive） | ✅ | ✅（r91 加 `MEMCOMP_RECLAIM_PROACTIVE`） | ❌ 只有 DIRECT/KSWAPD 两个来源 |
+| zsmalloc 直接写入（跨页对象免 map） | ✅ | ✅（r95 `zs_obj_write()`） | ❌ 仍用 `zs_map_object()` |
+| swapoff 安全路径 | ✅（`swapoff.h`/`swapoff_walk.h`） | ✅ | ❌ 无 `swapoff.h` |
+| workingset 老化 | ✅（`workingset_load/store.h`） | ✅ | ❌ |
+| 真实回写 | ✅（`writeback*.h`） | ✅ | ❌（`mm/memcomp.c` 里有 `memcomp_writeback_*` 残骸，但未接线） |
+| zsmalloc 碎片整理/回收 | ✅（`defrag.h`/`drain.h`） | ✅ | ❌ |
+| KUnit / selftests | ✅ 完整 | ✅（44 pass / 2 skip） | 只有 `mm/memcomp/tests/{format,zero}_test.c` |
+
+**【源码已核实】**：overlay 只有 27 个头文件（缺 `defrag/drain/swapoff/swapoff_walk/
+workingset_load/workingset_store/writeback/writeback_batch`），`mm/memcomp.c` 4061 行里
+`memcomp_writeback_zs_reclaimed`、`memcomp_writeback_lock` 仍是未使用的残留符号。
+
+**这意味着**：overlay 是"能跑通 happy path 的精简版"，不是 6.12 的等价移植。
+它的价值是**证明 6.6 的接口够用**，而不是"拿来就能当产品"。
+
+---
+
+## 4. overlay-6.6 与本仓库 6.6.144 的三方对比
+
+### 4.1 差异总量
+
+以 `ours` 为 ours、`overlay-6.6` 为 theirs 做逐文件对比 **【源码已核实】**：
+**18 个文件重叠，合计 +1006 / −110 行**（原始 diff 见 `artifacts/recon/memcomp/vendor-vs-overlay.diff`）。
+
+| 文件 | overlay 相对我们 6.6.144 | 性质 |
+|---|---|---|
+| `mm/vmscan.c` | +364 / −6 | memcomp 主战场（换出前压缩、MGLRU 交互、失败计数） |
+| `mm/shmem.c` | +142 / −5 | shmem 换出；删除行是我们树上的 `MEMFD_ASHMEM_SHIM` ioctl 钩子 |
+| `mm/Kconfig` | +59 / −10 | MEMCOMP 条目；删除行是我们树上的 `MEMFD_ASHMEM_SHIM` 条目 |
+| `mm/mincore.c` | +94 / 0 | token 驻留查询（新增 `mincore` 语义） |
+| `mm/userfaultfd.c` | +92 / −2 | `UFFDIO_MOVE` 搬运 memcomp entry（`move_memcomp_pte`） |
+| `mm/internal.h` | +76 / 0 | `swap_pte_batch()` 之类内部辅助 |
+| `mm/memory.c` | +37 / −13 | 缺页/`copy_pte_range` 对 memcomp entry 的处理 |
+| `mm/rmap.c` | +42 / −2 | rmap 断言与 memcomp entry 共存 |
+| `mm/huge_memory.c` | +23 / 0 | 大 folio 路径（未启用，见下） |
+| `fs/proc/task_mmu.c` | +18 / −69 | memcomp 的 18 行；删除行全是 SUSFS（`SUS_KSTAT/SUS_MAP/OPEN_REDIRECT`） |
+| `include/linux/swapops.h` | +19 / 0 | `is_memcomp_entry()` 等判定 |
+| `include/linux/swap.h` | +10 / −2 | `SWP_MEMCOMP` 类型号、`MAX_SWAPFILES` 减一 |
+| `mm/swapfile.c` | +11 / 0 | `swap_free` 路径的守卫（见 §5） |
+| `mm/madvise.c` | +9 / −1 | `MADV_PAGEOUT` 批量换出 memcomp entry |
+| `mm/swap_state.c` / `mm/migrate.c` / `mm/Makefile` | +5 / +4 / +3 | 小改 |
+| `mm/hmm.c`、`mm/memcontrol.c` | **0** | 无需改动 |
+
+### 4.2 那 110 行"删除"到底是什么
+
+**没有一行是 memcomp 逻辑**——全是"overlay 的基线没有我们树上的东西"：
+**【源码已核实】**
+
+1. **SUSFS 集成**：`fs/proc/task_mmu.c` 的 69 行、`mm/memory.c` 的 SUSFS GUP 块
+   （这正是 `docs/MEMCOMP.md` 把"SUSFS 结构体字段缺失"列为编译错误的原因：
+   报错的是 overlay 那一侧，因为 overlay 的基线没有 SUSFS）。
+2. **`MEMFD_ASHMEM_SHIM`**：`mm/Kconfig` 的条目 + `mm/shmem.c` 的 ioctl 钩子
+   （本仓库的兼容特性，厂商树已经自带）。
+3. **6.6.144 自己的 MGLRU 尾部逻辑**：`mm/vmscan.c` 里
+   "scrape out the remaining pages of a deleted memcg" 那段、
+   `min_seq[!can_swap] + MIN_NR_GENS < max_seq`、`!success && mem_cgroup_online(memcg)
+   && lruvec_is_sizable`——这是厂商 6.6.144 的写法，overlay 的基线是另一种上游写法。
+4. **零散 6.6.144 特有行**：`mm/userfaultfd.c` 的 `UFFDIO_MOVE` 源页检查
+   （我们用 `vm_normal_folio` + `PageAnonExclusive(&folio->page)`，overlay 用老的
+   `vm_normal_page` + `page_folio`）、`mm/rmap.c` 的 `folio_test_swapcache`、
+   `include/linux/swap.h` 的 `SWP_DEVICE_NUM` 等。
+
+结论：**这 110 行必须保留我们这一侧**，合并策略就是"取 overlay 的新增/改写，
+保留我们的删除项"。这一步已经用脚本做了，见 §6.2。
+
+### 4.3 各文件的合并判定（已执行）
+
+`artifacts/recon/memcomp/merge.py` 按 opcode 分类处理（insert/delete/replace）：
+
+| 策略 | 文件 | 理由 |
+|---|---|---|
+| `insert` → 取 overlay | `include/linux/swapops.h`、`mm/Makefile`、`mm/huge_memory.c`、`mm/internal.h`、`mm/mincore.c`、`mm/migrate.c`、`mm/swap_state.c`、`mm/swapfile.c` | 纯新增，无冲突 |
+| `delete` → 保留我们 | 全部 | 删的是 SUSFS/ashmem/6.6.144 代码 |
+| `replace` → 取 overlay | `mm/madvise.c`、`mm/memory.c`、`mm/rmap.c`、`include/linux/swap.h` | 改写区域全是 memcomp 逻辑 |
+| `replace` → 保留我们 | `mm/userfaultfd.c`、`mm/vmscan.c` | 各自有一处基线漂移（UFFDIO_MOVE 源页检查 / MGLRU 尾部），不是 memcomp 逻辑 |
+
+合并后校验（全部通过）**【源码已核实】**：
+
+- 非 replace 文件里，我们树的每一行都还在（零丢失）；
+- 10 个文件的 `trace_android_*` 调用次数：ours == overlay == merged；
+- `fs/proc/task_mmu.c` 41 处 SUSFS 引用、`mm/memory.c` 6 处 SUSFS 引用都在；
+- `mm/Kconfig` 仍有 `config MEMFD_ASHMEM_SHIM`，`mm/shmem.c` 仍有
+  `memfd_ashmem_shim_ioctl`；
+- 合并结果与 overlay 的差异 = 那 110 行 + 3 行，可逐条解释。
+
+---
+
+## 5. API 对照表：6.12 用法 → 6.6.144 现状
+
+判定口径：**能直接用**＝6.6.144 里存在且语义一致；**需小改**＝存在但签名/语义有差；
+**需替换**＝不存在或形态不同，6.6 侧另有做法。证据行号均来自 `vendor66-raw/` 快照。
+
+| # | 能力 | 6.12 里的用法 | 6.6.144 现状 | 判定 | 处理 |
+|---|---|---|---|---|---|
+| 1 | folio 的 swap 句柄 | `folio->swap`（独立成员） | `union { void *private; swp_entry_t swap; }`，`include/linux/mm_types.h:340` | 能直接用 | 本树已有；6.1 侧才需要 compat 层用 `private` 顶替 |
+| 2 | 批量装 PTE | `set_ptes(mm, addr, ptes, pfn, nr)` | `include/linux/pgtable.h:261` | 能直接用 | overlay `mm/memcomp/fault.h` 已用 |
+| 3 | 批量清 PTE | `clear_not_present_full_ptes(mm, addr, ptes, nr, full)` | `include/linux/pgtable.h:766` | 能直接用 | overlay `mm/madvise.c` 已用 |
+| 4 | swap entry → PTE 批量 | `swap_pte_batch()` | `mm/internal.h:267` | 能直接用 | |
+| 5 | swap 缓存 | `swap_cache_get_folio()` / `__read_swap_cache_async()` | `mm/swap.h:42` / `:51` | 能直接用 | 名字未变（6.12 的 `swap_cache_*` 重构在 6.6 不存在，overlay 也没用） |
+| 6 | 判断"这是不是 swapcache 页" | `folio_test_swapcache()` | 存在 | 能直接用 | overlay `mm/memcomp.c:2641`、`anon_folio.h:34` |
+| 7 | 大页临时映射 | `kmap_local_folio(folio, 0)` | `include/linux/highmem.h:99` | 能直接用 | overlay 用它一次性读 `nr_pages*PAGE_SIZE` |
+| 8 | shrinker 注册 | `shrinker_alloc()` + `shrinker_register()`（6.12 动态分配） | `register_shrinker(shrinker, fmt, ...)`（6.6 静态结构） | **需替换** | overlay 已经是 6.6 形态：`mm/memcomp.c:3267` `register_shrinker(memcomp_meta_shrinker, "memcomp-meta")` |
+| 9 | zsmalloc 分配/映射 | `zs_malloc` / `zs_map_object` / `zs_obj_write`（6.12 直写） | `zs_malloc` / `zs_map_object` / `zs_free` 有；**`zs_obj_write()` 没有**（那是 ltcdz r95 自加） | **需替换** | 先用 `zs_map_object` 路径（功能正确，跨页对象多一次 per-CPU map，性能略差）；直写作为阶段 D 优化 |
+| 10 | 压缩后端 | `crypto_alloc_acomp()`（异步 zstd） | 同步：`crypto_alloc_comp()` ✓（`crypto/zstd.c:236` 注册了 `crypto_comp`）；异步：**`crypto/zstd.c` 只注册 scomp，没有 acomp** | **需替换/需验证** | overlay 同步路径用 `crypto_alloc_comp`（`mm/memcomp.c:3185/3241`），本树可用；异步池用 `crypto_alloc_acomp`（`:3057`），失败时**静默降级为纯同步**（已核实错误路径）。⇒ 本树预期"异步不启用" **【推断】待构建后看 dmesg** |
+| 11 | memcg 记账 | `mem_cgroup_charge()` / `mem_cgroup_swapin_charge_folio()` | `include/linux/memcontrol.h:703/706` | 能直接用 | overlay `fault.h:115`、`zero_load.h:24` |
+| 12 | 等待锁住的 folio | `folio_put_wait_locked()` | **无** | **需替换** | overlay 没用它（6.1 侧才需要，并为此在 6.1 的 `mm/filemap.c` 导出）⇒ 我们也不用 |
+| 13 | 锁 VMA 读 | `vma_start_read()` | `include/linux/mm.h:671` | 能直接用 | overlay `mm/memory.c` 在 `FAULT_FLAG_VMA_LOCK` 下用 |
+| 14 | rmap 记账 | `folio_add_anon_rmap_ptes()` / `folio_add_file_rmap_ptes()` / `RMAP_LEVEL_PTE` | 本树已有（大 folio rmap 回移，`mm/rmap.c` 里 `trace_android_vh_folio_add_file_rmap` 等 hook 在位） | 能直接用 | 说明本树 rmap 比 6.6 mainline 新，overlay 正好对得上 |
+| 15 | swap 设备查找 | `get_swap_device()` / `swap_info_get()` | 存在 | 需规避 | memcomp 的 entry **不是设备 swap**，overlay 在 `mm/swapfile.c` 加了 2 处 `is_memcomp_entry()` 守卫（`+11 行`），确保 `_swap_info_get()` 永远看不到 `SWP_MEMCOMP` |
+| 16 | swap entry 类型号 | 6.12 用独立 `SWP_*` 保留区 | `MAX_SWAPFILES` 里扣一个给 `SWP_MEMCOMP`（`include/linux/swap.h` `+10/−2`） | **需替换（形态不同）** | 和 6.1 移植同思路：**不新增 `swap_info_struct` 字段**，避免导出 CRC 漂移 |
+
+### 5.1 差异计数
+
+- 阻断级（不存在且无替代）：**0**
+- 需替换（形态/API 不同）：**3** —— shrinker 注册（#8）、zsmalloc 直写（#9）、压缩后端异步（#10）
+- 需小改/需规避：**3** —— swap 设备守卫（#15）、swap entry 类型号（#16）、`folio_put_wait_locked`（#12）
+- 能直接用：**10**
+
+**这就是"API 差异数量 = 6 处（3 替换 + 3 微调），阻断 0 处"的出处。**
+
+### 5.2 关键机制的源码细节（写补丁/评审时要对着看）
+
+- **swap entry 编码**：`SWP_MEMCOMP_NUM = 1`，`SWP_MEMCOMP` 排在
+  `MAX_SWAPFILES + SWP_HWPOISON_NUM + SWP_MIGRATION_NUM + SWP_DEVICE_NUM`，
+  同时 `MAX_SWAPFILES` 减 1、`SWP_PTE_MARKER` 加 1。**不往
+  `struct swap_info_struct` 里加字段**——这是 6.1 移植踩过的坑：加字段会让
+  无关导出符号（如 `__i2c_transfer`）的 CRC 漂移，OEM 模块直接加载失败。
+- **token 宽度约束**：`mm/Kconfig` 的 help 明确写了，swp_offset 只有
+  `BITS_PER_XA_VALUE(31) − MAX_SWAPFILES_SHIFT(5) = 26 bit`，所以 token 不能超过 64M；
+  memcomp 用 u32 存句柄，超出范围时放弃压缩（回退 OOM/落盘路径）。
+- **`mm/swapfile.c` 守卫**（`+11 行`）：`swap_free` 等路径里先判
+  `is_memcomp_entry(entry)`，是则走 `memcomp_invalidate_nr(offset, nr_pages)` 并 return，
+  绝不进 `_swap_info_get()`/`get_swap_device()`。
+- **`mm/memory.c` 的 `-EBUSY`**：`copy_pte_range`/`copy_present_pte` 遇到
+  memcomp entry 时返回 `-EBUSY`（而不是 `-EIO`），避免 `add_swap_count_continuation`
+  无限重试；`do_swap_page` 里走 `memcomp_load(vmf, NULL)`，
+  `FAULT_FLAG_VMA_LOCK` 时先 `vma_end_read()` 再 `VM_FAULT_RETRY`。
+- **`mm/vmscan.c` 的接入点**：`get_nr_to_scan()` 里 `if (memcomp_available()) return true;`
+  （约 overlay 第 651 行区块），换出前压缩、失败计数
+  `memcomp_count_unmap_fail()` / `memcomp_finish_fail()`。
+- **`mm/madvise.c`**：`MADV_PAGEOUT` 遇到 memcomp entry 用
+  `memcomp_pte_batch()` + `memcomp_invalidate_nr()` + `clear_not_present_full_ptes()`。
+- **`mm/userfaultfd.c`**：`move_memcomp_pte()`（overlay `:1205`）与 entry 处理
+  （`:1276–1479`），配合 `UFFDIO_MOVE`；这是 walunt 反复回滚后剩下的最小方案。
+
+---
+
+## 6. 补丁拆分与落地
+
+### 6.1 六个补丁（已在 `patches/memcomp/`，git apply 验证通过）
+
+| 补丁 | 内容 | 行数 | 覆盖文件 |
+|---|---|---|---|
+| `0001-mm-memcomp-add-the-in-memory-compression-core.patch` | 核心：`mm/memcomp.c`(4061) + `include/linux/memcomp.h`(452) + `mm/memcomp_rmap.h`(139) + 27 个头文件 + 2 个测试 + Kconfig/Makefile | +9481 | 32 个新文件 + `mm/Kconfig` + `mm/Makefile` |
+| `0002-swap-encode-a-memcomp-swap-entry.patch` | swap entry 类型号、`is_memcomp_entry()`、swapfile 守卫、swap cache 小改、`internal.h` 辅助 | +136 / −2 | `include/linux/swap.h`、`swapops.h`、`mm/internal.h`、`mm/swapfile.c`、`mm/swap_state.c` |
+| `0003-mm-vmscan-compress-folios-before-swapout.patch` | vmscan 接入（压缩、失败计数、MGLRU 交互） | +382 | `mm/vmscan.c` |
+| `0004-mm-fault-and-rmap-support-for-memcomp-entries.patch` | 缺页/`copy_pte_range`/rmap/大 folio/迁移 | +113 / −3 | `mm/memory.c`、`mm/rmap.c`、`mm/migrate.c`、`mm/huge_memory.c` |
+| `0005-shmem-and-mincore-support-memcomp-pageout.patch` | shmem 换出 + mincore 驻留查询 + `MADV_PAGEOUT` | +272 / −1 | `mm/shmem.c`、`mm/mincore.c`、`mm/madvise.c` |
+| `0006-userfaultfd-move-memcomp-entries.patch` | `UFFDIO_MOVE` 搬运 memcomp entry + `/proc/pid/pagemap` 呈现 | +115 | `mm/userfaultfd.c`、`fs/proc/task_mmu.c` |
+| **合计** | | **+10499 / −6** | 17 改 + 32 增 = 49 文件 |
+
+新增文件里 **`lib/lz4/lz4hc.c` 被排除**：它是 walunt 的 LZ4 1.10 补丁集，不是 memcomp
+（memcomp 默认压缩器是 zstd），且我们树 `lib/lz4/` 本来没有这个文件。
+`mm/hmm.c` 与 `mm/memcontrol.c` 与 overlay 完全相同，无需进补丁。
+
+### 6.2 补丁是怎么来的（可复现）
+
+```bash
+cd artifacts/recon/memcomp
+./fetch_vendor66.sh     # 抓 6.6.144 厂商树的 50 个相关文件
+python merge.py         # vendor66-raw + walunt/overlay -> merged/（三方合并）
+python gen_patches.py   # merged/ vs vendor66-raw/ -> ../../patches/memcomp/*.patch
+```
+
+`gen_patches.py` 用 `difflib.unified_diff`（注意：MSYS 的 GNU `diff --label`
+会生成 `@@ -1,3 +408,11 @@` 这类坏的 hunk 头，不要用它生成 git 补丁）。
+新文件用 `--- /dev/null` 头，`git apply` 能自动建 `mm/memcomp/tests/` 目录；
+**`patch -p1` 不能建多级新目录**，所以 `scripts/35_apply_memcomp.sh` 优先用 `git apply`，
+非 git 树才 `mkdir -p` + `patch`。
+
+**已验证的只有"能干净应用"**：在 `vendor66-raw/` 这份 6.6.144 快照上
+（当作内核树根）`git apply --check` + `git apply`，6/6 全部成功，17 个文件被改、
+49 个文件到位；`scripts/35_apply_memcomp.sh` 也在同一份重建树上端到端跑通
+（6 个补丁全部应用 + 7 项 sanity 检查全过，21 个路径发生变化）。
+**没有编译，也没有在任何完整内核树上试过。**
+
+### 6.3 落地顺序与依赖
+
+```
+20_apply_sukisu_susfs.sh   # root + SUSFS 先落，memcomp 的 task_mmu/memory.c 要在它之后合并
+35_apply_memcomp.sh        # 本阶段新增（要求 USE_LZ4KD=false）
+40_apply_patches.sh        # 0001 CRC 跳过 / 0002 zstd 负等级 / 0003 WSF；均不碰 mm/，顺序不敏感
+50_config.sh               # 追加 config/vendor-memcomp.config，并做互斥闸门
+60_build.sh
+```
+
+为什么 35 要在 20 之后：memcomp 的 `fs/proc/task_mmu.c`、`mm/memory.c` 改动与
+SUSFS 的改动在同一批文件里，先有 SUSFS 再叠 memcomp，补丁上下文才稳定。
+为什么 40 可以后置：0001（`kernel/module/version.c`）、0002（`crypto/zstd.c`）、
+0003（`drivers/misc/`）、vendor 的 0008/0009（`drivers/kernelsu/`）与 memcomp
+的文件集合**零交集** **【源码已核实】**。
+
+### 6.4 `docs/MEMCOMP.md` 里那 22 个编译错误，我们预计剩几个
+
+【推断】按源码比对，ACK 上的 3 类错误在厂商树上分别变成：
+
+1. **`trace_android_vh_*` 未声明（7 处）** → 不复现。厂商树有全部 hook，
+   而且 overlay 新增代码里**没有**新调用 hook（hook 计数 ours==overlay==merged）。
+2. **SUSFS 字段缺失** → 不复现。合并后 SUSFS 代码完整保留。
+3. **其余（合 15 处）** → 主要是 `mm/Kconfig` 依赖、`mm/memcomp/*` 头文件顺序、
+   `crypto_alloc_acomp` 的 `CRYPTO_NOLOAD` 之类，都属"配置/声明级"。
+
+**保守估计首次编译仍会有 5～15 个错误**（`-Werror`、`ZSMALLOC_CHAIN_SIZE=16`
+导致的 `BUILD_BUG_ON`、`memcomp_meta_shrinker` 结构初始化、`crash` 在
+`CONFIG_MEMCOMP` 之外的声明可见性等）。这些是**编译期问题、不是设计问题**，
+按 0.5h/个估，2～3 人日足够。**这是推断，必须靠 CI 证实。**
+
+---
+
+## 7. 配置与 KMI
+
+### 7.1 `config/vendor-memcomp.config`（本分支新增）
+
+```
+CONFIG_SWAP=y
+CONFIG_MEMCOMP=y
+CONFIG_MEMCOMP_DEFAULT_COMPRESSOR="zstd"
+CONFIG_ZSMALLOC=y + CONFIG_ZSMALLOC_STAT=y + CONFIG_ZSMALLOC_CHAIN_SIZE=16
+CONFIG_ZPOOL=y / CONFIG_CRYPTO_ACOMP=y / CONFIG_CRYPTO_ZSTD=y
+CONFIG_ZSTD_COMPRESS=y / CONFIG_ZSTD_DECOMPRESS=y / CONFIG_XXHASH=y
+CONFIG_MEMCG=y / CONFIG_PSI=y / CONFIG_LRU_GEN=y / CONFIG_LRU_GEN_ENABLED=y
+# CONFIG_ZRAM is not set（连带 ZRAM_WRITEBACK / ZRAM_MULTI_COMP / ZRAM_DEF_COMP_LZ4KD）
+# CONFIG_ZSWAP is not set
+# CONFIG_CRYPTO_LZ4KD is not set
+```
+
+要点：
+
+- **`ZSMALLOC_CHAIN_SIZE=16` 是必须的**。厂商 `mm/Kconfig:222` 的默认值是 **8**
+  （range 4..16），memcomp 用 u32 存句柄，8 不够。
+- `LRU_GEN=y` + `LRU_GEN_ENABLED=y`、`MEMCG=y`、`PSI=y` 在本仓库的
+  `config/dada.config` 里已有（ACK 底座），厂商底座由 `gki_defconfig` 提供，
+  但片段里显式再写一遍，避免"换底座就丢"。
+- zram 及其依赖的 4 个 `# ... is not set` 是有意为之：`50_config.sh` 只会从
+  `gki_defconfig` 里剥掉**片段里出现过的符号**，只写 `# CONFIG_ZRAM is not set`
+  而留着 `CONFIG_ZRAM_WRITEBACK=y` 会让 kconfig 报"依赖不满足"的警告并静默丢符号。
+
+### 7.2 互斥闸门（两处，硬失败而不是警告）
+
+- `scripts/50_config.sh`：`MEMCOMP=true` 且（`USE_LZ4KD=true` 或
+  `VENDOR_ZRAM_BUILTIN=true`）→ `die`；`MEMCOMP=true` 且非厂商底座 → `die`。
+- `scripts/35_apply_memcomp.sh`：同样的判断再拦一次（防止有人跳过 50 只跑 35）。
+
+`CONFIG_MEMCOMP` 的 Kconfig 依赖是 `MMU && 64BIT && CRYPTO && SWAP && ZRAM=n && !ZSWAP`
+（overlay `mm/Kconfig` 原文），所以我们显式关 zram 是"配合约束"，不是"额外发明"。
+
+### 7.3 KMI / CRC 影响（这是本方案最值钱的地方）
+
+| 担心 | 结论 | 依据 |
+|---|---|---|
+| 会不会改导出结构体布局？ | **不会。** 补丁不碰 `struct page`/`folio`/`mm_struct`/`swap_info_struct`/`mem_cgroup`；`include/linux/swap.h` 只加宏 | **【源码已核实】** |
+| 会不会像 6.1 那样踩 CRC 漂移？ | **不会。** 6.1 移植加过 `swap_info_struct` 字段，导致 `__i2c_transfer` 之类无关符号 CRC 变化，只好改用 `swap_memcomp_maps[]` 数组；6.6 overlay 从一开始就用"类型号 + 宏"，没有加字段 | **【源码已核实】** |
+| `MAX_SWAPFILES` 32→31 有影响吗？ | 宏值变化，**不产生导出符号**；`SWP_MEMCOMP` 不占 `swp_entry_t` 的 type 之外的全局状态 | **【推断】** |
+| 关掉 zram/lz4kd 会缺 OEM 模块符号吗？ | **不会。** `config/vendor-symbols.txt`（22 行）与 `config/oem-module-symbols.txt`（1853 行）里**没有任何** zram/zsmalloc/lz4kd/memcomp 相关符号 | **【源码已核实】** |
+| memcomp 会不会变成新模块？ | **不会。** `CONFIG_MEMCOMP` 是 bool（`=y` 内建），不产生 `.ko`、不新增模块 CRC | **【源码已核实】** |
+| 唯一真风险 | 如果将来改 `memcomp` 为模块或加字段，CRC 立刻漂移——评审时要守住"bool + 不加结构体字段"两条线 | **【推断】** |
+
+### 7.4 `CONFIG_SWAP=y` 与"没有 swap 设备"不矛盾
+
+memcomp 需要 swap 子系统的**记账与 entry 编码基础设施**（`swp_entry_t`、
+`swap_info[]` 的保留类型、`swp_offset`），但**不需要任何活动的 swap 设备**。
+本树 `gki_defconfig` 本来就开了 `CONFIG_SWAP`，所以 §7.1 只显式写一遍防丢。
+
+---
+
+## 8. 风险清单
+
+| # | 风险 | 影响 | 概率 | 缓解 |
+|---|---|---|---|---|
+| R1 | **没有 writeback**：zram 能把压缩页写回闪存，memcomp 不能 | 内存极端紧张时只能 OOM，**这是与 zram 的架构性差距** | 必然 | 明确"memcomp 机型不承诺低内存救急能力"；或在阶段 D 评估把 6.12 的 writeback 补进来（成本最高，+5～8 人日） |
+| R2 | **没有 swapoff 安全路径** | `swapon`/`swapoff` 与 memcomp entry 的交互未定义；我们不开 swap 设备时可规避 | 低（只要不 swapon/swapoff） | 文档 + `70_verify.sh` 断言"无活动 swap 设备"；`swapoff` 场景标记不支持 |
+| R3 | **没有 workingset 老化** | 冷热判断退化为 LRU，长跑可能抖动（反复压缩/解压同一批页） | 中 | 真机长跑观察 `pgmajfault`、`pswpin/pswpout`、CPU；阶段 D 可回移 `workingset_*.h` |
+| R4 | **没有 defrag/drain** | zsmalloc 碎片随时间上升，压缩率与延迟劣化 | 中 | 观察 `/sys/kernel/debug/zsmalloc/*` 的 `%almost_empty`；阶段 D 优化 |
+| R5 | **async 很可能不启用**（本树无 zstd acomp 驱动） | 换出延迟全压在同步路径上，MGLRU 扫描变慢 | 高 **【推断】** | 构建后看 dmesg 有没有 `async compression through ...`；没有就认账"同步版"，或给 zstd 加 acomp 包装（+2～3 人日） |
+| R6 | **zsmalloc 无直写** | 跨页对象每次 map/unmap，per-CPU 缓冲争用 | 中 | 阶段 D 用 ltcdz r95 的 `zs_obj_write()` 补（+2 人日，需改 `mm/zsmalloc.c`） |
+| R7 | 厂商 hook 被覆盖 | 厂商 MM 行为改变，可能影响 OEM 模块/功耗 | 低（计数一致） | 合并脚本已校验 hook 计数；评审时逐条看新增行里没有 hook 调用 |
+| R8 | 大 folio/THP 路径未生效 | memcomp 只对 order-0 有效；THP 页走原路径 | 已知 | walunt QEMU 里 `MEMCOMP_MAX_COMPRESS_PAGES=16`（64KB）< 2MB PMD，本来就压不了 PMD；**不要**把"支持 THP 压缩"写进预期 |
+| R9 | 上游无真机数据 | 所有 6.6 结论都只是 QEMU | 必然 | 一切以我们自己的真机 A/B 为准；阶段 C 前不写"性能收益"结论 |
+| R10 | 测量方法 | 阶段零的"p99 4.8×"无法复核，容易误导决策 | 高 | 阶段 C 先固定测量口径（见 §9.3），再做结论 |
+| R11 | SUSFS + memcomp + memfd-ashmem 三方同文件 | 合并顺序错就冲突 | 低 | 固定顺序 20→35→40；补丁上下文已按"厂商 6.6.144 + SUSFS"生成 |
+
+---
+
+## 9. 验证计划
+
+### 9.1 阶段 A：能编译（目标 2～3 人日）
+
+```bash
+export KERNEL_SOURCE=vendor
+./scripts/00_fetch_kernel.sh          # 厂商 6.6.144，KMI android15-8
+./scripts/10_toolchain.sh
+./scripts/20_apply_sukisu_susfs.sh    # SUSFS 先落
+MEMCOMP=true USE_LZ4KD=false ./scripts/35_apply_memcomp.sh
+./scripts/40_apply_patches.sh
+MEMCOMP=true USE_LZ4KD=false ./scripts/50_config.sh
+./scripts/60_build.sh
+```
+
+验收标准：
+
+- 6 个补丁 `git apply --check` 全过（**本阶段已达成**）；
+- 构建零错误；`.config` 里 `CONFIG_MEMCOMP=y`、`CONFIG_ZRAM` 未设置、
+  `CONFIG_ZSMALLOC_CHAIN_SIZE=16`、`CONFIG_ZSWAP` 未设置；
+- `System.map` 有 `memcomp_*` 符号；`drivers/block/zram/` 没有编进 `vmlinux`；
+- `scripts/70_verify.sh` 原有用例不回归（SUSFS/KPM/lz4kd 关掉后对应跳过）。
+
+CI 上要做的改动（约 0.5 人日）：`.github/workflows/Build_Kernel.yml` 增加
+`memcomp: true` 输入，与 `use_lz4kd` 互斥校验，产物名带 `-memcomp`。
+
+### 9.2 阶段 B：能启动 + 基本功能（目标 2～3 人日）
+
+- 刷机后 `adb shell dmesg | grep -i memcomp`：注册成功、压缩器名称、是否 async；
+- `ls /sys/kernel/mm/memcomp/`（overlay 的 stats 接口）能读，`available=1`；
+- 功能冒烟（按 walunt 的 selftest 思路）：
+  1. `memhog` 分配 1.4GB 不出 OOM（对照基线应 OOM）；
+  2. 256MB 匿名页 `MADV_PAGEOUT` 后能正常换回（数据完整性）；
+  3. `mincore` 对 memcomp 页返回驻留（新语义）；
+  4. `fork()` 后父子写时复制不炸（`copy_pte_range` 的 `-EBUSY` 路径）；
+  5. shmem 400MB 测试不 panic；
+  6. `UFFDIO_MOVE`（ART MarkCompact 场景）不报 `Bad address`；
+- **专项**：不 swapon/swapoff（R2），观测 `/proc/vmstat` 的
+  `pswpin/pswpout` 应为 0、`pgmajfault` 正常增长。
+
+### 9.3 阶段 C：真机性能 A/B（目标 3～5 人日）
+
+对照组：当前 `zram+lz4kd` 主线产物（同版本、同 `LOCALVERSION` 之外一致）。
+测量口径（固定下来再测，避免"p99 4.8×"那种无法复核的数据）：
+
+1. **内存压力**：`memhog` 逐步加压到 2GB/4GB 落盘前，记录 OOM 触发点、可用内存、
+   `MemAvailable` 曲线；
+2. **换出/换入延迟**：自写 microbench 或 `mmap` + `MADV_PAGEOUT` + 重新读，
+   取 p50/p95/p99，每档 N≥200 次；
+3. **`memory.reclaim` 延迟**：cgroup v2 写 `memory.reclaim`，看返回时间与回收量；
+4. **应用启动**：冷启动 20 次取 p50/p90（`am start -W`），比较微信/相机/浏览器；
+5. **长跑**：8 小时混合负载，观测压缩率（`/sys/kernel/mm/memcomp/` 统计的
+   压缩前/后字节）、zsmalloc 占用、CPU 时间（`top -H` 看 kswapd/kcompactd）；
+6. **压力下的存活**：后台 30 应用 + 大游戏，看是否出现冻屏/被杀。
+
+验收门槛（建议，非承诺）：p99 换出延迟不劣于 zram+lz4kd 的 1.2×，
+且内存压力场景 OOM 点不早于 zram 路线。
+
+### 9.4 阶段 D：功能补齐（10～15 人日，可选）
+
+按性价比排序：① zstd acomp 包装让 async 真正生效（R5）；② `zs_obj_write()`
+直写（R6）；③ `workingset_*.h` 老化（R3）；④ defrag/drain（R4）；
+⑤ swapoff 安全路径（R2）；⑥ 真实 writeback（R1，最贵，且需要"往哪写"的产品决策）。
+
+---
+
+## 10. 与 zram+lz4kd 路线对比
+
+| 维度 | zram + lz4kd（现状） | memcomp（本方案） |
+|---|---|---|
+| 需要 swap 设备 | 需要（`swapon /dev/zram0`） | **不需要** |
+| 压缩后端 | lz4kd（LZ4 系，快） | zstd（默认，压缩率高、慢）也可换 lz4/lz4hc |
+| 存储 | zsmalloc（zram 内部） | zsmalloc（memcomp 直接用） |
+| 缺页路径 | 块层 → 解压 → 映射，多层 | 直接解压 → 映射 PTE，少一层 |
+| 内存极端紧张时的退路 | **writeback 到闪存** | **没有，只能 OOM** |
+| 冷热老化（workingset） | swap 子系统自带 | **缺**（R3） |
+| 碎片整理 | zsmalloc 自带 defrag | **缺**（R4） |
+| 已有真机数据 | 我们主线长期使用 | **0**（上游只有 QEMU） |
+| 配置复杂度 | 低（现有脚本全支持） | 高（互斥闸门、链长、Kconfig 依赖） |
+| KMI/CRC 风险 | 已有产物验证过 | 源码级已规避，仍需编译验证 |
+
+**性能预期（推断，不是结论）**：memcomp 省掉块层与一次数据拷贝，理论上
+换出/换入延迟更低；但本树 async 很可能不启用、zstd 同步压缩比 lz4kd 慢，
+**净收益方向不确定**。ltcdz 在 6.1 QEMU 上测到的 `memory.reclaim` 延迟
+1.183s→0.939s（−20.6%）是"他自己的基线"，不能直接套到我们的骁龙 8 至尊上。
+
+**关于阶段零的"p99 差 4.8×"**：该数据不可复核（§2 第 5 条），且它测的是
+"有 swap 时的 p99"，而 memcomp 的设计前提正是"没有 swap"。引用它等于用
+一个不满足前提的实验否定方案，**不能作为否决依据**。
+
+---
+
+## 11. 工作量预估
+
+| 阶段 | 内容 | 人日 | 产出 |
+|---|---|---|---|
+| **阶段一（本次）** | 源码/接口/补丁骨架/文档 | 2（已完成） | 6 个补丁 + 本文 + 脚本/配置 |
+| 阶段 A | 首次编译通过（修 5～15 个编译错误） | 2～3 | 可启动的 `Image` |
+| 阶段 B | 启动 + 功能冒烟（§9.2 六项） | 2～3 | 功能结论：能用/不能用 |
+| 阶段 C | 真机性能 A/B（§9.3） | 3～5 | 可决策的性能数据 |
+| **小计（到能决策）** | | **7～11** | |
+| 阶段 D | 功能补齐（async/直写/workingset/defrag/swapoff/writeback） | 10～15 | 可日常使用的版本 |
+| **合计（到能发布）** | | **17～26** | |
+
+不确定性主要来自阶段 A 的编译错误数与阶段 C 的真机行为，两者都必须靠 CI/真机
+才能收敛——这也是为什么建议"先投 7～11 人日拿数据，再决定 D"。
+
+---
+
+## 12. 明确判断
+
+**建议继续（有条件 Go），但只开到阶段 C 为止。**
+
+支持继续的证据：
+
+1. **接口层已通**：6.12 用例依赖的 API 在 6.6.144 里 **0 处阻断**（§5），
+   `docs/MEMCOMP.md` 的"swap 新 API 是最大障碍"对**厂商树**不成立（§2 第 1 条）。
+2. **合并已做完且可验证**：与厂商树的差异只有 110 行厂商私有代码，全部机械合并，
+   10 个文件的厂商 hook 计数合并前后一致（§4.3）。
+3. **补丁骨架已落地并验证可应用**：6 个补丁、+10499/−6 行、`git apply` 6/6 通过（§6）。
+4. **KMI 风险已提前规避**：不加结构体字段、bool 内建、OEM 模块符号表无相关项（§7.3）。
+5. **成本可控**：到"能决策"只要 7～11 人日，比从零重写一个 6.6 移植便宜得多。
+
+不建议继续的部分（**明确否决**）：
+
+- **不要**现在就把 memcomp 作为默认内存方案替换 zram+lz4kd：缺 writeback/workingset/
+  defrag/swapoff 四层保护，且真机零数据（§3.1、§8）。
+- **不要**把"6.12 全功能"当作阶段一～C 的目标：那是阶段 D，成本翻倍。
+- **不要**用阶段零的"p99 4.8×"作为否决或支持依据：数据不可复核且前提不成立（§2 第 5 条）。
+
+**Go/No-Go 检查点（阶段 C 结束）**：满足以下全部才继续投阶段 D，否则停：
+① p99 换出/换入延迟不劣于 zram+lz4kd 的 1.2×；② 内存压力场景 OOM 点不早于 zram 路线；
+③ 8 小时长跑无抖动性回归、无冻屏；④ 无 SUSFS/KMI 回归。
+
+---
+
+## 附录 A：文件级改动清单
+
+**修改（17）**：`include/linux/swap.h`、`include/linux/swapops.h`、`mm/Kconfig`、
+`mm/Makefile`、`mm/vmscan.c`、`mm/memory.c`、`mm/rmap.c`、`mm/madvise.c`、
+`mm/shmem.c`、`mm/mincore.c`、`mm/migrate.c`、`mm/huge_memory.c`、`mm/internal.h`、
+`mm/swapfile.c`、`mm/swap_state.c`、`mm/userfaultfd.c`、`fs/proc/task_mmu.c`。
+
+**新增（32）**：`include/linux/memcomp.h`、`mm/memcomp.c`、`mm/memcomp_rmap.h`、
+`mm/memcomp/{access,anon_folio,anon_store,api,cache_folio,cache_store,consumers,
+fault,fault_alloc,fifo,folio,format,lifetime,load,migrate,mincore,owner,payload,
+query,refs,resident,scan,span,storage,zero,zero_convert,zero_load}.h`（27 个）、
+`mm/memcomp/tests/{format_test.c,zero_test.c}`。
+
+## 附录 B：未解决 / 待验证清单
+
+| 项 | 状态 |
+|---|---|
+| 首次编译错误数 | **待验证**（推断 5～15 个） |
+| async 压缩是否生效（本树是否有 zstd acomp） | **待验证**（推断：不生效，静默降级同步） |
+| `ZSMALLOC_CHAIN_SIZE=16` 是否会触发 `BUILD_BUG_ON` / 内存开销 | **待验证** |
+| 真机启动 | **待验证** |
+| 真机功能（§9.2 六项） | **待验证** |
+| 真机性能（§9.3） | **待验证** |
+| 大 folio/THP 是否真的不参与 | 源码层面：`MEMCOMP_MAX_COMPRESS_PAGES=16` → 只到 64KB；**待真机确认** |
+| 上游是否处理过"无 swap 设备时的 `swapoff`" | 6.6 overlay 没有 `swapoff.h`，视为不支持 |
+| memcomp 与 KSU/SUSFS 的运行时交互（不只是源码共存） | **待验证** |
+
+## 附录 C：本次阶段一的实际产物
+
+| 产物 | 位置 |
+|---|---|
+| 补丁序列（6 个） | `patches/memcomp/0001..0006-*.patch` |
+| 配置片段 | `config/vendor-memcomp.config` |
+| 集成脚本 | `scripts/35_apply_memcomp.sh` |
+| 配置闸门 | `scripts/50_config.sh`（MEMCOMP 互斥 + 片段追加 + 摘要输出） |
+| README 入口 | `README.md`（仓库结构表 + memcomp 小节链接） |
+| 源码快照与合并工具 | `artifacts/recon/memcomp/`（gitignored） |
+| 来源与许可 | `artifacts/recon/memcomp/SOURCES.md` |
+| 本文件 | `docs/MEMCOMP-6.6-BACKPORT.md` |
