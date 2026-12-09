@@ -596,6 +596,11 @@ fastboot reboot
 
 ### 首次真机测试（2026-12-09）：卡在第一屏
 
+> **已推翻（2026-12-10）**：这次「卡第一屏」不是 memcomp 内核代码挂死。根因是内核配置
+> `ZRAM=n`、厂商 `zram.ko` 又撞上内建同名符号而加载失败，导致 `/dev/block/zram0` 不存在，
+> Android 在启动 adbd 之前就卡住。共存变体（本节之后的「真机：共存变体首次成功」）已
+> `boot_completed=1`，下面的取证与「下次进机器前的准备」只作历史记录保留。
+
 - 镜像：CI `48260684919`（head `71223dd`，`use_memcomp=true use_lz4kd=false`）产出的
   `boot.img`，100663296 B，sha256 `9bc3157495b1e2e72c569be27785e0d7cdd841263ca943375781660c533eca24`，
   header v4 / 1584，AVB footer 校验通过，`kernel.config` 里 `CONFIG_MEMCOMP=y`、`SWAP=y`、
@@ -817,6 +822,10 @@ QEMU-BOOT: init is idle, everything above is complete
 
 ### 结论（重要）
 
+> **2026-12-10 更新**：下面四点推理的方向被真机证实并收窄到第 4 点——挂点是
+> `/dev/block/zram0` 缺失（userspace `swapon_all` 之前就卡住），memcomp 代码本身没有挂。
+> 共存变体（memcomp + 内置 zram）已 `boot_completed=1`，见文末「真机：共存变体首次成功」。
+
 **全量 memcomp 内核在 QEMU 里能一路走到 userspace，built-in initcall 全部返回，没有 panic。**
 所以真机「卡第一屏」**不是** memcomp 在 built-in 初始化阶段挂住，也**不是** swap/zsmalloc/
 memcomp 的 late_initcall 挂住（`memcomp_init` 连 zstd 初始化都只用 87 ms 就返回 0）。
@@ -996,3 +1005,88 @@ QEMU 能跑到 userspace，`zram0` 由内核自己创建，不再依赖 `system_
    是否致命、`/sys/kernel/mm/memcomp/*` 是否出现、压缩统计是否增长）。
 4. 无论哪条，都建议保留 QEMU 这一道门：它能在不碰设备的前提下把「内核 initcall 阶段挂住」
    这类问题直接否掉（或者定位到最后一条 `calling` 的 initcall）。
+
+## 真机：共存变体首次成功（2026-12-10）
+
+**结论先说**：`feat/memcomp-zram` 的共存变体（memcomp + 内置 zram）在真机上
+`boot_completed=1`，memcomp 持续压缩、内建 zram 正常提供 `/dev/block/zram0`。因此
+2026-12-09「memcomp 全量镜像卡在第一屏」的根因是 **`/dev/block/zram0` 不存在，Android 在
+启动 adbd 之前就卡住**，不是 memcomp 内核代码挂死；旧结论「memcomp 真机必挂 / 内核侧问题
+尚未判定」**已推翻**。
+
+### 一、`fastboot boot` 先验（镜像来自 CI 48326394221）
+
+- 镜像：`boot.img`，100663296 B，sha256
+  `0d260c0b83fb56686ec288d7e9c6c0939ad4addf30752ed4b8e6e4a198e6b065`（header v4 /
+  `header_size` 1584 / AVB footer + chained vbmeta 校验通过），内核 build
+  `Wed Dec 9 14:40:41 UTC 2026`，`6.6.144-android15-8-4k`。
+- 结果：**`boot_completed=1`**，正常进系统。
+- memcomp 生效：`/sys/kernel/mm/memcomp/compressor` = **`zstd`**；
+  `memcomp stat` = **`16293888 3246076 6623232`**（stored / compressed / pool，
+  stored:compressed ≈ **5:1**，即压缩确实在跑、不是空转）。
+- zram 侧：`/dev/block/zram0` 由**内建驱动自己创建**，`swap` 正常挂上 16777212 kB，
+  `comp_algorithm` = **`[lz4kd]`**；`system_dlkm` 的预编译 `zram.ko` 被
+  **`Module zram is blacklisted`** 拒绝（`use_lz4kd=true` 的 module blacklist 生效），
+  内建 zram 成为唯一来源，不再有「同名符号冲突 → 模块加载失败 → 没有 zram0」的链条。
+
+也就是说：**memcomp（zstd，管匿名页压缩）与内置 zram（lz4kd，给 userspace 一个 swap
+设备）在同一台真机、同一份内核里同时工作**，这一版把「内核能不能起来」和「userspace
+有没有 zram0」两个变量彻底解耦了。
+
+### 二、刷入 `boot_a` 后的观察（用户批准后）
+
+- 回滚资产：`artifacts/boot_a-backup-before-memcomp.img`，sha256
+  `09529009934e0e7d105d34471968227f88d5d06e48385188ab46e316d5b52774`（刷入前备份）。
+- `fastboot flash boot_a` + `fastboot reboot` → 正常开机，`boot_completed=1`，内核 build
+  时间与 CI 一致（`Wed Dec 9 14:40:41 UTC 2026`，run 48326394221）。
+- memcomp 持续压缩；direct reclaim 有真实活动（`pgsteal_direct` ≈ 1.55 M 页），
+  开机后观察窗口内**没有 stall / 冻屏 / 看门狗**。
+- 唯一噪音：开机 ~45.8 s 的
+  `zram: Cannot change disksize for initialized device`——Android 在 25.6 s 已经初始化
+  zram0（设过 disksize）之后，又有一个进程去写 `disksize`。疑为 mem-control early-boot
+  或 vendor init 的二次配置；内核对已初始化设备返回 `-EBUSY`，swap 与压缩都不受影响，
+  **良性**。若要定位写入者：`dmesg -w | grep -i zram` + 在写 `disksize` 的路径上开
+  ftrace（`/sys/kernel/tracing`）抓调用者，属于阶段 C 的清理项，不影响本次结论。
+
+### 三、QEMU 与真机对照
+
+| 检查项 | QEMU（run 48326394221，`-M virt` TCG） | 真机（共存变体刷入 `boot_a`） |
+|---|---|---|
+| 内核 | `6.6.144-android15-8-4k` | 同一份 `Image`，build 时间一致 |
+| 到 userspace | `Run /init as init process`、`INIT REACHED` | `boot_completed=1` |
+| memcomp | `memcomp: using zstd`，initcall 返回 0 | `compressor=zstd`，`stat` 有增长，≈5:1 |
+| zram0 | 内建 `zram_init` 自建（`zram: Added device: zram0`），`disksize=0` | 内建自建 + Android 设容量，`swap` 16777212 kB，`[lz4kd]` |
+| vendor `zram.ko` | 不适用（QEMU 的 initramfs 不加载 `system_dlkm`） | 被 `Module zram is blacklisted` 拒绝 |
+| 差异 | 无 DT 设备 probe、无 Android init/vendor insmod | 多出 vendor insmod、`swapon_all`、early-boot 二次配置 |
+
+这张表也说明 QEMU 这一道门的边界：它能证明「内核 initcall 与到 userspace 的路径干净」，
+但 `system_dlkm` 的模块加载、`swapon_all`、vendor init 这些只有真机能走到——上次的误判
+正是把「真机黑屏」当成了「内核挂住」。
+
+### 四、结论修正
+
+| 旧判断（2026-12-09） | 现在（2026-12-10） |
+|---|---|
+| memcomp 全量镜像真机卡第一屏，挂点在 memcomp 代码 / `shrink_folio_list` 挂钩 / 厂商 LRU 交互，**原因未知** | **已推翻**：根因是配置 `ZRAM=n` + 厂商 `zram.ko` 与内建同名符号冲突 → 没有 `/dev/block/zram0` → Android 在 adbd 之前卡住；与 memcomp 代码无关 |
+| 「内核能不能起来」这一步失败，需要逐补丁真机 bisect | 不需要为此 bisect：QEMU 已证 0001–0006（含 skip 0005）initcall 阶段干净，真机共存变体也直接 `boot_completed=1` |
+| memcomp 内核路径「尚未判定」 | 已判定：**启动路径、initcall、匿名页压缩在真机上都正常**（压缩比 ≈5:1、direct reclaim 有活动、无 stall） |
+
+仍然成立、且与「能不能开机」无关的风险（§0、§12 的功能层面判断不受影响）：
+
+- 6.6 移植缺 writeback / workingset / defrag / swapoff 四层保护，内存极端紧张时只能 OOM；
+- 短期不能替代 zram+lz4kd 作为默认方案，仍需阶段 C 的 A/B（p99 换出/换入延迟、OOM 点、
+  长跑稳定性、SUSFS/KMI 回归）；
+- 压力场景下的行为只在 QEMU 压力模式粗测过（run 48298391324，无 panic/OOM），真机长跑还没做。
+
+### 五、证据留存
+
+- QEMU 先验：CI **48326394221**（`use_memcomp=true use_lz4kd=true use_qemu_boot=true`），
+  artifact `qemu-boot-vendor-android15-6.6-2026-01_r37-48326394221`，日志 2386 行，
+  `zram: Added device: zram0`、`memcomp: using zstd`、`ZRAM OK`。
+- 真机：同一 `boot.img`（sha256 `0d260c0b…b8e6b065`）`fastboot boot` 与 `fastboot flash boot_a`
+  两次均 `boot_completed=1`；回滚镜像
+  `artifacts/boot_a-backup-before-memcomp.img`（sha256 `09529009…b52774`）。
+- 观测点（后续复测照这个顺序看）：`/sys/kernel/mm/memcomp/compressor`、
+  `/sys/kernel/mm/memcomp/stat`（stored/compressed/pool）、`/proc/meminfo` 的
+  `SwapTotal`/`AnonPages`、`/sys/block/zram0/comp_algorithm`、`pgsteal_direct`、
+  `dmesg | grep -iE 'zram|memcomp'`。
