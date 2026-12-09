@@ -676,9 +676,44 @@ static int wb_page_ok(const char *page, unsigned long i)
 	       (unsigned char)page[4095] == (unsigned char)(i ^ 0x5a);
 }
 
-static unsigned long wb_err(unsigned long rc)
+/*
+ * The magnitude of a failed syscall, 0 on success.  The parameter is signed:
+ * the callers hand over the raw negative return value, and comparing an
+ * unsigned one against zero always says "success".
+ */
+static unsigned long wb_err(long rc)
 {
 	return rc < 0 ? (unsigned long)(-rc) : 0;
+}
+
+/*
+ * Print the value token after @key verbatim instead of parsing it: some
+ * counters are signed, and target_type is -1 when no device was named.
+ */
+static void wb_print_token(const char *buf, const char *key)
+{
+	const char *p = buf;
+	unsigned long len = wb_strlen(key);
+
+	while (*p) {
+		if (wb_match(p, key) && p[len] == ' ') {
+			char tok[32];
+			unsigned long n = 0;
+			const char *q = p + len + 1;
+
+			while (*q && *q != ' ' && *q != '\n' && *q != '\r' &&
+			       n + 1 < sizeof(tok))
+				tok[n++] = *q++;
+			tok[n] = 0;
+			write_all(tok);
+			return;
+		}
+		while (*p && *p != '\n')
+			p++;
+		if (*p)
+			p++;
+	}
+	write_all("-");
 }
 
 static void wb_num(const char *name, unsigned long v)
@@ -890,7 +925,7 @@ static void wb_flow(const char *name, const char *dev, unsigned long pages,
 	if (wb_read_file(WB_SYSFS, buf, sizeof(buf)) >= 0) {
 		wb_num("before settled", wb_value(buf, "settled"));
 		write_all(" target_type ");
-		write_num(wb_value(buf, "target_type"));
+		wb_print_token(buf, "target_type");
 		write_all("\n");
 	}
 
@@ -1379,6 +1414,8 @@ WB_POOL_FREED="$(wb_field "${WB_STATS_LINE}" pool || true)"
 WB_SWAPOFF_SAMPLE="${WB_SWAPOFF_STATS_LINE:-${WB_AFTER_LINE}}"
 WB_SWAPOFF_ENTRIES="$(wb_field "${WB_SWAPOFF_SAMPLE}" swapoff_entries || true)"
 WB_SWAPOFF_FAIL="$(wb_field "${WB_SWAPOFF_SAMPLE}" swapoff_fail || true)"
+WB_SWAPOFF_READ_IO="$(wb_field "${WB_SWAPOFF_SAMPLE}" read_io || true)"
+WB_SWAPOFF_READ_CACHED="$(wb_field "${WB_SWAPOFF_SAMPLE}" read_cached || true)"
 WB_ENABLED="$(wb_field "${WB_STATS_LINE}" enabled || true)"
 WB_TRIGGER_RC="$(wb_field "${WB_TRIGGER_LINE}" rc || true)"
 WB_SWAPOFF_RC="$(wb_field "${WB_SWAPOFF_LINE}" rc || true)"
@@ -1400,6 +1437,10 @@ WB_PSWPOUT_DELTA="$(printf '%s\n' "${WB_VMSTAT_LINE}" | awk '{
 		}
 }')"
 WB_READBACK="$(( ${WB_READ_IO:-0} + ${WB_READ_CACHED:-0} ))"
+# Readback at the moment swapoff returned: the walk reads every entry back
+# through the device, so anything beyond this after the faults would mean an
+# entry still lives on the device.
+WB_SWAPOFF_READBACK="$(( ${WB_SWAPOFF_READ_IO:-0} + ${WB_SWAPOFF_READ_CACHED:-0} ))"
 WB_VERDICT="not-requested"
 if [ "${QEMU_WRITEBACK}" = "true" ]; then
 	if [ -n "${WB_FAIL_LINE}" ]; then
@@ -1415,7 +1456,9 @@ if [ "${QEMU_WRITEBACK}" = "true" ]; then
 			# not exist at all, and the trigger must be refused.
 			if [ "${WB_ENABLED:-x}" != "0" ]; then
 				WB_VERDICT="control-writeback-enabled"
-			elif [ "${WB_TRIGGER_RC:-0}" = "0" ]; then
+			elif [ -z "${WB_TRIGGER_RC}" ]; then
+				WB_VERDICT="control-trigger-unreadable"
+			elif [ "${WB_TRIGGER_RC}" = "0" ]; then
 				WB_VERDICT="control-trigger-accepted"
 			elif [ "${WB_SETTLED:-x}" != "0" ] ||
 				[ "${WB_WRITTEN:-x}" != "0" ] ||
@@ -1457,7 +1500,7 @@ if [ "${QEMU_WRITEBACK}" = "true" ]; then
 				WB_VERDICT="swapoff-walk-empty"
 			elif [ "${WB_SWAPOFF_FAIL:-0}" != "0" ]; then
 				WB_VERDICT="swapoff-errors"
-			elif [ "${WB_READBACK}" != "0" ]; then
+			elif [ "${WB_READBACK}" -gt "${WB_SWAPOFF_READBACK:-0}" ]; then
 				WB_VERDICT="still-on-device"
 			elif [ "${WB_SETTLED:-0}" = "0" ]; then
 				WB_VERDICT="no-writeback"
