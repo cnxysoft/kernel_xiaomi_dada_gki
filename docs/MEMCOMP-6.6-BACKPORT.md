@@ -856,3 +856,143 @@ memcomp 的 late_initcall 挂住（`memcomp_init` 连 zstd 初始化都只用 87
    没有 OOM/panic，`AnonPages` 下降而 `SwapTotal=0`。后续若要怀疑「压力下卡住」，再跑
    `-f use_qemu_boot=true -f qemu_init_mode=pressure`：心跳还在但 `touched` 不再前进才是
    卡在压缩/回收里；TCG 很慢（本地 6144 MiB 要几分钟），但比真机便宜得多。
+
+## `zram0` 缺失就卡在 adbd 之前（2026-12-09，真机证据 + 共存变体）
+
+上一节把「卡在第一屏」归因到 memcomp 的代码或配置，**这条新证据推翻了其中相当一部分**。
+
+### 证据链
+
+1. **对照内核本身能开机**（`use_memcomp_control=true`：`CONFIG_MEMCOMP=n`、`ZRAM=n`、
+   `ZSWAP=n`，`ZSMALLOC` 也没有被任何东西选中），`fastboot boot` 正常进系统，
+   `boot_completed=1`。而 Android 自己从 `/system_dlkm/flatten/lib/modules/` 加载了
+   **预编译的** `zsmalloc.ko`、`zram.ko`，在 25.5 s 打出
+   `Adding 16777212k swap on /dev/block/zram0`——也就是说 zram 后端是 userspace 事后绑起来的，
+   不是内核配置里的。
+2. **同一个能开机的内核，只加两个黑名单就黑屏**：把上面那个对照内核重新打包，只在
+   boot header cmdline 里追加 `module_blacklist=zram,zsmalloc`，其余一字不改 → 同样卡在第一屏、
+   无开机动画、无 adb。即：**没有 `zram0` 时，Android 会在启动 adbd 之前挂住**，跟内核有没有
+   别的 swap 后端无关。
+3. **memcomp 分支原来的配置正好落在那个坑里**：`ZRAM=n`、`ZSWAP=n`、`ZSMALLOC=y` 且内置
+   （`CONFIG_ZSMALLOC_CHAIN_SIZE=16`）。厂商 `zsmalloc.ko`（`m`）撞上内核里内置的同名符号，
+   加载失败；`zram.ko` 于是拿不到 zsmalloc，`/dev/block/zram0` 不出现。所以 memcomp 镜像的
+   黑屏里至少有一部分是 **userspace 在等 zram0**，而不是内核挂住。
+4. 这也解释了 QEMU 里全量补丁为什么能稳定跑到 `INIT REACHED`（上一节）：QEMU 的 initramfs
+   不跑 Android init、不加载 `system_dlkm`，那条 userspace 路径根本没被走到。QEMU 只能证伪
+   「内核 initcall 挂住」，证伪不了「userspace 缺 zram0」。
+
+因此之前的结论要改成：**memcomp 代码有没有内核侧问题仍未判定**；而「真机黑屏」这一现象，
+只要 `/dev/block/zram0` 不出现就可以独立复现。
+
+### 共存变体：memcomp + 内置 zram（分支 `feat/memcomp-zram`）
+
+目的：保留 memcomp 作为内核侧匿名页压缩后端，同时把 zram **内置**进内核，让
+`system_dlkm` 的 `zram.ko` 不再是 `zram0` 的唯一来源，`/dev/zram0` 照常出现。这样
+「内核能不能起来」和「userspace 有没有 zram0」两个变量被解耦，memcomp 代码本身才可能被
+单独评判。
+
+选用方式：`MEMCOMP=true` + `MEMCOMP_WITH_ZRAM=true` + `USE_LZ4KD=true`，配置片段是
+`config/vendor-memcomp-zram.config`（`scripts/50_config.sh` 在该模式下不再追加
+`config/vendor-lz4kd.config`，由这个片段提供同样的 zram 符号）。workflow 里 memcomp 的三个
+步骤固定 `MEMCOMP_WITH_ZRAM: "true"`，所以复用现有 `use_memcomp` 输入，**没有新增输入**。
+
+| 符号 | 值 | 说明 |
+|---|---|---|
+| `CONFIG_MEMCOMP` | `y` | memcomp 核心，默认压缩器 zstd |
+| `CONFIG_SWAP` | `y` | memcomp 用 swap PTE 编码压缩页 |
+| `CONFIG_ZSMALLOC` | `y` | 两者共用的分配器；`CHAIN_SIZE=16` 是 memcomp 的 token 要求 |
+| `CONFIG_ZRAM` | `y` | 内置 zram，替代 `system_dlkm` 里的 `zram.ko` |
+| `CONFIG_ZRAM_WRITEBACK` / `ZRAM_MULTI_COMP` / `ZRAM_TRACK_ENTRY_ACTIME` | `y` | 与 lz4kd 基线一致（冷页重压缩依赖 actime） |
+| `CONFIG_ZRAM_DEF_COMP_LZ4KD` / `CONFIG_CRYPTO_LZ4KD` | `y` | zram 仍用 lz4kd，memcomp 自己用 zstd |
+| `CONFIG_ZSWAP` | `n` | 保留 memcomp 唯一的硬约束（zswap 会重复压缩同一页） |
+| `CONFIG_LRU_GEN` / `LRU_GEN_ENABLED` | `y` | memcomp mm 侧前置条件 |
+
+为什么技术上可以共存：
+
+- memcomp 把压缩页编码成**高于 `MAX_SWAPFILES`** 的 swap entry type（`SWP_MEMCOMP`），
+  zram 设备仍是普通 swap 设备、type 落在 `MAX_SWAPFILES` 之内，两者不抢同一个编号；
+- `MAX_SWAPFILES` 因为 `SWP_MEMCOMP_NUM=1` 从 32 降到 31，仍远大于 zram 需要的设备号；
+- 唯一硬约束 `!ZSWAP` 保留。
+
+为此对 `patches/memcomp/0001` 做了**一处最小改动**：`mm/Kconfig` 里 `config MEMCOMP` 的
+`depends on ... && ZRAM=n && !ZSWAP` 去掉 `ZRAM=n`（保留 `!ZSWAP`），并在注释里写清原因。
+默认 memcomp 构建（`config/vendor-memcomp.config`）仍然 `ZRAM=n`，行为不变；
+`scripts/35_apply_memcomp.sh` 在共存模式下会额外检查应用后的 `mm/Kconfig` 不再含 `ZRAM=n`，
+防止拿到的是没有这处改动的补丁。
+
+断言（`scripts/60_build.sh`，共存分支）：`MEMCOMP=y`、`SWAP=y`、`ZSMALLOC=y`、
+`ZSMALLOC_CHAIN_SIZE=16`、`CRYPTO_ZSTD=y`、`ZRAM=y`、`ZRAM_MULTI_COMP=y`、`ZSWAP=n`；
+`USE_LZ4KD=true` 时再断言 `CRYPTO_LZ4KD=y`、`ZRAM_DEF_COMP_LZ4KD=y`、`ZRAM=y`。
+
+CI（`use_qemu_boot=true` 先验；`QEMU_CHECK_ZRAM` 由 workflow 固定为 `true`）：
+
+```
+gh workflow run Build_Kernel.yml --ref feat/memcomp-zram \
+  -f use_memcomp=true -f use_lz4kd=true -f use_qemu_boot=true \
+  -f kernel_name=Mi15-Dada-Memcomp-Zram
+```
+
+guest `/init` 会挂 sysfs/devtmpfs，先看 `/sys/block/zram0/disksize` 是否已经存在
+（厂商 zram 驱动的 `zram_init()` 里 `num_devices=1`，设备由内核自己创建），只有不存在时才
+向 `/sys/class/zram-control/hot_add` 写 `1` 补一个；随后读 disksize、打开 `/dev/zram0`。
+所以一次成功的 QEMU 日志里应同时出现：
+
+```
+[    2.687898][    T1] calling  zram_init+0x0/0x12c @ 1
+[    2.696707][    T1] zram: Added device: zram0
+[    2.697185][    T1] initcall zram_init+0x0/0x12c returned 0 after 8792 usecs
+[    4.368944][    T1] memcomp: using zstd
+QEMU-BOOT: ZRAM: zram0 was created by the built-in driver (no userspace needed)
+QEMU-BOOT: ZRAM: /sys/block/zram0/disksize=0
+QEMU-BOOT: ZRAM: /dev/zram0 is present and openable
+=== QEMU-BOOT: ZRAM OK (zram0 usable, memcomp is the other backend) ===
+```
+
+`disksize=0` 是正常的：设备节点已经存在，但还没有 userspace 去设容量（真机上由 Android
+init 的 `swapon_all` 之前那一步写 disksize）；这里要证明的只是「设备在、能打开」。
+
+### 构建与 QEMU 结果
+
+- 分支 `feat/memcomp-zram`，提交 `76a656a`（共存变体：配置片段、`MEMCOMP_WITH_ZRAM` 贯通
+  三个脚本、patch 0001 去掉 `ZRAM=n`、workflow 传真实的 `use_lz4kd`）与 `00db6e8`
+  （guest zram 检查先看内核自己创建的 `zram0`，`hot_add` 只作兜底）。
+- 第一次运行 **48316023032**（`use_memcomp=true use_lz4kd=true use_qemu_boot=true`）：
+  构建、配置断言、vendor 符号检查、打包、AVB 校验全部通过，QEMU 也
+  `REACHED USERSPACE`（1023 条 initcall，`Run /init as init process` @ 4.905708 s，
+  `memcomp: using zstd` @ 4.368944 s，无 panic/WARNING/BUG）；串口日志里明确有
+  `zram: Added device: zram0`。但当时 guest 检查只认 `hot_add`，漏判成
+  「zram is not built in」——那是检查脚本的 bug，`00db6e8` 修掉后本地用同一个 `Image`
+  复跑得到 `ZRAM OK`。
+- 修好后的正式镜像：run **48326394221**（同一条命令，含 `00db6e8`）：全绿。
+  - `Image-Mi15-Dada-Memcomp-Zram-6.6.144-android15-8-4k`，sha256 `58255a330e40763da24788925750e8c88b623faeefd874334d2453c732c75d52`
+  - `boot.img` 100663296 B，sha256 `0d260c0b83fb56686ec288d7e9c6c0939ad4addf30752ed4b8e6e4a198e6b065`，header v4 / `header_size` 1584 /
+    page 4096 / `os_version` 0x1e0001a1，payload 到 0x2423000，AVB footer 1.0 + chained
+    vbmeta 全部 `ok`（sha256，salt `ce29c2b6…35b0`，fingerprint
+    `Xiaomi/dada/dada:15/AQ3A.250226.002/OS4.0.4.0.XOCCN:user/release-keys`，
+    security patch 2026-10-01）。
+  - 配置断言（CI 日志）：`CONFIG_MEMCOMP=y`、`MEMCOMP_DEFAULT_COMPRESSOR="zstd"`、
+    `ZSMALLOC=y`/`STAT=y`/`CHAIN_SIZE=16`、`ZRAM=y`、`ZRAM_MULTI_COMP=y`、
+    `ZRAM_TRACK_ENTRY_ACTIME=y`、`ZRAM_DEF_COMP_LZ4KD=y`、`CRYPTO_LZ4KD=y`、`ZSWAP=n`。
+  - QEMU：verdict `REACHED USERSPACE`，`[    3.815892] initcall alsa_sound_last_init ... returned 0`（最后一条
+    initcall）、`[    3.895658] Run /init as init process`、1023 条 initcall、无 panic/WARNING/BUG；
+    `[    2.067773] zram: Added device: zram0`（`zram_init` 自己创建）、
+    `[    3.447646] memcomp: using zstd`、guest 检查 `ZRAM OK`（`/dev/zram0` 可打开），
+    日志 2386 行，产物 `qemu-vendor-android15-6.6-2026-01_r37-memcomp-zram-idle.log`。
+
+结论：**同一份内核里 memcomp（zstd）和内置 zram 可以共存**，内核初始化阶段干净、
+QEMU 能跑到 userspace，`zram0` 由内核自己创建，不再依赖 `system_dlkm` 的 `zram.ko`。
+原来「memcomp 分支黑屏」至少有一部分可以解释成 `zram0` 缺失，这一版把该变量去掉了。
+
+### 下一步建议（真机侧）
+
+1. 先验共存镜像（本篇这一版）：`fastboot boot` 它，看能否过第一屏、`boot_completed=1`、
+   `adb devices` 出现。
+2. 若**仍然黑屏**：userspace 缺 zram0 这个理由已经排除，说明 memcomp 代码在真机内核路径上
+   确有第二个问题——此时才有必要回到逐补丁 bisect（QEMU 已证明 0001–0006 的内核初始化
+   阶段都干净，剩下的差异只能在真机触发）。
+3. 若它**能启动**：说明之前那次黑屏是配置/模块层面的（zram0 缺失 + 厂商
+   `zram.ko`/`zsmalloc.ko` 与内建同名符号冲突），memcomp 代码本身至少没把内核挂死；
+   接下来才做压力/功能验证（`P1-2` 的 direct reclaim 同步压缩、`P1-3` 的 ROM `swapon_all`
+   是否致命、`/sys/kernel/mm/memcomp/*` 是否出现、压缩统计是否增长）。
+4. 无论哪条，都建议保留 QEMU 这一道门：它能在不碰设备的前提下把「内核 initcall 阶段挂住」
+   这类问题直接否掉（或者定位到最后一条 `calling` 的 initcall）。
