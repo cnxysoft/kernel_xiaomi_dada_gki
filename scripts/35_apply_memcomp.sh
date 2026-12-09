@@ -64,6 +64,22 @@ done < <(find "${PATCH_DIR}" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' | 
 
 log "memcomp series: ${#PATCHES[@]} patches from ${PATCH_DIR}"
 
+# Diagnostic only: apply just the first N patches of the series, so a boot hang
+# can be bisected to a part of the series instead of the whole backport.
+if [ -n "${MEMCOMP_PATCH_LIMIT:-}" ]; then
+	LIMITED=()
+	for p in "${PATCHES[@]}"; do
+		n="$(basename "${p}")"
+		n="${n%%-*}"
+		if [ "$((10#${n}))" -le "$((10#${MEMCOMP_PATCH_LIMIT}))" ]; then
+			LIMITED+=("${p}")
+		fi
+	done
+	[ "${#LIMITED[@]}" -gt 0 ] || die "MEMCOMP_PATCH_LIMIT=${MEMCOMP_PATCH_LIMIT} selects no patch"
+	PATCHES=("${LIMITED[@]}")
+	log "diagnostic: patch limit ${MEMCOMP_PATCH_LIMIT}, ${#PATCHES[@]} patches selected"
+fi
+
 # mm/memcomp/ is a new directory: git apply creates the missing directories,
 # plain patch(1) does not.  The fetched tree is a git clone, so prefer git
 # apply and fall back to mkdir + patch for a non-git source tree.
