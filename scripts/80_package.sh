@@ -48,11 +48,14 @@ KERNEL_NAME="${KERNEL_NAME:-Mi15-Dada}"
 RELEASE="${KERNEL_RELEASE:-$(kernel_release "${IMAGE}")}"
 FORMATS="${FORMATS:-bootimg,anykernel,image}"
 BOOT_CMDLINE="${BOOT_CMDLINE:-}"
-# Boot image header v3 is used on purpose: v3 and later do not carry a
-# signature, so an unsigned kernel is accepted by every bootloader that also
-# understands v4.  A v4 image without the GKI signature is the one case that
-# some ABL implementations reject outright.
-BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-3}"
+# The Xiaomi 15 (dada) bootloader wants header v4 on the boot partition: a
+# synthesised v3 image (kernel only, no ramdisk) is accepted by fastboot but
+# the bootloader drops straight back to fastboot instead of booting it.  This
+# was measured on the device: the v3 image from CI run 48203430774 did not
+# boot, the same kernel repacked with the stock v4 header did.  v4 also needs
+# the 4 byte trailing field, which mkbootimg.py writes as zero (no GKI
+# signature) - an unlocked device does not verify it.
+BOOT_HEADER_VERSION="${BOOT_HEADER_VERSION:-4}"
 # Optional: the stock boot image of the device.  When it is given, the boot
 # image is produced by replacing the kernel inside the stock image.
 STOCK_BOOT="${STOCK_BOOT:-}"
@@ -89,8 +92,8 @@ if has bootimg || has anykernel; then
 			--out "${OUTDIR}/boot.img"
 	else
 		log "building boot.img"
-		warn "no stock boot image given: the boot image is synthesised from scratch (header v3, kernel only)."
-		warn "If the device does not boot with it, repack it with scripts/mkbootimg.py --stock."
+		warn "no stock boot image given: the boot image is synthesised from scratch (header v${BOOT_HEADER_VERSION}, kernel only)."
+		warn "The device requires header v4 (v3 is rejected by the bootloader); use STOCK_BOOT to keep the stock header byte for byte."
 		python3 "${HERE}/mkbootimg.py" \
 			--kernel "${IMAGE}" \
 			--out "${OUTDIR}/boot.img" \

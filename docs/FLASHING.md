@@ -57,6 +57,11 @@ python3 scripts/inspect_bootimg.py boot_stock.img
 | 字段 | 含义 | 为什么要看 |
 |---|---|---|
 | `header version` | 0/1/2/3/4 | v3+ 没有 load address 和 page size，v0–v2 有 |
+
+> **本机型要求 v4。** 从零合成时如果写成 v3，fastboot 会正常写入、但引导器不认这个 boot 镜像，
+> 约十秒后自己回到 fastboot（真机实测：CI 48203430774 的 v3 镜像刷完不启动；同一个内核用原厂
+> v4 header 重打后正常启动）。`scripts/80_package.sh` 现在默认 `BOOT_HEADER_VERSION=4`，
+> 断言里也检查 `header_version`；如果给了 `STOCK_BOOT`，则原封不动沿用原厂 header。
 | `page size` | 2048 / 4096 | 决定 payload 怎么对齐 |
 | `ramdisk size` | 通常 0 | **非 0 就说明 boot 分区里带 ramdisk**，从零合成的 boot.img 会缺东西 |
 | `kernel address` / `ramdisk address` | v0–v2 才有 | bootloader 按这个地址加载 |
