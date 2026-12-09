@@ -55,6 +55,10 @@ on:
         description: "Also build KernelPatch as a loadable module (kernelpatch.ko) against the kernel of this run. Requires use_kpm=true; the .ko is an extra artifact for the on-device load test, see docs/KPM-LKM.md"
         type: boolean
         default: false
+      use_kpm_host:
+        description: "Also build the upstream-as-is KernelPatch module (kernelpatch-host.ko: no SukiSU shim, no KPM-only init patch) against the kernel of this run. Requires use_kpm=true and is mutually exclusive with use_kpm_lkm; it is the control group for the KPM init hang (see scripts/65b_build_kp_host.sh)"
+        type: boolean
+        default: false
       use_lz4kd:
         description: "lz4kd zram compressor"
         type: boolean
@@ -105,6 +109,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # The two KernelPatch module builds compile the same pinned tree (and the
+      # same lkm/ objects) with different patch sets; running them in one job
+      # would only overwrite each other's .ko.  Fail before spending build time.
+      - name: Validate the KPM module flags
+        env:
+          REQUESTED_KPM_LKM: ${{ inputs.use_kpm_lkm }}
+          REQUESTED_KPM_HOST: ${{ inputs.use_kpm_host }}
+          USE_KPM: ${{ !inputs.plain && inputs.use_kpm || false }}
+        run: |
+          set -eu
+          if [ "${REQUESTED_KPM_LKM}" = "true" ] && [ "${REQUESTED_KPM_HOST}" = "true" ]; then
+            echo "::error::use_kpm_lkm and use_kpm_host both build a KernelPatch .ko from the same pinned tree; enable only one of them"
+            exit 1
+          fi
+          if [ "${REQUESTED_KPM_HOST}" = "true" ] && [ "${USE_KPM}" != "true" ]; then
+            echo "::error::use_kpm_host requires use_kpm=true: the host .ko is built against the KPM-enabled kernel of this run"
+            exit 1
+          fi
 
       - name: Install build dependencies
         run: |
@@ -207,6 +230,13 @@ jobs:
         if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_lkm }}
         run: bash ./scripts/65_build_kp_lkm.sh
 
+      # Control group for the M4 KPM init hang: the same pinned KernelPatch and
+      # the same kernel tree/.config/toolchain, but with neither the SukiSU
+      # shim nor 0002-kpm-only-init applied (see scripts/65b_build_kp_host.sh).
+      - name: Build the upstream KernelPatch module (host)
+        if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_host }}
+        run: bash ./scripts/65b_build_kp_host.sh
+
       - name: Package the artifacts
         env:
           IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
@@ -237,6 +267,17 @@ jobs:
         with:
           name: KernelPatch-ko-${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}
           path: ${{ github.workspace }}/artifacts/kernelpatch/
+          if-no-files-found: error
+          retention-days: 30
+
+      # Same separation for the control-group module: one artifact holding
+      # kernelpatch-host.ko, its metadata and its modinfo dump.
+      - name: Upload the upstream KernelPatch module (host)
+        if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_host }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: KernelPatch-host-ko-${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}
+          path: ${{ github.workspace }}/artifacts/kernelpatch-host/
           if-no-files-found: error
           retention-days: 30
 
