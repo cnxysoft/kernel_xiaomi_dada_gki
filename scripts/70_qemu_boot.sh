@@ -48,6 +48,11 @@
 #                 driver did not create zram0 itself (default: false).  That
 #                 is the state the vendor Android userspace needs before it
 #                 starts adbd, so the memcomp+zram variant checks it here.
+#   QEMU_CHECK_MEMCOMP  "true" makes /init mount sysfs and print the memcomp
+#                 counters (/sys/kernel/mm/memcomp/{user_events,writeback,stat})
+#                 before and after the pressure phase.  That is how a serial log
+#                 proves the baseline (every writeback counter is 0) and whether
+#                 the compress/readback paths moved under load.  Default: false.
 #
 # Exit status: 0 when the harness itself worked, i.e. qemu ran and the log was
 # captured, no matter whether the kernel booted.  A hang is a *result*: the
@@ -77,6 +82,11 @@ QEMU_CHECK_ZRAM="${QEMU_CHECK_ZRAM:-false}"
 case "${QEMU_CHECK_ZRAM}" in
 true | false) ;;
 *) die "QEMU_CHECK_ZRAM must be 'true' or 'false', not '${QEMU_CHECK_ZRAM}'" ;;
+esac
+QEMU_CHECK_MEMCOMP="${QEMU_CHECK_MEMCOMP:-false}"
+case "${QEMU_CHECK_MEMCOMP}" in
+true | false) ;;
+*) die "QEMU_CHECK_MEMCOMP must be 'true' or 'false', not '${QEMU_CHECK_MEMCOMP}'" ;;
 esac
 case "${QEMU_INIT_MODE}" in
 idle | pressure) ;;
@@ -246,6 +256,53 @@ static void dump_meminfo_head(void)
 		write_all(buf);
 	}
 }
+
+#ifdef CHECK_MEMCOMP
+/* memcomp counters.  Printing them from /init (and not only letting the kernel
+ * log what it likes) makes the serial log carry the evidence itself: with the
+ * S0 observability patch every writeback counter must read 0, and under the
+ * pressure phase payload_reads / payload_releases must move.  An attribute
+ * that does not exist prints an explicit "(open failed)", so a missing sysfs
+ * file can never be mistaken for a zero counter. */
+static void memcomp_file(const char *when, const char *name, const char *path)
+{
+	char buf[4096];
+	long fd, n;
+
+	write_all("QEMU-BOOT: MEMCOMP ");
+	write_all(when);
+	write_all(" ");
+	write_all(name);
+	write_all(": ");
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+	if (fd < 0) {
+		write_all("(open failed)\n");
+		return;
+	}
+	n = syscall6(SYS_read, fd, (long)buf, (long)sizeof(buf) - 1, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (n <= 0) {
+		write_all("(read failed)\n");
+		return;
+	}
+	buf[n] = 0;
+	write_all(buf);
+	if (buf[n - 1] != '\n')
+		write_all("\n");
+}
+
+static void memcomp_check(const char *when)
+{
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0, 0);
+	if (syscall6(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0) != 0)
+		write_all("QEMU-BOOT: MEMCOMP: warning: /sys mount failed\n");
+
+	memcomp_file(when, "compressor", "/sys/kernel/mm/memcomp/compressor");
+	memcomp_file(when, "user_events", "/sys/kernel/mm/memcomp/user_events");
+	memcomp_file(when, "writeback", "/sys/kernel/mm/memcomp/writeback");
+	memcomp_file(when, "stat", "/sys/kernel/mm/memcomp/stat");
+}
+#endif
 
 #ifdef CHECK_ZRAM
 /* zram coexistence variant: prove that the built-in zram driver registered and
@@ -424,6 +481,10 @@ void _start(void)
 	zram_check();
 #endif
 
+#ifdef CHECK_MEMCOMP
+	memcomp_check("before");
+#endif
+
 #ifdef PRESSURE_TEST
 	write_all("QEMU-BOOT: pressure mode, touching ");
 	write_num(PRESSURE_MIB);
@@ -431,6 +492,10 @@ void _start(void)
 	dump_meminfo_head();
 	pressure_test();
 	dump_meminfo_head();
+#endif
+
+#ifdef CHECK_MEMCOMP
+	memcomp_check("after");
 #endif
 
 	write_all("QEMU-BOOT: init is idle, everything above is complete\n");
@@ -451,6 +516,9 @@ if [ "${QEMU_INIT_MODE}" = "pressure" ]; then
 fi
 if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
 	CFLAGS+=(-DCHECK_ZRAM)
+fi
+if [ "${QEMU_CHECK_MEMCOMP}" = "true" ]; then
+	CFLAGS+=(-DCHECK_MEMCOMP)
 fi
 "${CROSS_CC}" "${CFLAGS[@]}" -o "${BUILD}/init" "${BUILD}/init.c" \
 	|| die "the cross compiler ${CROSS_CC} could not build the static /init"
@@ -547,6 +615,35 @@ ZRAM_OK_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM OK' "${LOG}" || true)"
 ZRAM_FAIL_LINE="$(grep -m1 -E 'QEMU-BOOT: ZRAM: (FAILED|warning)' "${LOG}" || true)"
 ZRAM_SIZE_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM: /sys/block/zram0/disksize=' "${LOG}" || true)"
 MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' "${LOG}" || true)"
+# With QEMU_CHECK_MEMCOMP=true /init prints one line per sysfs attribute
+# ("QEMU-BOOT: MEMCOMP <when> <name>: <content>"), and an attribute that spans
+# several lines keeps printing until the next "QEMU-BOOT:" line.  Split those
+# blocks out so the summary/report can quote them without the whole log.
+memcomp_block() {
+	awk -v pat="QEMU-BOOT: MEMCOMP $1 $2: " '
+		index($0, pat) == 1 { f = 1; print substr($0, length(pat) + 1); next }
+		/^QEMU-BOOT:/ { f = 0 }
+		f' "${LOG}"
+}
+MEMCOMP_COMPRESSOR="$(memcomp_block before compressor || true)"
+MEMCOMP_WB_BEFORE="$(memcomp_block before writeback || true)"
+MEMCOMP_WB_AFTER="$(memcomp_block after writeback || true)"
+MEMCOMP_UE_BEFORE="$(memcomp_block before user_events || true)"
+MEMCOMP_UE_AFTER="$(memcomp_block after user_events || true)"
+MEMCOMP_WB_STATE="$(printf '%s\n' "${MEMCOMP_WB_BEFORE}" | awk '$1 == "state" { print $2; exit }')"
+MEMCOMP_WB_NONZERO="$(printf '%s\n' "${MEMCOMP_WB_BEFORE}" | awk '
+	$1 ~ /^(migrated_payload_bytes|block_written_bytes|pool_bytes_freed)$/ && $2 != 0 {
+		printf "%s=%s ", $1, $2
+	}' || true)"
+# The compress/readback counters must move once the pressure phase ran; a flat
+# zero there means the instrumentation did not reach the reclaim path at all.
+memcomp_counter() {
+	printf '%s\n' "$1" | awk -v k="$2" '$1 == k { print $2; exit }'
+}
+MEMCOMP_READS_BEFORE="$(memcomp_counter "${MEMCOMP_UE_BEFORE}" payload_reads || true)"
+MEMCOMP_READS_AFTER="$(memcomp_counter "${MEMCOMP_UE_AFTER}" payload_reads || true)"
+MEMCOMP_EVICT_BEFORE="$(memcomp_counter "${MEMCOMP_UE_BEFORE}" evictions || true)"
+MEMCOMP_EVICT_AFTER="$(memcomp_counter "${MEMCOMP_UE_AFTER}" evictions || true)"
 
 {
 	echo "label: ${LABEL}"
@@ -596,6 +693,18 @@ MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' 
 			echo "zram device: NOT AVAILABLE - ${ZRAM_FAIL_LINE:-<no zram line in the log>}"
 		fi
 	fi
+	if [ "${QEMU_CHECK_MEMCOMP}" = "true" ]; then
+		echo "memcomp check: requested (QEMU_CHECK_MEMCOMP=true)"
+		echo "memcomp compressor: ${MEMCOMP_COMPRESSOR:-<none>}"
+		echo "memcomp writeback state (before): ${MEMCOMP_WB_STATE:-<none>}"
+		echo "memcomp writeback counters (before): ${MEMCOMP_WB_NONZERO:-0/0/0 (expected in S0)}"
+		echo "memcomp user_events (before):"
+		printf '%s\n' "${MEMCOMP_UE_BEFORE:-<none>}"
+		echo "memcomp user_events (after):"
+		printf '%s\n' "${MEMCOMP_UE_AFTER:-<none>}"
+		echo "memcomp writeback (after):"
+		printf '%s\n' "${MEMCOMP_WB_AFTER:-<none>}"
+	fi
 	echo
 	echo "last 20 log lines:"
 	tail -n 20 "${LOG}"
@@ -625,6 +734,20 @@ if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
 		report "  zram: NOT AVAILABLE - ${ZRAM_FAIL_LINE:-<no zram line in the log>}"
 	fi
 	report "  memcomp: ${MEMCOMP_LINE:-<no memcomp line in the log>}"
+fi
+if [ "${QEMU_CHECK_MEMCOMP}" = "true" ]; then
+	report "  memcomp compressor: ${MEMCOMP_COMPRESSOR:-<no compressor (sysfs missing)>}"
+	report "  memcomp writeback state: ${MEMCOMP_WB_STATE:-<no writeback attr (sysfs missing)>}"
+	if [ -n "${MEMCOMP_WB_NONZERO}" ]; then
+		report "  memcomp writeback counters: NOT ZERO before any writeback: ${MEMCOMP_WB_NONZERO}(S0 expects 0/0/0)"
+	else
+		report "  memcomp writeback counters: 0/0/0 (expected in S0)"
+	fi
+	report "  memcomp evictions: ${MEMCOMP_EVICT_BEFORE:-?} -> ${MEMCOMP_EVICT_AFTER:-?}, payload_reads: ${MEMCOMP_READS_BEFORE:-?} -> ${MEMCOMP_READS_AFTER:-?}"
+	if [ -n "${MEMCOMP_READS_AFTER}" ] && [ "${MEMCOMP_READS_AFTER}" = "0" ] \
+		&& [ "${QEMU_INIT_MODE}" = "pressure" ]; then
+		report "  WARNING: payload_reads stayed 0 under the pressure phase - the payload read path was not reached"
+	fi
 fi
 if [ -n "${PANIC}" ]; then
 	report "  panic: ${PANIC}"

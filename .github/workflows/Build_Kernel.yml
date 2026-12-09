@@ -276,6 +276,11 @@ jobs:
           # asks zram-control for a device and reports whether /dev/zram0
           # appears, which is the state Android needs before it starts adbd.
           QEMU_CHECK_ZRAM: "true"
+          # memcomp builds also dump /sys/kernel/mm/memcomp/{compressor,
+          # user_events,writeback,stat} from /init, before and after the
+          # pressure phase, so the serial log itself carries the writeback
+          # baseline (0/0/0) and whether the readback counters moved.
+          QEMU_CHECK_MEMCOMP: ${{ inputs.use_memcomp && 'true' || 'false' }}
           QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio

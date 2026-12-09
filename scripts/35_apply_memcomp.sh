@@ -125,13 +125,15 @@ else
 	APPLY_CHECK=(patch -p1 --dry-run -d "${KDIR}" -F 3)
 fi
 
+# The series is cumulative: 0002..0007 edit files that 0001 creates (for
+# example mm/memcomp.c and mm/memcomp/*.h), so every patch has to be checked
+# against the tree *with the previous patches already applied*.  A separate
+# "check them all, then apply them all" pass would reject 0007 on a pristine
+# tree with "mm/memcomp.c: No such file or directory".
 for p in "${PATCHES[@]}"; do
 	log "checking ${p##*/}"
 	"${APPLY_CHECK[@]}" <"${p}" \
 		|| die "${p##*/} does not apply: the tree is not the expected vendor 6.6.144 base"
-done
-
-for p in "${PATCHES[@]}"; do
 	log "applying ${p##*/}"
 	"${APPLY[@]}" <"${p}" || die "cannot apply ${p##*/}"
 done
