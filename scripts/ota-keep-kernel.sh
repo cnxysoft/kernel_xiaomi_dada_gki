@@ -110,6 +110,8 @@ cmd_stage() {
 	host_sha="$(sha256sum "${image}" | cut -d' ' -f1)"
 
 	dev "mkdir -p ${WORK_DIR}" >/dev/null
+	# adb pushes as the shell user, so the directory has to be writable by it.
+	dev "chmod 777 ${WORK_DIR}" >/dev/null
 	"${ADB_BIN}" push "${image}" "${tmp}" >/dev/null
 	dev_sha="$(dev "sha256sum ${tmp}" | cut -d' ' -f1)"
 	[ "${host_sha}" = "${dev_sha}" ] || die "the image did not survive the push (${host_sha} vs ${dev_sha})"
@@ -136,10 +138,10 @@ cmd_stage() {
 	log "ok:      ${target} now carries ${host_sha}"
 	log ""
 	log "reboot to finish the update: adb reboot"
-	log "roll back if it does not come up:"
+	log "if it does not come up, switch back to the old slot:"
 	log "  fastboot --set-active=$(printf '%s' "${cur#_}")"
-	log "  adb push ${backup} ${backup}   # already on the device"
-	log "  (or: $0 restore --yes)"
+	log "or drop the staged image again:"
+	log "  $0 restore --yes"
 }
 
 cmd_restore() {
