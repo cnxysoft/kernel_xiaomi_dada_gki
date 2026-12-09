@@ -109,10 +109,25 @@ claim→stage→settle→revert 状态机与批量提交），只是没有 S2 �
 **默认行为零变化**：不传 `memcomp.wb_type=` 时 `memcomp_writeback_ready()` 为假，
 `memcomp_slot_put*()` 之外没有任何代码路径被调用，所有计数保持 0。
 
-### S2 稳健性
+### S2 稳健性（已实现，五个场景见 §3.3.1）
 
 并发（T/W 锁序、swapoff 与读回竞争）、I/O 错误注入、设备隔离（目标设备写失败
 不影响 zram 与主 swap）、受控负载下的计量复测。
+
+内核侧为 S2 补了两样东西：
+
+- **`staged` 计数器**（`atomic64_t memcomp_writeback_staged`）：每次
+  `mc16_writeback_stage_locked()` 成功领取一个成员就 +1。于是
+  `settled + reverted` 必须等于 `staged`——"领了就一定落账"，这是 `mixed`
+  场景的核心自洽判据（此前只能看 `write_errors > 0`）。
+- **`skipped` 的统计口径**：`memcomp_writeback_force()` 在 ENOSPC 提前停或
+  没有候选槽时，把请求数里没被 `staged` 覆盖的部分记入 `skipped`。于是
+  `settled + reverted + skipped == 请求的条数`，ENOSPC 不再表现为"凭空少了一截"。
+- **`/sys/kernel/mm/memcomp/wb_type`（RW）**：运行期改回写目标设备类型，
+  写 `none` 关闭；写入前用 `get_swap_device()` + `SWP_WRITEOK` 校验目标设备
+  真实可用，类型号 ≥ `MAX_SWAPFILES` 直接拒绝。`isolate` 场景用它证明
+  "关掉写侧后，已经在设备上的 SWAPPED 条目仍然可读"（条目的设备类型记在
+  `slot->word` 里，与当前 `memcomp_writeback_type` 无关）。
 
 ## 3. 验收测试（S1 起，每个都有明确失败判据）
 
@@ -177,6 +192,11 @@ hang 或 oops 即失败。**补充判据（swapfile-recon 实测）**：内存�
 | `fail` | virtio-blk `/dev/vda`（宿主预写 swap header）+ `blkdebug` `inject-error` `event=write_aio` `errno=5`（**无 `once`，所有写都 EIO**） | `settled==0`、`write_errors>0`、`reverted>0`、`pool_bytes_freed==0`、`readback==0`（条目回到 STORED，从 zsmalloc 读回）、`mismatches==0`（性质②：写失败不丢数据） | `unexpected-settle` / `no-write-error` / `no-revert` / `pool-leak` / `device-read` / `corrupted` |
 | `swapoff` | brd + `memcomp.wb_type=0`，settle 后、fault 前 `swapoff("/dev/ram0")` | `swapoff rc==0`、`swapoff_entries>0`、`swapoff_fail==0`、**事后 `readback` 不得大于 swapoff 返回时的样本**（walk 自己会把每个条目读回设备，「全部回 zsmalloc」表现为事后不再新增设备读）、`mismatches==0`、`settled>0`（性质③） | `swapoff-failed`（`-EBUSY` 且 walk 计数 0）/ `swapoff-walk-empty` / `swapoff-errors` / `still-on-device`（事后仍有新设备读）/ `corrupted` |
 | `swapfile` | virtio-blk `/dev/vda` 上 ext4 根盘 → guest 建 `/mnt/swapfile`（`fallocate` + 写 swap header + 全量写零 + `fsync`，让 extent 变 written）→ `swapon` 该文件 | `settled>0`、`write_errors==0`、`pswpout` 增量 `>0`（写经过 `swap_page_sector()`/`offset_to_swap_extent()`，性质④）、`readback>0`、`mismatches==0` | `no-writeback` / `io-errors` / `no-swap-io` / `no-readback` / `corrupted` |
+| `release` | brd + `memcomp.wb_type=0`；settle 后对**每两页中的一页** `madvise(MADV_DONTNEED)`（同一 packed swap 页上的成员先释放一半） | `released members==2048`、另一半 2048 页 `mismatches==0`（先释放者不得拆掉另一成员的载荷）、`swapoff_entries==2048`（释放真发生了）、`swapoff rc==0` | `release-short` / `release-walk-mismatch` / `release-swapoff-failed` / `corrupted` |
+| `race` | brd；4 轮"`MADV_PAGEOUT` → 共享 mm 的 `clone()` 线程反复写 sysfs 触发 drain，同时父线程逐页 touch 全部页 → `wait4`"；最后再 pageout 一次并触发，逐页校验 | `settled>0`、`readback>0`（fault 与回写真的撞上了）、`mismatches==0` | `race-no-writeback` / `race-no-readback` / `corrupted` |
+| `leak` | brd；phase 1 子进程 mmap→pageout→触发后直接 `SYS_exit`（父进程 `wait4`）；phase 2 重新 swapon、tmpfs 上建 16 MiB 文件、`MAP_SHARED` 填充→触发→`ftruncate(0)`；两次都 `swapoff` 作判据 | `child exit status==0`、phase 1 `swapoff rc==0` 且 `swapoff_entries==0`（引用全部释放，walk 无事可做）、phase 2 `truncate rc==0`、`truncate swapoff rc==0` 且 entries 不增长 | `leak-swapoff-failed`（漏引用 → `-EBUSY`）/ `leak-walk-nonzero` / `leak-truncate-swapoff-failed` / `leak-truncate-walk-nonzero` / `leak-child-failed` |
+| `mixed` | virtio-blk 1 MiB 目标（swap 页数远少于 4096）+ `blkdebug` 只拒绝 **sector 0-127** 的写（部分成功、部分 EIO） | `settled>0 && reverted>0 && skipped>0`、`settled+reverted+skipped==4096`、`settled+reverted==staged`、`write_errors>0`、`mismatches==0` | `mixed-incomplete` / `mixed-unbalanced` / `mixed-staged-mismatch` / `mixed-no-error` / `corrupted` |
+| `isolate` | brd 两块盘：先 `swapon ram1`（先激活 → type 0），再 `swapon ram0`（type 1），`/sys/.../wb_type` 写 `1` 打开回写；应把回写全部落到 ram0 | `type store rc==0`、`settled>0`、`ordinary swapoff rc==0` 且 `swapoff_entries==0`（普通盘没被写进 memcomp 条目）、`disable rc==0`、`reenable rc==0`、全程 `mismatches==0`、ram0 最终 `swapoff rc==0` | `isolate-retarget-failed` / `isolate-no-writeback` / `isolate-ordinary-used` / `isolate-disable-failed` / `isolate-reenable-failed` / `corrupted` |
 
 `fail`/`swapfile` 场景需要把 vendor defconfig 里的 `VIRTIO=m`、`VIRTIO_PCI=m`、
 `VIRTIO_BLK=m` 变成 `=y`，由 `config/vendor-memcomp-qemu-wb.config` 承担，并且只在
@@ -198,6 +218,9 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
   -f use_qemu_boot=true -f qemu_init_mode=idle \
   -f use_qemu_writeback=true -f qemu_wb_scenario=fail
 ```
+
+十个场景同理，把 `qemu_wb_scenario` 换成 `release`、`race`、`leak`、`mixed`、
+`isolate` 之一即可（`mixed` 需要 `QEMU_WB_DEVICES=true`，workflow 会按场景自动推导）。
 
 `QEMU_WRITEBACK=true` 不带 `QEMU_WB_SCENARIO` 等价于 `basic`。artifacts 里
 `qemu-*.log` 的关键行以 `QEMU-BOOT: WB:` 开头，`qemu-*.summary.txt` 里有

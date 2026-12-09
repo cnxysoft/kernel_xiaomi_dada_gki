@@ -1121,6 +1121,15 @@ QEMU 能跑到 userspace，`zram0` 由内核自己创建，不再依赖 `system_
 > 逐函数对表在 `artifacts/recon/memcomp-wb/V1-0007-6.6-DIFF.md`（该目录不入库），
 > 里程碑、验收口径与未移植项在 `docs/MEMCOMP-WRITEBACK-PLAN.md`。
 
+**状态（2026-12-10）**：S1 端到端已通过；四个性质各有带失败判据的 QEMU 用例并
+全部为绿（run [48402854001](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48402854001)、
+[48402871430](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48402871430)、
+[48407786314](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48407786314)、
+[48402906071](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48402906071)、
+[48407812481](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48407812481)，
+见 §13.4.1）；S2 的并发 / 交错释放 / 泄漏 / ENOSPC 混合 / 设备隔离五个场景已实现并
+接入 CI（§13.4.2）。**真机仍未验证**，runbook 在 `docs/MEMCOMP-WRITEBACK-DEVICE.md`。
+
 ### 13.1 产品形态：写到一个**独立 swap 设备**，不是裸块设备
 
 - 目标设备是**独立 swap 设备**：真机为 `/data` 上的专用 swapfile（由现有组件
@@ -1230,6 +1239,23 @@ mmap 16 MiB 匿名页填确定性 pattern → `MADV_PAGEOUT` → 写
 `settled 0` + `reverted 497` + `pool 0` + `readback 0` + `mismatches 0`。
 ①的 `read_io 264 + read_cached 3832 = 4096`：264 个 packed folio 走了设备读、
 3832 个成员命中 swap cache。
+
+#### 13.4.2 S2：并发、释放、泄漏、ENOSPC 与设备隔离（`QEMU_WB_SCENARIO` 扩展）
+
+S2 又加五个场景，判据仍写在 `docs/MEMCOMP-WRITEBACK-PLAN.md` §3.3.1：
+
+| 场景 | 证明了什么 | 判据要点 |
+| --- | --- | --- |
+| `release` | packed 页上一个成员被释放，不能把还活着的邻居一起拆掉 | `released members 2048`、另一半 2048 页 `mismatches 0`、`swapoff_entries 2048` |
+| `race` | 回写与 fault 撞车时，页要么在 zsmalloc、要么在设备上，绝不出现空洞 | `settled>0`、`readback>0`、`mismatches 0` |
+| `leak` | 进程退出与 `shmem` truncate 会把 SWAPPED 条目的引用全部还掉 | 两次 `swapoff rc 0` 且 walk 条目数为 0（漏引用会变 `-EBUSY`） |
+| `mixed` | 目标设备不够大 + 部分写失败时，账要平 | `settled+reverted+skipped == 4096`、`settled+reverted == staged` |
+| `isolate` | 普通换出不进专用设备；运行期改 `wb_type` 不影响已在设备上的条目 | 普通盘 `swapoff` 的 walk 条目数为 0、关闭写侧后全部页仍逐字节可读 |
+
+内核侧为此补了 `staged` 计数器（领取成员的计数，`settled + reverted == staged`）、
+`skipped` 的口径（ENOSPC 与无候选都计入，使三项之和等于请求数），以及可写的
+`/sys/kernel/mm/memcomp/wb_type`（写 `none` 关闭写侧，写入前用 `get_swap_device()`
++ `SWP_WRITEOK` 校验目标设备）。
 
 ### 13.5 仍未移植（显式记录，不静默降级）
 

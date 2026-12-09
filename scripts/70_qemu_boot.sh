@@ -137,13 +137,25 @@ esac
 #   swapoff  switch the device off while entries still encode it
 #   swapfile the same pass through a swapfile on ext4, i.e. through
 #            the extent mapping instead of a block device
+#   release  free every other member of packed pages while the rest
+#            stays on the device (the page must survive the release)
+#   race     drain from a thread while this thread faults the pages
+#            back in (a fault between claim and settle must not
+#            see a hole)
+#   leak     process exit and shmem truncate with entries still on
+#            the device (swapoff is the oracle: a leaked slot
+#            reference turns into -EBUSY)
+#   mixed    a target too small for the pass plus I/O errors on a
+#            sector range: settled + reverted + skipped must add up
+#   isolate  two devices, only the target may be written, and
+#            runtime retargeting must not break existing entries
 QEMU_WB_SCENARIO="${QEMU_WB_SCENARIO:-}"
 if [ -z "${QEMU_WB_SCENARIO}" ] && [ "${QEMU_WRITEBACK}" = "true" ]; then
 	QEMU_WB_SCENARIO=basic
 fi
 case "${QEMU_WB_SCENARIO}" in
-'' | basic | control | fail | swapoff | swapfile) ;;
-*) die "QEMU_WB_SCENARIO must be basic, control, fail, swapoff or swapfile, not '${QEMU_WB_SCENARIO}'" ;;
+'' | basic | control | fail | swapoff | swapfile | release | race | leak | mixed | isolate) ;;
+*) die "QEMU_WB_SCENARIO must be basic, control, fail, swapoff, swapfile, release, race, leak, mixed or isolate, not '${QEMU_WB_SCENARIO}'" ;;
 esac
 if [ -n "${QEMU_WB_SCENARIO}" ]; then
 	QEMU_WRITEBACK=true
@@ -250,6 +262,18 @@ typedef long sarg;
 #define MADV_PAGEOUT 21
 #define O_CREAT 0100
 #define O_TRUNC 01000
+#define O_ACCMODE 3
+
+/* Scenarios that fork a thread or exit a process, and the shmem one
+ * that needs a shared mapping it can truncate underneath itself. */
+#define SYS_exit 93
+#define SYS_ftruncate 46
+#define MAP_SHARED 1
+#define MADV_DONTNEED 4
+#define CLONE_VM 0x00000100
+#define CLONE_FS 0x00000200
+#define CLONE_FILES 0x00000400
+#define CLONE_SIGHAND 0x00000800
 
 /* /dev/console is char 5:1; the kernel's new_encode_dev() is
  * (major << 8) | minor. */
@@ -793,6 +817,8 @@ static void wb_print_stats(const char *tag)
 	write_num(wb_value(buf, "reverted"));
 	write_all(" skipped ");
 	write_num(wb_value(buf, "skipped"));
+	write_all(" staged ");
+	write_num(wb_value(buf, "staged"));
 	write_all(" swapoff_entries ");
 	write_num(wb_value(buf, "swapoff_entries"));
 	write_all(" swapoff_fail ");
@@ -1011,6 +1037,521 @@ static void wb_flow(const char *name, const char *dev, unsigned long pages,
 	write_all("QEMU-BOOT: WB: DONE\n");
 }
 
+/* ---- S2: concurrency, error mixing and device isolation ---- */
+
+#define WB_TYPE_SYSFS "/sys/kernel/mm/memcomp/wb_type"
+#define WB_RAM1_DEV "/dev/ram1"
+#define WB_RAM1_MINOR 1
+#define WB_SHM_DIR "/shm"
+#define WB_SHM_FILE "/shm/wbfile"
+
+/* Write @n as the forced-pass trigger.  Returns 0 or a negative errno. */
+static long wb_trigger(unsigned long n)
+{
+	char buf[32];
+	char digits[24];
+	unsigned long len = 0, ndigits = 0;
+	long rc;
+
+	do {
+		digits[ndigits++] = (char)('0' + n % 10);
+		n /= 10;
+	} while (n);
+	while (ndigits)
+		buf[len++] = digits[--ndigits];
+	buf[len++] = '\n';
+	rc = wb_write_file(WB_SYSFS, buf, (long)len);
+	return rc < 0 ? rc : 0;
+}
+
+/* Retarget writeback at runtime ("none" switches it off). */
+static long wb_store_type(const char *value)
+{
+	char buf[32];
+	unsigned long len = 0;
+	long rc;
+
+	while (value[len] && len < sizeof(buf) - 2) {
+		buf[len] = value[len];
+		len++;
+	}
+	buf[len++] = '\n';
+	rc = wb_write_file(WB_TYPE_SYSFS, buf, (long)len);
+	return rc < 0 ? rc : 0;
+}
+
+/*
+ * Create a brd node, size it, and put a swap header on it.  Returns 0, or a
+ * negative value when the device or its sysfs geometry is missing (the caller
+ * has printed the reason by then).
+ */
+static int wb_prepare_brd(const char *dev, const char *size_path,
+			  unsigned long minor)
+{
+	unsigned long pages;
+	long fd, rc;
+
+	wb_mknod(dev, WB_RAM_MAJOR, minor);
+	pages = wb_number_file(size_path) >> 3;
+	wb_num("device pages", pages);
+	write_all("\n");
+	if (!pages) {
+		write_all("QEMU-BOOT: WB: FAILED, ");
+		write_all(dev);
+		write_all(" is missing (brd geometry on the cmdline?)\n");
+		return -1;
+	}
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)dev, O_RDWR, 0, 0, 0);
+	if (fd < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, cannot open ");
+		write_all(dev);
+		write_all("\n");
+		return -1;
+	}
+	rc = wb_write_swap_header(fd, pages);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (rc) {
+		write_all("QEMU-BOOT: WB: FAILED, cannot write the swap header on ");
+		write_all(dev);
+		write_all("\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* Map, fill and page out WB_PAGES anonymous pages. */
+static char *wb_make_swapped_pages(void)
+{
+	char *p;
+	unsigned long i;
+	long rc;
+
+	p = (char *)syscall6(SYS_mmap, 0, (long)(WB_PAGES << 12),
+			     PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if ((long)p < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, mmap failed\n");
+		return 0;
+	}
+	for (i = 0; i < WB_PAGES; i++)
+		wb_fill_page(p + (i << 12), i);
+	rc = syscall6(SYS_madvise, (long)p, (long)(WB_PAGES << 12),
+		      MADV_PAGEOUT, 0, 0, 0);
+	wb_num("madvise rc", wb_err(rc));
+	write_all("\n");
+	return p;
+}
+
+/* Fault every page back in and count the ones that changed. */
+static unsigned long wb_verify_pages(char *p)
+{
+	unsigned long i, mismatches = 0;
+
+	for (i = 0; i < WB_PAGES; i++) {
+		if (!wb_page_ok(p + (i << 12), i))
+			mismatches++;
+	}
+	write_all("QEMU-BOOT: WB: verified pages ");
+	write_num(WB_PAGES);
+	write_all(" mismatches ");
+	write_num(mismatches);
+	write_all("\n");
+	return mismatches;
+}
+
+#ifdef WB_SCENARIO_RELEASE
+/*
+ * Packing puts consecutive members on one swap page.  Freeing every other
+ * member therefore has to leave the page alive for the half that stays:
+ * a first releaser that tore the page down would make those reads fail.
+ */
+static void wb_scenario_release(void)
+{
+	char buf[4096];
+	char *p;
+	unsigned long i, mismatches = 0, released = 0;
+	long rc;
+
+	if (wb_prepare_brd(WB_RAM_DEV, "/sys/block/ram0/size", WB_RAM_MINOR))
+		return;
+	rc = syscall6(SYS_swapon, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapon rc", wb_err(rc));
+	write_all("\n");
+	if (rc < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, swapon rejected the device\n");
+		return;
+	}
+	p = wb_make_swapped_pages();
+	if (!p)
+		return;
+	sleep_secs(2);
+	wb_trigger(WB_PAGES);
+	sleep_secs(2);
+	wb_print_stats("stats");
+
+	for (i = 0; i < WB_PAGES; i += 2) {
+		rc = syscall6(SYS_madvise, (long)(p + (i << 12)), 4096,
+			      MADV_DONTNEED, 0, 0, 0);
+		if (rc < 0)
+			break;
+		released++;
+	}
+	wb_num("released members", released);
+	write_all("\n");
+	/* The other half of every packed page must still read back. */
+	for (i = 1; i < WB_PAGES; i += 2) {
+		if (!wb_page_ok(p + (i << 12), i))
+			mismatches++;
+	}
+	write_all("QEMU-BOOT: WB: verified pages ");
+	write_num(WB_PAGES / 2);
+	write_all(" mismatches ");
+	write_num(mismatches);
+	write_all("\n");
+	wb_print_stats("after-readback");
+	rc = syscall6(SYS_swapoff, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapoff rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-swapoff");
+	wb_num("swapoff used", wb_meminfo("SwapUsed:"));
+	write_all("\n");
+	write_all("QEMU-BOOT: WB: DONE\n");
+}
+#endif
+
+#ifdef WB_SCENARIO_RACE
+/*
+ * A thread sharing this mm drains while this thread faults the same pages
+ * back in.  A fault that lands between claim and settle must find the
+ * payload (in zsmalloc or on the device), never a hole - and a page whose
+ * member is being written must not be lost either.
+ */
+static void wb_scenario_race(void)
+{
+	char *p, *stack, *sp;
+	unsigned long i, round, mismatches = 0;
+	long pid, rc, status;
+
+	if (wb_prepare_brd(WB_RAM_DEV, "/sys/block/ram0/size", WB_RAM_MINOR))
+		return;
+	rc = syscall6(SYS_swapon, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapon rc", wb_err(rc));
+	write_all("\n");
+	if (rc < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, swapon rejected the device\n");
+		return;
+	}
+	p = (char *)syscall6(SYS_mmap, 0, (long)(WB_PAGES << 12),
+			     PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if ((long)p < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, mmap failed\n");
+		return;
+	}
+	for (i = 0; i < WB_PAGES; i++)
+		wb_fill_page(p + (i << 12), i);
+
+	for (round = 0; round < 4; round++) {
+		rc = syscall6(SYS_madvise, (long)p, (long)(WB_PAGES << 12),
+			      MADV_PAGEOUT, 0, 0, 0);
+		wb_num("madvise rc", wb_err(rc));
+		write_all("\n");
+		sleep_secs(1);
+		stack = (char *)syscall6(SYS_mmap, 0, 65536,
+					 PROT_READ | PROT_WRITE,
+					 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if ((long)stack < 0) {
+			write_all("QEMU-BOOT: WB: FAILED, no stack for the trigger thread\n");
+			return;
+		}
+		sp = stack + 65536 - 16;
+		pid = syscall6(SYS_clone,
+			       CLONE_VM | CLONE_FS | CLONE_FILES |
+			       CLONE_SIGHAND | SIGCHLD,
+			       (long)sp, 0, 0, 0, 0);
+		if (pid == 0) {
+			unsigned long k;
+
+			for (k = 0; k < 16; k++)
+				wb_trigger(WB_PAGES / 8);
+			syscall6(SYS_exit, 0, 0, 0, 0, 0, 0);
+		}
+		if (pid < 0) {
+			write_all("QEMU-BOOT: WB: FAILED, clone failed\n");
+			return;
+		}
+		/* Concurrently fault the pages the other thread is draining. */
+		for (i = 0; i < WB_PAGES; i++) {
+			volatile char c = p[i << 12];
+
+			(void)c;
+		}
+		syscall6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0);
+		wb_num("round", round + 1);
+		write_all("\n");
+	}
+	/* Whatever the races left cold, page it out once more, settle it
+	 * and prove every page through the SWAPPED read path. */
+	rc = syscall6(SYS_madvise, (long)p, (long)(WB_PAGES << 12),
+		      MADV_PAGEOUT, 0, 0, 0);
+	wb_num("final madvise rc", wb_err(rc));
+	write_all("\n");
+	sleep_secs(1);
+	wb_trigger(WB_PAGES);
+	sleep_secs(1);
+	wb_print_stats("stats");
+	mismatches = wb_verify_pages(p);
+	wb_print_stats("after");
+	if (mismatches)
+		write_all("QEMU-BOOT: WB: note: the race damaged pages\n");
+	write_all("QEMU-BOOT: WB: DONE\n");
+}
+#endif
+
+#ifdef WB_SCENARIO_LEAK
+/*
+ * Process exit and shmem truncate with entries still on the device: both
+ * drop the last memcomp reference, so every swap slot has to come back.
+ * swapoff is the oracle - a leaked slot reference keeps inuse_pages above
+ * zero and turns into -EBUSY, and a walk that finds nothing proves the
+ * entries really were released rather than left dangling.
+ */
+static void wb_scenario_leak(void)
+{
+	char buf[4096];
+	char *p;
+	unsigned long i, mismatches = 0;
+	long pid, rc, status, fd;
+
+	if (wb_prepare_brd(WB_RAM_DEV, "/sys/block/ram0/size", WB_RAM_MINOR))
+		return;
+	rc = syscall6(SYS_swapon, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapon rc", wb_err(rc));
+	write_all("\n");
+	if (rc < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, swapon rejected the device\n");
+		return;
+	}
+
+	/* Phase 1: a process that exits while its entries are on the device. */
+	pid = syscall6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+	if (pid == 0) {
+		char *q = wb_make_swapped_pages();
+
+		if (!q)
+			syscall6(SYS_exit, 1, 0, 0, 0, 0, 0);
+		sleep_secs(2);
+		wb_trigger(WB_PAGES);
+		sleep_secs(2);
+		syscall6(SYS_exit, 0, 0, 0, 0, 0, 0);
+	}
+	if (pid < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, clone failed\n");
+		return;
+	}
+	syscall6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0);
+	sleep_secs(1);
+	wb_num("child exit status", (unsigned long)((status >> 8) & 0xff));
+	write_all("\n");
+	wb_print_stats("child-exit");
+	rc = syscall6(SYS_swapoff, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapoff rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-swapoff");
+	wb_num("swapoff used", wb_meminfo("SwapUsed:"));
+	write_all("\n");
+
+	/* Phase 2: shmem pages truncated while they sit on the device. */
+	rc = syscall6(SYS_swapon, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("reswapon rc", wb_err(rc));
+	write_all("\n");
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)WB_SHM_DIR, 0755, 0, 0, 0);
+	rc = syscall6(SYS_mount, (long)"tmpfs", (long)WB_SHM_DIR,
+		      (long)"tmpfs", 0, 0, 0);
+	wb_num("tmpfs mount rc", wb_err(rc));
+	write_all("\n");
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)WB_SHM_FILE,
+		      O_RDWR | O_CREAT | O_TRUNC, 0600, 0, 0);
+	if (fd < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, cannot create the shmem file\n");
+		return;
+	}
+	rc = syscall6(SYS_ftruncate, fd, (long)(WB_PAGES << 12), 0, 0, 0, 0);
+	wb_num("ftruncate rc", wb_err(rc));
+	write_all("\n");
+	p = (char *)syscall6(SYS_mmap, 0, (long)(WB_PAGES << 12),
+			     PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if ((long)p < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, mmap of the shmem file failed\n");
+		return;
+	}
+	for (i = 0; i < WB_PAGES; i++)
+		wb_fill_page(p + (i << 12), i);
+	rc = syscall6(SYS_madvise, (long)p, (long)(WB_PAGES << 12),
+		      MADV_PAGEOUT, 0, 0, 0);
+	wb_num("shmem madvise rc", wb_err(rc));
+	write_all("\n");
+	sleep_secs(2);
+	wb_trigger(WB_PAGES);
+	sleep_secs(2);
+	wb_print_stats("shmem-stats");
+	mismatches = wb_verify_pages(p);
+	wb_print_stats("after-shmem-readback");
+	rc = syscall6(SYS_ftruncate, fd, 0, 0, 0, 0, 0);
+	wb_num("truncate rc", wb_err(rc));
+	write_all("\n");
+	sleep_secs(1);
+	wb_print_stats("after-truncate");
+	rc = syscall6(SYS_swapoff, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("truncate swapoff rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-truncate-swapoff");
+	wb_num("swapoff used", wb_meminfo("SwapUsed:"));
+	write_all("\n");
+	if (mismatches)
+		write_all("QEMU-BOOT: WB: note: the shmem readback damaged pages\n");
+	write_all("QEMU-BOOT: WB: DONE\n");
+}
+#endif
+
+#ifdef WB_SCENARIO_MIXED
+/*
+ * A small device (fewer swap pages than the pass needs) behind a blkdebug
+ * rule that rejects writes to a leading sector range: part of the pass
+ * settles, part reverts on I/O error, and part never gets a swap page at
+ * all.  settled + reverted + skipped must add up to the request, and
+ * settled + reverted must equal the members a pass actually claimed.
+ */
+static void wb_scenario_mixed(unsigned long pages)
+{
+	char *p;
+	unsigned long i, mismatches = 0, pswpout_before, pswpout_after;
+	long rc;
+
+	rc = syscall6(SYS_swapon, (long)WB_ROOT_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapon rc", wb_err(rc));
+	write_all("\n");
+	if (rc < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, swapon rejected the device\n");
+		return;
+	}
+	wb_num("device pages", pages);
+	write_all("\n");
+	wb_print_stats("before");
+	p = wb_make_swapped_pages();
+	if (!p)
+		return;
+	sleep_secs(2);
+	pswpout_before = wb_vmstat("pswpout");
+	write_all("QEMU-BOOT: WB: pretrigger pswpout ");
+	write_num(pswpout_before);
+	write_all(" pswpin ");
+	write_num(wb_vmstat("pswpin"));
+	write_all(" swaptotal ");
+	write_num(wb_meminfo("SwapTotal:"));
+	write_all(" swapused ");
+	write_num(wb_meminfo("SwapUsed:"));
+	write_all("\n");
+	rc = wb_trigger(WB_PAGES);
+	wb_num("trigger rc", wb_err(rc));
+	write_all("\n");
+	sleep_secs(2);
+	pswpout_after = wb_vmstat("pswpout");
+	wb_print_stats("stats");
+	mismatches = wb_verify_pages(p);
+	wb_print_stats("after");
+	write_all("QEMU-BOOT: WB: vmstat pswpout ");
+	write_num(pswpout_before);
+	write_all(" -> ");
+	write_num(pswpout_after);
+	write_all("\n");
+	rc = syscall6(SYS_swapoff, (long)WB_ROOT_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapoff rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-swapoff");
+	wb_num("swapoff used", wb_meminfo("SwapUsed:"));
+	write_all("\n");
+	write_all("QEMU-BOOT: WB: DONE\n");
+}
+#endif
+
+#ifdef WB_SCENARIO_ISOLATE
+/*
+ * Two swap devices: an ordinary one activated first (better priority) and
+ * the writeback target activated second.  Ordinary swapping must not touch
+ * the target, and retargeting at runtime must not break entries that are
+ * already on the old device - a SWAPPED entry carries its own device type.
+ */
+static void wb_scenario_isolate(void)
+{
+	char *p;
+	unsigned long i, mismatches = 0;
+	long rc;
+
+	if (wb_prepare_brd(WB_RAM1_DEV, "/sys/block/ram1/size", WB_RAM1_MINOR))
+		return;
+	if (wb_prepare_brd(WB_RAM_DEV, "/sys/block/ram0/size", WB_RAM_MINOR))
+		return;
+	rc = syscall6(SYS_swapon, (long)WB_RAM1_DEV, 0, 0, 0, 0, 0);
+	wb_num("ordinary swapon rc", wb_err(rc));
+	write_all("\n");
+	rc = syscall6(SYS_swapon, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("target swapon rc", wb_err(rc));
+	write_all("\n");
+	/* ram1 took type 0, ram0 took type 1. */
+	rc = wb_store_type("1");
+	wb_num("type store rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("before");
+	p = wb_make_swapped_pages();
+	if (!p)
+		return;
+	sleep_secs(2);
+	write_all("QEMU-BOOT: WB: pretrigger pswpout ");
+	write_num(wb_vmstat("pswpout"));
+	write_all(" pswpin ");
+	write_num(wb_vmstat("pswpin"));
+	write_all(" swaptotal ");
+	write_num(wb_meminfo("SwapTotal:"));
+	write_all(" swapused ");
+	write_num(wb_meminfo("SwapUsed:"));
+	write_all("\n");
+	rc = wb_trigger(WB_PAGES);
+	wb_num("trigger rc", wb_err(rc));
+	write_all("\n");
+	sleep_secs(2);
+	wb_print_stats("stats");
+	/* The ordinary device must not hold a single memcomp entry: swapoff
+	 * it and require that the walk had nothing to do. */
+	rc = syscall6(SYS_swapoff, (long)WB_RAM1_DEV, 0, 0, 0, 0, 0);
+	wb_num("ordinary swapoff rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-ordinary-swapoff");
+	/* Turn the write side off: the entries already on ram0 keep working. */
+	rc = wb_store_type("none");
+	wb_num("disable rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-disable");
+	mismatches = wb_verify_pages(p);
+	wb_print_stats("after-verify");
+	rc = wb_store_type("1");
+	wb_num("reenable rc", wb_err(rc));
+	write_all("\n");
+	wb_trigger(WB_PAGES);
+	sleep_secs(1);
+	wb_print_stats("after-reenable");
+	rc = syscall6(SYS_swapoff, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapoff rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-swapoff");
+	wb_num("swapoff used", wb_meminfo("SwapUsed:"));
+	write_all("\n");
+	if (mismatches)
+		write_all("QEMU-BOOT: WB: note: the retarget damaged pages\n");
+	write_all("QEMU-BOOT: WB: DONE\n");
+}
+#endif
+
 static void writeback_test(void)
 {
 	unsigned long pages;
@@ -1018,7 +1559,8 @@ static void writeback_test(void)
 
 	wb_setup_devtmpfs();
 
-#if defined(WB_SCENARIO_FAIL) || defined(WB_SCENARIO_SWAPFILE)
+#if defined(WB_SCENARIO_FAIL) || defined(WB_SCENARIO_SWAPFILE) || \
+	defined(WB_SCENARIO_MIXED)
 	/* virtio-blk: devtmpfs created /dev/vda for us as soon as the driver
 	 * probed it.  The scenarios that need it select CONFIG_VIRTIO_BLK=y
 	 * through config/vendor-memcomp-qemu-wb.config. */
@@ -1037,15 +1579,31 @@ static void writeback_test(void)
 	 * still activates - which is exactly the state in which a writeback
 	 * pass has to give up without losing the payloads. */
 	wb_flow("fail", WB_ROOT_DEV, pages, 0, "vda", "/sys/block/vda/stat");
+#elif defined(WB_SCENARIO_MIXED)
+	wb_scenario_mixed(pages);
 #else
 	if (wb_make_swapfile())
 		return;
 	wb_flow("swapfile", WB_SWAPFILE, WB_SWAPFILE_BYTES >> 12, 0, "vda",
 		"/sys/block/vda/stat");
 #endif
+#elif defined(WB_SCENARIO_ISOLATE)
+	/* Two brd devices, both activated by /init: nothing else may have
+	 * taken a swap type before them. */
+	wb_scenario_isolate();
 #else
 	/* The brd scenarios: CONFIG_BLK_DEV_RAM=y is in the vendor defconfig,
 	 * and the cmdline gives it its geometry, so no driver work is needed. */
+#ifdef WB_SCENARIO_RELEASE
+	wb_scenario_release();
+	return;
+#elif defined(WB_SCENARIO_RACE)
+	wb_scenario_race();
+	return;
+#elif defined(WB_SCENARIO_LEAK)
+	wb_scenario_leak();
+	return;
+#endif
 	wb_mknod(WB_RAM_DEV, WB_RAM_MAJOR, WB_RAM_MINOR);
 	pages = wb_number_file("/sys/block/ram0/size") >> 3;
 	wb_num("ram0 sectors", pages << 3);
@@ -1078,6 +1636,7 @@ static void writeback_test(void)
 #endif
 #endif
 }
+
 #endif
 
 void _start(void)
@@ -1178,6 +1737,11 @@ if [ "${QEMU_WRITEBACK}" = "true" ]; then
 	fail) CFLAGS+=(-DWB_SCENARIO_FAIL) ;;
 	swapoff) CFLAGS+=(-DWB_SCENARIO_SWAPOFF) ;;
 	swapfile) CFLAGS+=(-DWB_SCENARIO_SWAPFILE) ;;
+	release) CFLAGS+=(-DWB_SCENARIO_RELEASE) ;;
+	race) CFLAGS+=(-DWB_SCENARIO_RACE) ;;
+	leak) CFLAGS+=(-DWB_SCENARIO_LEAK) ;;
+	mixed) CFLAGS+=(-DWB_SCENARIO_MIXED) ;;
+	isolate) CFLAGS+=(-DWB_SCENARIO_ISOLATE) ;;
 	*) CFLAGS+=(-DWB_SCENARIO_BASIC) ;;
 	esac
 fi
@@ -1220,11 +1784,22 @@ basic | swapoff)
 	# and this /init activates nothing else, so ram0 is type 0.
 	APPEND="${APPEND} memcomp.wb_type=0 brd.rd_nr=1 brd.rd_size=$((QEMU_WB_MB * 1024))"
 	;;
-fail | swapfile)
+	fail | swapfile | mixed)
 	# virtio-blk is the only swap device here and /init activates it
 	# first, so its type is 0 as well.  No brd: these scenarios need a
 	# real request path (blkdebug injection / ext4 extents).
 	APPEND="${APPEND} memcomp.wb_type=0"
+	;;
+	release | race | leak)
+	# brd again, with the type pinned in advance: these scenarios prove
+	# what happens to entries that are already on the device.
+	APPEND="${APPEND} memcomp.wb_type=0 brd.rd_nr=1 brd.rd_size=$((QEMU_WB_MB * 1024))"
+	;;
+	isolate)
+	# Two ram disks; /init activates the ordinary one first (lower
+	# type) and stores memcomp.wb_type through sysfs afterwards, so the
+	# cmdline must not enable writeback on its own.
+	APPEND="${APPEND} brd.rd_nr=2 brd.rd_size=$((QEMU_WB_MB * 1024))"
 	;;
 '')
 	# control: deliberately no memcomp.wb_type=, so the writeback entry
@@ -1265,6 +1840,36 @@ PY
 		-blockdev "driver=blkdebug,node-name=wbfail,image=wbfile,config=${BUILD}/blkdebug.conf"
 		-blockdev "driver=raw,node-name=wbraw,file=wbfail"
 		-device "virtio-blk-pci,drive=wbraw"
+	)
+	;;
+	mixed)
+	# One MiB of swap behind a blkdebug rule that rejects writes to
+	# sectors 0-127: the pass runs out of swap pages and out of I/O at
+	# the same time, so it has to mix settled, reverted and skipped.
+	WB_RAW_IMG="${BUILD}/wb-mixed.img"
+	rm -f "${WB_RAW_IMG}"
+python3 - "${WB_RAW_IMG}" <<'PY'
+import struct
+import sys
+
+path = sys.argv[1]
+mib = 1
+pages = (mib << 20) >> 12
+header = bytearray(4096)
+struct.pack_into("<I", header, 1024, 1)
+struct.pack_into("<I", header, 1028, pages - 1)
+header[4086:4096] = b"SWAPSPACE2"
+with open(path, "wb") as fh:
+    fh.truncate(mib << 20)
+    fh.seek(0)
+    fh.write(header)
+PY
+	printf '[inject-error]\nevent = "write_aio"\nerrno = "5"\nsector = "0-127"\n' >"${BUILD}/blkdebug.conf"
+	WB_DEVICE_ARGS=(
+		-blockdev "driver=file,node-name=wbfile,filename=${WB_RAW_IMG}"
+		-blockdev "driver=blkdebug,node-name=wbmix,image=wbfile,config=${BUILD}/blkdebug.conf"
+		-blockdev "driver=raw,node-name=wbmixraw,file=wbmix"
+		-device "virtio-blk-pci,drive=wbmixraw"
 	)
 	;;
 swapfile)
@@ -1395,6 +2000,15 @@ WB_VERIFY_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: verified pages' "${LOG}" || true)"
 WB_VMSTAT_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: vmstat' "${LOG}" || true)"
 WB_DEVICE_LINE="$(grep -m1 -E 'QEMU-BOOT: WB: (ram0|vda) stat' "${LOG}" || true)"
 WB_SECTORS_LINE="$(grep -m1 -E 'QEMU-BOOT: WB: (ram0|vda) sectors' "${LOG}" || true)"
+WB_ORDINARY_SWAPOFF_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: ordinary swapoff rc' "${LOG}" || true)"
+WB_AFTER_ORDINARY_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: after-ordinary-swapoff ' "${LOG}" || true)"
+WB_TRUNCATE_SWAPOFF_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: truncate swapoff rc' "${LOG}" || true)"
+WB_AFTER_TRUNCATE_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: after-truncate-swapoff ' "${LOG}" || true)"
+WB_TYPE_STORE_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: type store rc' "${LOG}" || true)"
+WB_DISABLE_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: disable rc' "${LOG}" || true)"
+WB_REENABLE_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: reenable rc' "${LOG}" || true)"
+WB_RELEASED_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: released members' "${LOG}" || true)"
+WB_CHILD_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: child exit status' "${LOG}" || true)"
 WB_DONE=false
 grep -q 'QEMU-BOOT: WB: DONE' "${LOG}" && WB_DONE=true
 wb_field() {
@@ -1425,6 +2039,17 @@ WB_READ_IO="$(wb_field "${WB_AFTER_LINE}" read_io || true)"
 WB_READ_CACHED="$(wb_field "${WB_AFTER_LINE}" read_cached || true)"
 WB_WRITE_ERRORS="$(wb_field "${WB_STATS_LINE}" write_errors || true)"
 WB_MISMATCHES="$(wb_field "${WB_VERIFY_LINE}" mismatches || true)"
+WB_SKIPPED="$(wb_field "${WB_STATS_LINE}" skipped || true)"
+WB_STAGED="$(wb_field "${WB_STATS_LINE}" staged || true)"
+WB_RELEASED="$(wb_field "${WB_RELEASED_LINE}" members || true)"
+WB_CHILD_EXIT="$(wb_field "${WB_CHILD_LINE}" status || true)"
+WB_ORDINARY_SWAPOFF_RC="$(wb_field "${WB_ORDINARY_SWAPOFF_LINE}" rc || true)"
+WB_ORDINARY_ENTRIES="$(wb_field "${WB_AFTER_ORDINARY_LINE}" swapoff_entries || true)"
+WB_TRUNCATE_SWAPOFF_RC="$(wb_field "${WB_TRUNCATE_SWAPOFF_LINE}" rc || true)"
+WB_TRUNCATE_ENTRIES="$(wb_field "${WB_AFTER_TRUNCATE_LINE}" swapoff_entries || true)"
+WB_TYPE_STORE_RC="$(wb_field "${WB_TYPE_STORE_LINE}" rc || true)"
+WB_DISABLE_RC="$(wb_field "${WB_DISABLE_LINE}" rc || true)"
+WB_REENABLE_RC="$(wb_field "${WB_REENABLE_LINE}" rc || true)"
 # How far the block layer's own swap-out counter moved across the forced
 # pass: the only legitimately non-zero delta in these scenarios.
 WB_PSWPOUT_DELTA="$(printf '%s\n' "${WB_VMSTAT_LINE}" | awk '{
@@ -1517,6 +2142,82 @@ if [ "${QEMU_WRITEBACK}" = "true" ]; then
 				WB_VERDICT="no-swap-io"
 			elif [ "${WB_READBACK}" = "0" ]; then
 				WB_VERDICT="no-readback"
+			else
+				WB_VERDICT="pass"
+			fi
+			;;
+		release)
+			# Freeing half of every packed page must not disturb the
+			# other half, and the freed slots must really go away.
+			if [ "${WB_RELEASED:-0}" != "2048" ]; then
+				WB_VERDICT="release-short"
+			elif [ "${WB_SWAPOFF_RC:-x}" != "0" ]; then
+				WB_VERDICT="release-swapoff-failed"
+			elif [ "${WB_SWAPOFF_ENTRIES:-0}" != "2048" ]; then
+				WB_VERDICT="release-walk-mismatch"
+			else
+				WB_VERDICT="pass"
+			fi
+			;;
+		race)
+			# Draining under concurrent faults: the pages must all be
+			# there afterwards, and the pass must have read them back.
+			if [ "${WB_SETTLED:-0}" = "0" ]; then
+				WB_VERDICT="race-no-writeback"
+			elif [ "${WB_READBACK}" = "0" ]; then
+				WB_VERDICT="race-no-readback"
+			else
+				WB_VERDICT="pass"
+			fi
+			;;
+		leak)
+			# A leaked slot reference shows up as -EBUSY here, and a
+			# walk that finds entries means something stayed dangling.
+			if [ "${WB_CHILD_EXIT:-x}" != "0" ]; then
+				WB_VERDICT="leak-child-failed"
+			elif [ "${WB_SWAPOFF_RC:-x}" != "0" ]; then
+				WB_VERDICT="leak-swapoff-failed"
+			elif [ "${WB_SWAPOFF_ENTRIES:-1}" != "0" ]; then
+				WB_VERDICT="leak-walk-nonzero"
+			elif [ "${WB_TRUNCATE_SWAPOFF_RC:-x}" != "0" ]; then
+				WB_VERDICT="leak-truncate-swapoff-failed"
+			elif [ "${WB_TRUNCATE_ENTRIES:-1}" != "${WB_SWAPOFF_ENTRIES:-0}" ]; then
+				WB_VERDICT="leak-truncate-walk-nonzero"
+			else
+				WB_VERDICT="pass"
+			fi
+			;;
+		mixed)
+			# Every slot the pass asked for is settled, reverted or
+			# skipped, exactly once, and the claimed ones add up too.
+			if [ "${WB_SETTLED:-0}" = "0" ] || [ "${WB_REVERTED:-0}" = "0" ] ||
+				[ "${WB_SKIPPED:-0}" = "0" ]; then
+				WB_VERDICT="mixed-incomplete"
+			elif [ "$(( ${WB_SETTLED:-0} + ${WB_REVERTED:-0} + ${WB_SKIPPED:-0} ))" != "4096" ]; then
+				WB_VERDICT="mixed-unbalanced"
+			elif [ "$(( ${WB_SETTLED:-0} + ${WB_REVERTED:-0} ))" != "${WB_STAGED:-0}" ]; then
+				WB_VERDICT="mixed-staged-mismatch"
+			elif [ "${WB_WRITE_ERRORS:-0}" = "0" ]; then
+				WB_VERDICT="mixed-no-error"
+			else
+				WB_VERDICT="pass"
+			fi
+			;;
+		isolate)
+			# The ordinary device must be untouched (swapoff walks
+			# nothing), and retargeting at runtime must not strand the
+			# entries that already carry the old device's type.
+			if [ "${WB_TYPE_STORE_RC:-x}" != "0" ]; then
+				WB_VERDICT="isolate-retarget-failed"
+			elif [ "${WB_SETTLED:-0}" = "0" ]; then
+				WB_VERDICT="isolate-no-writeback"
+			elif [ "${WB_ORDINARY_SWAPOFF_RC:-x}" != "0" ] ||
+				[ "${WB_ORDINARY_ENTRIES:-1}" != "0" ]; then
+				WB_VERDICT="isolate-ordinary-used"
+			elif [ "${WB_DISABLE_RC:-x}" != "0" ]; then
+				WB_VERDICT="isolate-disable-failed"
+			elif [ "${WB_REENABLE_RC:-x}" != "0" ]; then
+				WB_VERDICT="isolate-reenable-failed"
 			else
 				WB_VERDICT="pass"
 			fi

@@ -45,7 +45,7 @@ means memory pressure never reaches the swap device.
  
  /*
   * A single zsmalloc pool minimizes partially-filled zspages and thus
-@@ -449,13 +458,85 @@
+@@ -449,13 +458,87 @@
  static atomic64_t memcomp_user_payload_releases_age[MEMCOMP_AGE_BUCKETS];
  
  /*
@@ -98,6 +98,8 @@ means memory pressure never reaches the swap device.
 +/* Entries a pass looked at and left alone, or had to put back. */
 +static atomic64_t memcomp_writeback_skipped = ATOMIC64_INIT(0);
 +static atomic64_t memcomp_writeback_reverted = ATOMIC64_INIT(0);
++/* Members a pass really claimed: settled + reverted must add up to it. */
++static atomic64_t memcomp_writeback_staged = ATOMIC64_INIT(0);
 +/*
 + * Swapoff accounting stays always-on rather than under
 + * CONFIG_MEMCOMP_DEBUG_STATS: the swapoff property test reads it, and that
@@ -134,7 +136,7 @@ means memory pressure never reaches the swap device.
  #ifdef CONFIG_MEMCOMP_DEBUG_STATS
  /* Keep debug-only selection diagnostics off a globally contended cacheline. */
  enum memcomp_placement_stat {
-@@ -554,6 +635,11 @@
+@@ -554,6 +637,11 @@
  static atomic64_t memcomp_swapoff_entries = ATOMIC64_INIT(0);
  static atomic64_t memcomp_swapoff_read_io = ATOMIC64_INIT(0);
  static atomic64_t memcomp_swapoff_fail = ATOMIC64_INIT(0);
@@ -146,7 +148,7 @@ means memory pressure never reaches the swap device.
  #endif
  
  /*
-@@ -811,13 +897,142 @@
+@@ -811,13 +899,142 @@
  }
  
  /* References on the slot, of entries and in-flight faults; racy by nature. */
@@ -296,7 +298,7 @@ means memory pressure never reaches the swap device.
  
  #else /* !CONFIG_SWAP */
  
-@@ -863,6 +1078,9 @@
+@@ -863,6 +1080,9 @@
  #include "memcomp/query.h"
  #include "memcomp/scan.h"
  #include "memcomp/payload.h"
@@ -306,7 +308,7 @@ means memory pressure never reaches the swap device.
  
  /* Caller holds the token lock. */
  
-@@ -2447,6 +2665,112 @@
+@@ -2447,6 +2667,112 @@
  	return !r->ret || r->ret == -E2BIG || r->ret == -ENOSPC ? r : NULL;
  }
  
@@ -419,7 +421,7 @@ means memory pressure never reaches the swap device.
  #include "memcomp/anon_store.h"
  
  /*
-@@ -2459,6 +2783,138 @@
+@@ -2459,6 +2785,152 @@
   * Core load - decompress one page from @entry into @dst.  Sleeps on the
   * token lock and possibly swap IO; never called under the PTE lock.
   */
@@ -518,7 +520,7 @@ means memory pressure never reaches the swap device.
 +{
 +	unsigned long freed = 0, scanned = 0;
 +	unsigned int noreclaim_flags, nofs_flags, nid;
-+	u64 before, after;
++	u64 before, after, staged_before, staged;
 +	int write_ret = 0;
 +	bool attempted = false;
 +
@@ -528,6 +530,7 @@ means memory pressure never reaches the swap device.
 +	before = zs_get_total_pages(memcomp_pools[0]);
 +	nofs_flags = memalloc_nofs_save();
 +	noreclaim_flags = memalloc_noreclaim_save();
++	staged_before = atomic64_read(&memcomp_writeback_staged);
 +	mutex_lock(&memcomp_writeback_lock);
 +	for_each_node_state(nid, N_MEMORY) {
 +		struct memcomp_lru *fifo = &memcomp_lrus[nid];
@@ -550,15 +553,28 @@ means memory pressure never reaches the swap device.
 +
 +	if (written)
 +		*written = freed;
++	/*
++	 * Count what the pass refused or never reached as skipped, so that
++	 * settled + reverted + skipped covers the whole request.  This is
++	 * exact when the request is the number of cold entries, which is how
++	 * the property tests drive it: a target that runs out of swap pages
++	 * stops the loop early and the remainder shows up here.
++	 */
 +	if (!attempted)
 +		atomic64_inc(&memcomp_writeback_skipped);
++	else {
++		staged = atomic64_read(&memcomp_writeback_staged) - staged_before;
++		if (limit > staged)
++			atomic64_add(limit - staged,
++				     &memcomp_writeback_skipped);
++	}
 +	return write_ret;
 +}
 +
  #include "memcomp/load.h"
  #include "memcomp/consumers.h"
  
-@@ -4101,27 +4557,81 @@
+@@ -4101,27 +4573,126 @@
  static struct kobj_attribute user_events_attr = __ATTR_RO(user_events);
  
  /*
@@ -608,6 +624,8 @@ means memory pressure never reaches the swap device.
 +			     (u64)atomic64_read(&memcomp_writeback_skipped));
 +	len += sysfs_emit_at(buf, len, "reverted %llu\n",
 +			     (u64)atomic64_read(&memcomp_writeback_reverted));
++	len += sysfs_emit_at(buf, len, "staged %llu\n",
++			     (u64)atomic64_read(&memcomp_writeback_staged));
 +	len += sysfs_emit_at(buf, len, "write_errors %llu\n",
 +			     (u64)atomic64_read(
 +				     &memcomp_writeback_write_errors));
@@ -653,10 +671,61 @@ means memory pressure never reaches the swap device.
 +	return count;
 +}
 +
++static ssize_t wb_type_show(struct kobject *kobj,
++			    struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", memcomp_writeback_type ==
++			  MEMCOMP_WB_TYPE_NONE ? -1 :
++			  (int)memcomp_writeback_type);
++}
++
++/*
++ * Retargeting only affects members claimed from now on: a SWAPPED entry
++ * carries its device type in the slot word, so the read path never consults
++ * this, and tokens written to the old device keep working.  Refuse a type
++ * that is not an active writable swap device, and accept "none" to switch
++ * the write side off again.
++ */
++static ssize_t wb_type_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct swap_info_struct *si;
++	unsigned int type;
++	int ret;
++
++	if (sysfs_streq(buf, "none")) {
++		WRITE_ONCE(memcomp_writeback_type, MEMCOMP_WB_TYPE_NONE);
++		return count;
++	}
++	ret = kstrtouint(buf, 10, &type);
++	if (ret)
++		return ret;
++	if (type >= MAX_SWAPFILES)
++		return -EINVAL;
++	si = get_swap_device(swp_entry(type, 1));
++	if (!si)
++		return -ENODEV;
++	ret = (si->flags & SWP_WRITEOK) ? (int)count : -ENODEV;
++	put_swap_device(si);
++	if (ret < 0)
++		return ret;
++	WRITE_ONCE(memcomp_writeback_type, type);
++	return count;
++}
++
++static struct kobj_attribute wb_type_attr = __ATTR_RW(wb_type);
 +static struct kobj_attribute writeback_attr = __ATTR_RW(writeback);
  static struct kobj_attribute stat_attr = __ATTR_RO(stat);
  static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);
  #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+@@ -4141,6 +4712,7 @@
+ 	&compressor_attr.attr,
+ 	&user_events_attr.attr,
+ 	&writeback_attr.attr,
++	&wb_type_attr.attr,
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ 	&placement_events_attr.attr,
+ 	&events_attr.attr,
 --- a/mm/memcomp/load.h
 +++ b/mm/memcomp/load.h
 @@ -40,6 +40,40 @@
@@ -957,7 +1026,7 @@ means memory pressure never reaches the swap device.
 +#endif /* _MM_MEMCOMP_WRITEBACK_H */
 --- /dev/null
 +++ b/mm/memcomp/writeback_batch.h
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,394 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _MM_MEMCOMP_WRITEBACK_BATCH_H
 +#define _MM_MEMCOMP_WRITEBACK_BATCH_H
@@ -1075,6 +1144,7 @@ means memory pressure never reaches the swap device.
 +	/* Claim already validated this encoding in its effective view. */
 +	mc16_length_decode(snapshot.length, &length);
 +	refcount_inc(&ref->slot->refs);
++	atomic64_inc(&memcomp_writeback_staged);
 +	*staged = (struct mc16_writeback_member) {
 +		.ref = *ref, .snapshot = snapshot, .length = length,
 +	};

@@ -99,7 +99,7 @@ on:
         type: boolean
         default: false
       qemu_wb_scenario:
-        description: "use_qemu_writeback only: basic = brd device + forced pass + readback; control = same boot without memcomp.wb_type= (the writeback entry point must stay inert, every counter zero); fail = virtio-blk with blkdebug rejecting every write (the batch must revert, not settle); swapoff = switch the device off while entries still encode it (the walk must move them back); swapfile = the same pass on an ext4 swapfile, through swap_page_sector()/offset_to_swap_extent()"
+        description: "use_qemu_writeback only: basic = brd device + forced pass + readback; control = same boot without memcomp.wb_type= (the writeback entry point must stay inert, every counter zero); fail = virtio-blk with blkdebug rejecting every write (the batch must revert, not settle); swapoff = switch the device off while entries still encode it (the walk must move them back); swapfile = the same pass on an ext4 swapfile, through swap_page_sector()/offset_to_swap_extent(); release = free half of every packed page while the rest stays on the device; race = drain from a thread while the same mm faults the pages back in; leak = process exit and shmem truncate with entries on the device (swapoff is the oracle); mixed = target too small plus I/O errors, settled + reverted + skipped must add up; isolate = two devices, only the target is written and runtime retargeting keeps old entries readable"
         type: choice
         options:
           - basic
@@ -107,6 +107,11 @@ on:
           - fail
           - swapoff
           - swapfile
+          - release
+          - race
+          - leak
+          - mixed
+          - isolate
         default: basic
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
@@ -242,7 +247,7 @@ jobs:
           # The fail/swapfile writeback scenarios need a real request path
           # (blkdebug injection, ext4 extents) and virtio-blk is a module in
           # the vendor defconfig, so those two runs build it in.
-          QEMU_WB_DEVICES: ${{ (inputs.use_qemu_writeback && inputs.qemu_wb_scenario != 'basic' && inputs.qemu_wb_scenario != 'control' && inputs.qemu_wb_scenario != 'swapoff') && 'true' || 'false' }}
+          QEMU_WB_DEVICES: ${{ (inputs.use_qemu_writeback && (inputs.qemu_wb_scenario == 'fail' || inputs.qemu_wb_scenario == 'swapfile' || inputs.qemu_wb_scenario == 'mixed')) && 'true' || 'false' }}
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
