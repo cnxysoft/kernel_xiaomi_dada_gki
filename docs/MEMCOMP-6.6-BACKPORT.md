@@ -17,6 +17,11 @@
 | 建议继续投入吗？ | **建议继续，但只投"到能出可比数据"为止（约 8～11 人日）**，先拿到真机 A/B，再决定要不要投功能补齐（再 10～15 人日）。理由见 §10、§11 |
 | 能不能直接替代现在的 zram+lz4kd？ | **短期不能**。zram 有 writeback 这条"压缩页写回闪存"的退路，memcomp 没有：内存极端紧张时它只能 OOM。这是架构差异，不是调参能补的 **【源码已核实 + 推断】** |
 
+**【2026-12-10 更新】** 上面「没有真实回写」这条已经不成立：`feat/memcomp-wb` 分支
+把上游 0007 的回写按 6.6 形态移植完成（补丁 0008），并在 QEMU 里拿到端到端证据
+（4096 页 ↔ 264 个 swap 页写入 brd、读回 0 字节损坏，见 §13.4）。但**自动触发**
+（内存压力驱动）仍未移植，且没有真机数据，所以"短期不能替代 zram"的结论不变。
+
 一句话版本：**API 不是问题，功能和验证才是。** 6.12 的补丁在 6.6.144 上"接口级"是通的，
 但 6.6 这一版是"精简移植"——少了 6.12 的 swapoff/workingset/writeback/defrag 四块，
 等于少了一层退化保护。要不要上车，取决于我们是否接受"没有 swap 设备、也没有回写"的前提。
@@ -91,13 +96,19 @@ memcomp 的思路和 zram 不同，值得评估的地方在于：
 | zsmalloc 直接写入（跨页对象免 map） | ✅ | ✅（r95 `zs_obj_write()`） | ❌ 仍用 `zs_map_object()` |
 | swapoff 安全路径 | ✅（`swapoff.h`/`swapoff_walk.h`） | ✅ | ❌ 无 `swapoff.h` |
 | workingset 老化 | ✅（`workingset_load/store.h`） | ✅ | ❌ |
-| 真实回写 | ✅（`writeback*.h`） | ✅ | ❌（`mm/memcomp.c` 里有 `memcomp_writeback_*` 残骸，但未接线） |
+| 真实回写 | ✅（`writeback*.h`） | ✅ | **✅ 冷页回写/读回/swapoff（本分支 0008，S1；无自动压力触发）**，见 §13 |
 | zsmalloc 碎片整理/回收 | ✅（`defrag.h`/`drain.h`） | ✅ | ❌ |
 | KUnit / selftests | ✅ 完整 | ✅（44 pass / 2 skip） | 只有 `mm/memcomp/tests/{format,zero}_test.c` |
 
 **【源码已核实】**：overlay 只有 27 个头文件（缺 `defrag/drain/swapoff/swapoff_walk/
 workingset_load/workingset_store/writeback/writeback_batch`），`mm/memcomp.c` 4061 行里
 `memcomp_writeback_zs_reclaimed`、`memcomp_writeback_lock` 仍是未使用的残留符号。
+
+**【2026-12-10 更新】**：本分支 `feat/memcomp-wb` 已把 `writeback.h`、`writeback_batch.h`、
+`drain.h`、`swapoff.h`、`swapoff_walk.h` 五个头文件按 6.6 形态移植进来（补丁 0008），
+overlay 的头文件数变成 32，`MC16_SWAPPED` 状态第一次有真正的生产者与消费者。
+仍未移植的是 `defrag.h`、`workingset_*.h` 以及 6.12 的 feedback/gate/budget 控制器
+与 kswapd 侧高压判定（详见 §13.5）。
 
 **这意味着**：overlay 是"能跑通 happy path 的精简版"，不是 6.12 的等价移植。
 它的价值是**证明 6.6 的接口够用**，而不是"拿来就能当产品"。
@@ -377,6 +388,10 @@ memcomp 需要 swap 子系统的**记账与 entry 编码基础设施**（`swp_en
 | R9 | 上游无真机数据 | 所有 6.6 结论都只是 QEMU | 必然 | 一切以我们自己的真机 A/B 为准；阶段 C 前不写"性能收益"结论 |
 | R10 | 测量方法 | 阶段零的"p99 4.8×"无法复核，容易误导决策 | 高 | 阶段 C 先固定测量口径（见 §9.3），再做结论 |
 | R11 | SUSFS + memcomp + memfd-ashmem 三方同文件 | 合并顺序错就冲突 | 低 | 固定顺序 20→35→40；补丁上下文已按"厂商 6.6.144 + SUSFS"生成 |
+| R12 | **回写只有显式触发**（`memcomp.wb_type=` + 写 sysfs），没有 vmscan/kswapd 高压判定与 feedback 控制器 | 内存压力上来时不会自动把冷页挪到 swap 设备，R1 的 OOM 风险只被**收窄**而未消除；与 zram writeback 的自动行为不同 | 必然（S1 范围内） | 上层可按需触发（sysfs N）；S2 与控制器一起接 vmscan 判定；文档不承诺"自动救急" |
+| R13 | **swapfile 生命周期**：`/data` swapfile 由 `extm_file` 创建/重建，f2fs 必须 `creat → F2FS_IOC_SET_PIN_FILE → fallocate`（先 fallocate 会 EFBIG），未 pin 时 swapon 触发 `f2fs_migrate_blocks`（452ms/168 extent） | 重建 swapfile 时若未先 `swapoff`，旧 slot 里的 SWAPPED 条目会指向已释放的 swap 设备（读回 -EIO） | 中 | 组件层必须"先 swapoff 再重建"；真机脚本骨架已写进 `docs/MEMCOMP-WRITEBACK-PLAN.md` §1.1 |
+| R14 | **写失败路径未做错误注入**：`revert` 回 STORED 的代码只有审阅，`blkdebug`/dm-error 用例未跑 | I/O 出错时是否真的保住数据（不丢页、不 panic）未验证 | 中 | S2 测试②（`docs/MEMCOMP-WRITEBACK-PLAN.md` §3.3②） |
+| R15 | **packed 邻居页长期驻留 swap cache**：`keep_cached` 在 slot 仍有 >2 个引用时把页留在 swap cache | 回写后内存里仍保有这些页，`pool_bytes_freed` 之外的净收益被部分抵消；长跑可能看到 `NR_SWAPCACHE` 上升 | 中 | 观察 `/proc/meminfo` 的 `SwapCached`；必要时收紧 `keep_cached` 条件或加周期性清理 |
 
 ---
 
@@ -443,6 +458,12 @@ CI 上要做的改动（约 0.5 人日）：`.github/workflows/Build_Kernel.yml`
 按性价比排序：① zstd acomp 包装让 async 真正生效（R5）；② `zs_obj_write()`
 直写（R6）；③ `workingset_*.h` 老化（R3）；④ defrag/drain（R4）；
 ⑤ swapoff 安全路径（R2）；⑥ 真实 writeback（R1，最贵，且需要"往哪写"的产品决策）。
+
+**【2026-12-10 更新】** ⑥ 已完成 S1：上游 0007 的回写按 6.6 形态移植（补丁 0008，
+`memcomp.wb_type=` 定向到独立 swap 设备），QEMU 端到端通过（§13）；⑤ 的 swapoff
+路径也随之接线（`try_to_unuse()` → `memcomp_swapoff()`），但仍缺 QEMU 用例与真机验证。
+⑥ 剩下的部分（feedback/gate/budget 控制器、drain worker、defrag、vmscan 高压判定）
+归入 S2，见 `docs/MEMCOMP-WRITEBACK-PLAN.md` §6。
 
 ---
 
@@ -1090,3 +1111,131 @@ QEMU 能跑到 userspace，`zram0` 由内核自己创建，不再依赖 `system_
   `/sys/kernel/mm/memcomp/stat`（stored/compressed/pool）、`/proc/meminfo` 的
   `SwapTotal`/`AnonPages`、`/sys/block/zram0/comp_algorithm`、`pgsteal_direct`、
   `dmesg | grep -iE 'zram|memcomp'`。
+
+---
+
+## 13. 真实回写：已实现（`feat/memcomp-wb`，2026-12-10）
+
+> 本节是 §9.4 阶段 D ⑥ 的落地记录。上游固定到 `nakixii/memcomp` main @
+> `27b3b92`（6.12.23）的 `patches/v1/v1-0007-mm-memcomp-write-cold-pages-back-to-swap.patch`。
+> 逐函数对表在 `artifacts/recon/memcomp-wb/V1-0007-6.6-DIFF.md`（该目录不入库），
+> 里程碑、验收口径与未移植项在 `docs/MEMCOMP-WRITEBACK-PLAN.md`。
+
+### 13.1 产品形态：写到一个**独立 swap 设备**，不是裸块设备
+
+- 目标设备是**独立 swap 设备**：真机为 `/data` 上的专用 swapfile（由现有组件
+  `extm_file` 创建并 `F2FS_IOC_SET_PIN_FILE` 固定），QEMU 为内建 brd `/dev/ram0`。
+- **不碰 `/dev/block/loop46`**：那是 Android「内存扩展」的 zram backing_dev，
+  与 zram 共享会变成两套压缩存储互相踩盘（这是这次路线切换的直接原因，
+  自研的「压缩页写裸块设备 + 自建块格式」原型已归档到分支
+  `feat/memcomp-wb-bespoke` @ `7673fbe`，本分支不再扩写）。
+- 页表不动：PTE 里始终是 `swp_entry(SWP_MEMCOMP, token)`，`token` 仍是
+  `(cluster_id << 9) | index` 的 u32 句柄。**回写位置只进 `slot->word` 的 SWAPPED
+  编码**（`mc16_swap_encode()`：type = swap 设备类型、offset = swap slot、
+  byte_offset/length = packed 成员），所以 §5.2 那个「token/偏移 26 位不够」的问题
+  在这个形态下不存在 —— 设备位置从来不需要进 PTE。
+
+### 13.2 改了哪些东西
+
+| 文件 | 补丁 | 内容 |
+| --- | --- | --- |
+| `mm/memcomp.c` | 0007 +118/−11、0008 +514/−24 | 观测计数器、`memcomp.wb_type=` 参数、slot 池与定向分配 glue、`memcomp_slot_dup/count/keep_cached`、`drop_swapcache_folio`、`swap_folio_alloc`、`read_swapped_page`、swapoff ops、显式触发 `memcomp_writeback_force()`、sysfs 扩展 |
+| `mm/memcomp/writeback.h` | 0008 新增 132 行 | claim / revert / settle / finish 状态机 |
+| `mm/memcomp/writeback_batch.h` | 0008 新增 392 行 | 成员打包、批量 `__swap_writepage()`、flush、resolve、错误回滚 |
+| `mm/memcomp/drain.h` | 0008 新增 83 行 | `mc16_writeback_drain_queue()`（显式触发复用） |
+| `mm/memcomp/swapoff.h` | 0008 新增 186 行 | SWAPPED 条目读回 → 重压缩 → 提交回 STORED/SAMEFILL |
+| `mm/memcomp/swapoff_walk.h` | 0008 新增 122 行 | token 空间遍历（`mc16_scan_next()`） |
+| `mm/memcomp/load.h` | 0007 +2、0008 +28 | 缺页读回的 `MC16_SWAPPED` 分支 |
+| `mm/memcomp/storage.h` | 0007 +27 | cluster epoch（`reserved[8]` → `jiffies`），供载荷年龄分桶 |
+| `mm/memcomp/access.h` | 0007 +3 | 载荷永久离开池时记年龄直方图 |
+| `mm/swapfile.c` | 0008 +56 | `get_swap_page_type()`（按 type 定向取槽）+ `try_to_unuse()` 里的 `memcomp_swapoff()` |
+| `include/linux/swap.h` | 0008 +8 | `get_swap_page_type()` 声明 + `!CONFIG_SWAP` stub |
+| `include/linux/memcomp.h` | 0008 +8 | `memcomp_swapoff()` 声明 + stub |
+| `scripts/70_qemu_boot.sh` | 本次改 | `QEMU_WRITEBACK` 写回测试（brd + swapon + MADV_PAGEOUT + 显式触发 + 逐页校验 + vmstat 证据）|
+| `.github/workflows/Build_Kernel.yml` | 本次改 | 输入 `use_qemu_writeback`（默认 false）与 `QEMU_WRITEBACK/QEMU_WB_MIB/QEMU_WB_MB` |
+
+两个补丁都是 6.6 厂商树基线（`patches/memcomp/0001..0006` 应用之后）的纯 unified diff，
+`35_apply_memcomp.sh` 按序号自动收集，**改成了逐补丁 check+apply**（系列是累积的，
+0002..0008 都改 0001 才创建的文件，先整体 `--check` 必然失败）。
+
+### 13.3 关键语义
+
+- 状态机：`MC16_STORED → MC16_WRITEBACK →（settle）→ MC16_SWAPPED`；写失败/校验失败
+  走 `mc16_writeback_revert_locked()` 幂等退回 `MC16_STORED`，**payload 与 charge 不动**，
+  所以**写失败不丢数据**。T（token 锁）从 claim 一直持有到 settle：槽不会停在半迁移状态。
+- 打包：一页 swap page 最多 16 个成员（`MEMCOMP_WRITEBACK_PACK_MAX`），成员按压缩字节
+  直接 `memcpy`；单成员压不动（length == PAGE_SIZE）时独占一页并整页解压写入。
+  批量 `SWAP_CLUSTER_MAX` 页；提交前 `folio_set_reclaim()` + `__folio_mark_uptodate()`，
+  flush 时 `swap_write_unplug()` → `folio_wait_writeback()`，**dirty 视为 I/O 失败**
+  （`__end_swap_bio_write()` 失败会 `folio_mark_dirty()`）。
+- 读回：T 下 `mc16_swap_decode()` + `memcomp_slot_dup()`（拿一个 swap slot 引用，
+  防 swapoff/回收在读期间释放 backing）→ **解锁** → `__read_swap_cache_async()`
+  （6.6 传 NULL vma 安全：`get_vma_policy(NULL)` 回落 `get_task_policy(current)`,
+  `mm/mempolicy.c:1770-1791`/`:1996-2013`）+ `swap_readpage(page, false, NULL)` +
+  `folio_lock()` → 解压 → `memcomp_slot_put()`。packed 且 slot 仍有 >2 个引用时把页留在
+  swap cache（`keep_cached`），让一起变冷的邻居复用同一次设备读。
+- 分配隔离：`get_swap_page_type()` 只向 `memcomp.wb_type=` 指定的设备要槽
+  （`scan_swap_map_slots(si, SWAP_HAS_CACHE, n, entries, 0)`），绕过
+  `get_swap_pages()` 的优先级遍历与厂商 bypass hook ——**普通分配路径零改动**，
+  也不依赖 swap prio（toybox `swapon` 拒绝负数，prio 只能靠激活顺序）。
+- 默认零行为变化：不传 `memcomp.wb_type=` 时 `memcomp_writeback_ready()` 为假，
+  回写侧所有入口立即返回，`memcomp_slot_put*()` 保持原来的 `swap_free()`/
+  `free_swap_and_cache()` 语义，计数器全 0。
+
+### 13.4 端到端证据（QEMU，CI run 48386102744，commit `4317a01`）
+
+装置：`-M virt` 4 vCPU / 4 GiB，内建 `brd`（不是 virtio-blk：本 defconfig 的
+`CONFIG_VIRTIO_BLK=m`，QEMU 里没有用户态去 modprobe），cmdline 追加
+`memcomp.wb_type=0 brd.rd_nr=1 brd.rd_size=65536`。`/init` 用裸 syscall：
+写 swap header（version 1 / last_page / `SWAPSPACE2`）→ `swapon("/dev/ram0")` →
+mmap 16 MiB 匿名页填确定性 pattern → `MADV_PAGEOUT` → 写
+`/sys/kernel/mm/memcomp/writeback` = 4096 显式触发 → 逐页读回校验 → 打印
+`/proc/vmstat` 的 `pswpout/pswpin`。
+
+| 观测 | 值 | 读法 |
+| --- | --- | --- |
+| `swapon` | `Adding 65532k swap on /dev/ram0. Priority:-2 extents:1`，rc 0 | 独立 swap 设备可用 |
+| 压实 | `evictions 4096`、`evicted_pages 4096` | 16 MiB 全部落进 memcomp |
+| 回写 | `settled 4096`、`migrated_payload_bytes 102304`、`block_written_bytes 1081344` | 4096 个槽迁出，102 KB 压缩载荷，写在 264 个 swap 页（= 1081344/4096，每页 16 个成员） |
+| 池回收 | `pool_bytes_freed 200704` | zsmalloc 净减 49 页 |
+| 错误 | `write_errors 0 reverted 0 skipped 0 read_errors 0` | 无失败路径 |
+| 读回 | `read_io 264`、`read_cached 3832`（合计 4096） | 264 次真设备读 + 3832 次 swap cache 命中，覆盖全部被回写页 |
+| 数据 | `verified pages 4096 mismatches 0` | **逐字节一致，零损坏、无 panic** |
+| 块层独立证据 | `/proc/vmstat: pswpout 0 → 264, pswpin 0 → 264` | swap 核心自己的记账，与 memcomp 计数互相独立 |
+| 判据 | `writeback test: pass` | 作业为绿 |
+
+备注：`/sys/block/ram0/stat` 恒为 0，不能当证据 —— brd 走 `submit_bh()` 不进分区统计，
+所以证据改用 `/proc/vmstat`。
+
+同一轮 S0 观测也生效：`payload_reads 4096`、`payload_releases 4096`，两者年龄桶
+命中落在第 3 桶（4～8 秒，正是"压实完成 → 读回"的间隔），说明 cluster epoch 代理可用。
+
+### 13.5 仍未移植（显式记录，不静默降级）
+
+- **没有自动触发**：6.12 的 feedback 控制器（`feedback_values/drain_next/budget_values/
+  carry/level_floor`）、gate/per-node scope 节拍、delayed drain worker（200ms）、
+  `mm/vmscan.c` 的高压判定（`memcomp_writeback_high_pressure()`，+85 行）都**未移植**。
+  当前只有 `memcomp.wb_type=` + 写 sysfs 的显式触发，所以 **R1 的 OOM 风险只是收窄、
+  没有消除**；不要对外承诺"低内存自动救急"。
+- **`swapoff` 未跑用例**：`memcomp_swapoff()` 已挂在 `try_to_unuse()`，但没有
+  "仍有存活 token 时 swapoff 目标设备"的 QEMU 用例；swapfile-recon 的实测结论是
+  "内存条目还在时直接 swapoff 会 `-EBUSY`"，正确路径必须先经 `swapoff_walk` 迁回。
+- **写失败注入未做**：`revert` 路径只有代码审阅，`blkdebug`/dm-error 用例见计划 §3.3②。
+- **defrag 未移植**（`defrag.h` 164 行 / `memcomp_pool_compact()`），zsmalloc 碎片仍不可整理。
+- **真机未验证**：`/data` swapfile + f2fs pin + 实际回写/读回都需要真机，**需要用户批准**。
+
+### 13.6 怎么复现
+
+```bash
+# 构建 + QEMU 写回测试（本分支 MEMCOMP_WITH_ZRAM 在 workflow 里硬编码 true，
+# 所以 use_lz4kd 必须为 true）
+gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
+  -f use_memcomp=true -f use_lz4kd=true -f kernel_name=Mi15-Dada-Memcomp \
+  -f use_qemu_boot=true -f qemu_init_mode=idle -f use_qemu_writeback=true
+
+# 本地只跑脚本（需要 Image + qemu-system-aarch64 + aarch64 交叉 gcc）
+QEMU_WRITEBACK=true QEMU_WB_MIB=16 QEMU_WB_MB=64 bash ./scripts/70_qemu_boot.sh
+```
+
+判据：`writeback test: pass`；日志里 `settled > 0`、`mismatches 0`、
+`pswpout` 增长、`read_io + read_cached == settled`。

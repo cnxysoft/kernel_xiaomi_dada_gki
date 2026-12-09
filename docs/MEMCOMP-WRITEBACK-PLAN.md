@@ -1,7 +1,10 @@
 # MEMCOMP 真实回写（writeback）路线与里程碑
 
-状态：S0 已实现（本分支 `feat/memcomp-wb`，补丁 `patches/memcomp/0007-memcomp-writeback-observability.patch`）；
-S1/S2 尚未开始。本文是 S1 及之后工作的计划、验收口径与取舍记录，随实现推进更新。
+状态：**S0 与 S1 已实现并验证**（本分支 `feat/memcomp-wb`，补丁
+`patches/memcomp/0007-memcomp-writeback-observability.patch` 与
+`patches/memcomp/0008-memcomp-writeback-swap-entries.patch`）；S2（错误注入 / 并发 /
+设备隔离 / 压力驱动）尚未开始。S1 的端到端证据见 §3.4 的 CI run 48386102744。
+本文是计划、验收口径与取舍记录，随实现推进更新。
 
 参考：上游 `nakixii/memcomp` main @ `27b3b92`（6.12.23）的
 `patches/v1/v1-0007-mm-memcomp-write-cold-pages-back-to-swap.patch`，逐函数对表见
@@ -62,7 +65,7 @@ QEMU 测试必须用一个确定性的显式触发（见 §2 S1 第 6 条、§3.
 三个 writeback 计数全 0；`user_events` 原有四个累计值字段仍存在且语义不变；
 新字段在压力模式下有非零读回/释放计数。
 
-### S1 最小可用写路径（下一步）
+### S1 最小可用写路径（已实现，QEMU 验收通过）
 
 移植范围（详见 `V1-0007-6.6-DIFF.md` 的判定表）：
 
@@ -92,8 +95,16 @@ QEMU 测试必须用一个确定性的显式触发（见 §2 S1 第 6 条、§3.
    产生不可控的 kswapd 侧回写；全部验收测试由第 6 条的显式触发驱动，vmscan
    判定推迟到 S2 与控制器一起做（见 §6）。
 6. 显式触发：`/sys/kernel/mm/memcomp/writeback` 的**写侧**，语义「强制本批 N 个
-   STORED 槽回写」（N=0 取消），同步在写入线程里跑一批；这是全部 QEMU 测试的驱动源
-   （压力驱动不可用，见 §1.2）。
+   STORED 槽回写」（N=0 只报告不触发），同步在写入线程里跑一批；这是全部 QEMU
+   测试的驱动源（压力驱动不可用，见 §1.2）。
+
+以上 1～6 已全部落地（补丁 0008，`mm/memcomp.c` +514/−24、`mm/memcomp/load.h` +28、
+`mm/swapfile.c` +56、`include/linux/swap.h` +8、`include/linux/memcomp.h` +8，新增
+`mm/memcomp/{writeback.h,writeback_batch.h,drain.h,swapoff.h,swapoff_walk.h}` 共 915 行）。
+`drain.h` 的 `mc16_writeback_drain_queue()` 被显式触发复用（同样走
+claim→stage→settle→revert 状态机与批量提交），只是没有 S2 才需要的节拍控制器。
+**默认行为零变化**：不传 `memcomp.wb_type=` 时 `memcomp_writeback_ready()` 为假，
+`memcomp_slot_put*()` 之外没有任何代码路径被调用，所有计数保持 0。
 
 ### S2 稳健性
 
@@ -115,12 +126,14 @@ QEMU 测试必须用一个确定性的显式触发（见 §2 S1 第 6 条、§3.
 
 每次回写实验的日志里必须能直接看到：
 
-- 目标设备读写扇区数：`/sys/block/<dev>/stat` 的读扇区（field 3）与写扇区
-  （field 7）前后差值；QEMU 里 `<dev>` 就是 virtio-blk 后端文件；
-- 每次 settle 的 `token / word / offset / length`（S1 用
-  `CONFIG_MEMCOMP_DEBUG_STATS` 下的 `dev_info` 行，一次性开启）；
-- 读回侧两条计数：swapcache hit（`refaults` 中命中 swap cache 的部分）与
-  swapcache miss（真正触发设备读的部分，新增 `read_io` 计数）。
+- **块层独立计数**：`/proc/vmstat` 的 `pswpout`/`pswpin` 前后差值（这是 swap 核心
+  自己的换出/换入页数，与 memcomp 的计数器互相独立）；
+- 设备视角的写入量：`block_written_bytes`（= 写出的 swap 页数 × 4096）与
+  `migrated_payload_bytes`（迁出的压缩载荷字节）两个数必须同时增长；
+- 读回侧两条计数：`read_cached`（命中 swap cache）与 `read_io`（真正发起设备读）；
+  两者之和应当覆盖被回写的页数；
+- **不要用 `/sys/block/<dev>/stat`**：QEMU 用的 brd 走 `submit_bh()`，不进入分区
+  统计，该文件恒为 0（实测 run 48381604971/48386102744），拿它当证据会误判。
 
 ### 3.3 失败判据（汇总）
 
@@ -143,15 +156,62 @@ hang 或 oops 即失败。**补充判据（swapfile-recon 实测）**：内存�
 正确行为只能是先在 `memcomp_swapoff()` 里经 `swapoff_walk` 把条目迁回内存/重编码成
 `MC16_STORED`，再让 swapoff 成功。
 
+④ **读回路径必须真被走到**：`settled > 0` 但 `read_io + read_cached == 0` 判失败。
+理由：回写成功但读回没走 SWAPPED 分支，等于只验证了写、没验证读；这一类"假的通过"
+在早期实现里出现过（fault 前取计数快照，读到的是 0）。`70_qemu_boot.sh` 现在把该
+判据实现为 `WB_VERDICT=no-readback` 并直接 `exit 1`。
+
 ### 3.4 验收记录（每次 CI/QEMU 后回填）
 
 | 里程碑 | CI run | 关键日志行 | 结论 |
 | --- | --- | --- | --- |
 | S0 | 48373123655 | 未进入构建（`MEMCOMP_WITH_ZRAM=true` 需 `USE_LZ4KD=true`，参数用错） | 失败（参数） |
-| S0 | 48373676718 | 待填：编译通过、`MEMCOMP=y`、QEMU `reached-userspace`、`writeback` 三计数 0 | 进行中 |
-| S1 测试① | — | 待填 | — |
-| S1 测试② | — | 待填 | — |
-| S1 测试③ | — | 待填 | — |
+| S0 | 48373676718 | `0007 ... does not apply`（`35_apply_memcomp.sh` 先整体 `--check`，而 0007 改的是 0001 才创建的文件） | 失败（脚本） |
+| S0 | 48374721327 | `mm/memcomp.c:834: error: use of undeclared identifier 'MEMCOMP_AGE_UNIT_MS'`（0007 漏了宏定义） | 失败（补丁） |
+| S0 | 48379177977 | `include/linux/swap.h:665: error: static declaration of 'get_swap_page_type' follows non-static declaration`（stub 落在 `#ifdef CONFIG_SWAP` 之外） | 失败（补丁） |
+| S0 | 48379997042 | `mm/memcomp/writeback_batch.h:243: error: call to undeclared function 'memcomp_decompress_payload'`（缺前向声明） | 失败（补丁） |
+| S0 + S1 写 | 48381604971 | `settled 4096`、`migrated 102304`、`written 1081344`、`verified pages 4096 mismatches 0`；但 `writeback test: corrupted` | 数据路径通过，harness 判据 bug（串口 CRLF 被吞进字段） |
+| S0 + S1 写/读 | **48386102744** | 见下方"本次运行的关键行" | **pass** |
+| S1 测试② | — | 写失败注入（`blkdebug`/dm-error + `revert` 回 STORED） | 未做（S2） |
+| S1 测试③ | 部分 | swapcache miss 读回已由 `read_io 264` 覆盖；"存活 token 下 swapoff"未做（S2） | 部分 |
+| 真机 | — | `/data` swapfile + f2fs pin + 实际回写/读回 | 待用户批准 |
+
+**run 48386102744 的关键行**（`use_memcomp=true use_lz4kd=true use_qemu_writeback=true`，
+commit `4317a01`，日志 `artifacts/recon/memcomp-wb/run-48386102744.log`）：
+
+```
+memcomp: using zstd
+Adding 65532k swap on /dev/ram0.  Priority:-2 extents:1 across:65532k SS
+QEMU-BOOT: WB: swapon rc 0
+QEMU-BOOT: WB: before settled 0 target_type 0
+QEMU-BOOT: WB: madvise rc 0                      (16 MiB 匿名页 -> memcomp)
+QEMU-BOOT: WB: trigger rc 0                      (写 sysfs 4096)
+QEMU-BOOT: WB: stats settled 4096 migrated 102304 written 1081344 \
+                  read_io 0 read_cached 0 write_errors 0 read_errors 0 reverted 0 skipped 0
+QEMU-BOOT: WB: verified pages 4096 mismatches 0
+QEMU-BOOT: WB: after settled 4096 migrated 102304 written 1081344 \
+                  read_io 264 read_cached 3832 write_errors 0 read_errors 0 reverted 0 skipped 0
+QEMU-BOOT: WB: vmstat pswpout 0 -> 264, pswpin 0 -> 264
+QEMU-BOOT: MEMCOMP after user_events: evictions 4096
+evicted_pages 4096
+refaults 4096
+refault_pages 4096
+payload_reads 4096
+payload_reads_age 0 0 0 4096 0 0 0 0
+payload_releases 4096
+payload_releases_age 0 0 0 4096 0 0 0 0
+QEMU-BOOT: MEMCOMP after writeback:
+state enabled / target_type 0 / migrated_payload_bytes 102304 /
+block_written_bytes 1081344 / pool_bytes_freed 200704 / settled 4096 /
+write_errors 0 / read_io 264 / read_cached 3832 / read_errors 0
+```
+
+读法：`block_written_bytes 1081344 = 264 × 4096`，正好 264 个 swap 页（每页 pack 16
+个成员）写进 brd；`pswpout 0 -> 264` 与块层记账一致；读回侧 264 次设备读 + 3832 次
+swap cache 命中 = 4096，全部页都从设备回来且逐字节正确（`mismatches 0`）；
+`pool_bytes_freed 200704` = 49 个 zsmalloc 页净减。S0 观测在本轮同时生效：
+`payload_reads/releases` 各 4096，年龄桶 3（4～8 秒，正好是压实后到读回之间的时间）
+命中 4096，说明 cluster epoch 代理可用。
 
 ## 4. 计量口径
 
@@ -201,6 +261,19 @@ read_io <N>  read_cached <N>  read_errors <N>
 写侧语义见 §3.1；`state disabled` 时读只报零，写返回 `-ENODEV`。
 
 ## 6. 未移植项与取舍（显式记录，不静默降级）
+
+S1 落地后仍然没有的部分（与 S0 时相比，`writeback.h`/`writeback_batch.h`/`drain.h`/
+`swapoff.h`/`swapoff_walk.h` 已移植、写/读/swapoff 已接线）：
+
+| 6.12 组件 | S1 状态 | 影响 | 计划 |
+| --- | --- | --- | --- |
+| feedback 控制器（`feedback_values`/`drain_next`/`budget_values`/`carry`/`level_floor`） | 未移植 | 回写速率无法按内存压力自适应 | S2（与 vmscan 判定一起） |
+| gate / per-node scope / `matched` 节拍 | 未移植 | 无"何时开、开多大"的决策 | S2 |
+| delayed drain worker（`DRAIN_DELAY` 200ms） | 未移植 | 只有显式触发，没有后台批处理 | S2 |
+| vmscan 高压判定（`memcomp_writeback_high_pressure()` 等，`mm/vmscan.c` +85 行） | 未移植 | **内存压力不会自动触发回写**，§8 R1 只收窄未消除 | S2 |
+| defrag（`memcomp_pool_compact()`/`defrag.h` 164 行） | 未移植 | zsmalloc 碎片不可主动整理 | S2/S3 |
+| `swapoff` 的 QEMU 用例 | 代码已接线，未测 | 不知道"存活 token 下 swapoff"的实际行为 | S2 测试③ |
+| 写失败注入 | 未测 | `revert` 路径只有代码审阅 | S2 测试② |
 
 | 上游机制 | 本移植处理 | 理由 |
 | --- | --- | --- |
