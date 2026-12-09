@@ -790,6 +790,31 @@ QEMU-BOOT: init is idle, everything above is complete
 不能直接当挂点，必须配合 `Freeing unused kernel memory` 与 `INIT REACHED` 一起看——脚本的
 `hang-in-initcall` 判定就是这么写的。
 
+### 压力模式运行（全量 + `qemu_init_mode=pressure`）
+
+`idle` 只能证明「内核走到了 userspace」；为了看 `shrink_folio_list` 里的同步压缩在压力下会不会
+卡住，又跑了一次压力模式：
+
+| run | 变体 | 结论 |
+|---|---|---|
+| [48298391324](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48298391324) | 全量补丁 + `qemu_init_mode=pressure`、`qemu_pressure_mib=6144` | **reached-userspace**，压力下持续前进、无 OOM 杀进程、无 panic/lockup |
+
+- `/init` 的顺序：先 `INIT REACHED` + `Run /init`（`[4.049235]`），然后每 256 MiB 打印一次
+  `PRESSURE: touched N MiB`，每 5 s 一次 `PRESSURE: heartbeat Ns`，每 30 s 一次
+  `/proc/meminfo`。
+- 420 s 墙钟（`QEMU_TIMEOUT=420`）内推进到 `touched 4864 MiB`，**心跳 0→415 s 连续无中断**
+  （60 多行 `heartbeat`，每 5 s 一行），说明调度和串口都在工作，只是 TCG 下每回收一页都要
+  模拟一次 zstd 压缩，吞吐被拖慢——这**不是**死锁信号。
+- 没有出现 `Out of memory`/`oom-kill`/`Kernel panic`/`soft lockup`/`watchdog` 行（日志里
+  唯一的 watchdog 行是 `watchdog: Hard watchdog permanently disabled`，因为 virt 上
+  `lockup detector` 的 initcall 返回 `-19`）。
+- memcomp 确实在工作（`/proc/meminfo` 三次采样）：`SwapTotal`/`SwapFree` 始终 **0 kB**，
+  而 `AnonPages` 从 2 411 480 kB 降到 2 123 572 kB 再降到 1 817 212 kB，`MemFree` 从
+  1 469 660 kB 升到 1 753 512 kB 再升到 2 053 912 kB——匿名页被压缩后释放了物理页，
+  全程没有任何 swap 设备参与。
+- 局限：TCG 太慢，420 s 内没压到 OOM，所以这条路径只证明了「不卡死、能前进」，不能给出
+  真机上的延迟/吞吐数字；真机上的压力表现仍要在阶段 B 用真实的 `memcg`/回收压力去测。
+
 ### 结论（重要）
 
 **全量 memcomp 内核在 QEMU 里能一路走到 userspace，built-in initcall 全部返回，没有 panic。**
@@ -827,7 +852,7 @@ memcomp 的 late_initcall 挂住（`memcomp_init` 连 zstd 初始化都只用 87
    拿日志的手段（ramoops 显式注册 / 厂商 UART），或者用「能进系统的最小补丁子集 + 真机
    bisect」——但注意 QEMU 已经证明 `skip 0005` 与全量都正常，离机 bisect 到此为止，
    剩下的必须真机做。
-4. 如果之后怀疑的是「压力下的 reclaim 路径」而不是启动，跑
-   `-f use_qemu_boot=true -f qemu_init_mode=pressure`：`/init` 会一直吃内存到 OOM，
-   心跳还在但 `touched` 不再前进就是卡在压缩/回收里；这在 TCG 上很慢（本地 6144 MiB
-   要几分钟），但比真机便宜得多。
+4. 压力模式已经验证过一次（run 48298391324，见上）：全量内核在持续吃内存时能一直前进、
+   没有 OOM/panic，`AnonPages` 下降而 `SwapTotal=0`。后续若要怀疑「压力下卡住」，再跑
+   `-f use_qemu_boot=true -f qemu_init_mode=pressure`：心跳还在但 `touched` 不再前进才是
+   卡在压缩/回收里；TCG 很慢（本地 6144 MiB 要几分钟），但比真机便宜得多。
