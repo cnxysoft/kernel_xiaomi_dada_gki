@@ -63,6 +63,37 @@ on:
         description: "lz4kd only: keep the module blacklist change of the lz4kd patch. It refuses the stock zram.ko/zsmalloc.ko by name when they are built in, so it is the prime suspect when the device does not boot"
         type: boolean
         default: true
+      use_memcomp:
+        description: "memcomp (in-memory compression; replaces zram+lz4kd, vendor base only, stage A build check - see docs/MEMCOMP-6.6-BACKPORT.md)"
+        type: boolean
+        default: false
+      use_memcomp_patch_limit:
+        description: "Diagnostic only: apply just the first N patches of the memcomp series (e.g. 1, 2, 3). Empty means all. Requires use_memcomp=true - see docs/MEMCOMP-6.6-BACKPORT.md"
+        type: string
+        default: ""
+      use_memcomp_patch_skip:
+        description: "Diagnostic only: apply the whole memcomp series except these patches (comma separated, e.g. 0006). Requires use_memcomp=true - see docs/MEMCOMP-6.6-BACKPORT.md"
+        type: string
+        default: ""
+      use_memcomp_control:
+        description: "Diagnostic only: apply the memcomp configuration but not the memcomp code, i.e. a kernel with no anonymous-swap backend at all. Requires use_memcomp=true. Used to bisect the first on-device boot hang - see docs/MEMCOMP-6.6-BACKPORT.md"
+        type: boolean
+        default: false
+      use_qemu_boot:
+        description: "Diagnostic only: boot the built Image under qemu-system-aarch64 (TCG) with a tiny static initramfs and capture the serial log in artifacts/qemu. Requires no device - see docs/MEMCOMP-6.6-BACKPORT.md"
+        type: boolean
+        default: false
+      qemu_init_mode:
+        description: "use_qemu_boot only: 'idle' just proves the kernel reached userspace; 'pressure' makes /init touch anonymous memory until the kernel reclaims it, which exercises the memcomp compress-on-reclaim path (slow under TCG)"
+        type: choice
+        options:
+          - idle
+          - pressure
+        default: idle
+      qemu_pressure_mib:
+        description: "use_qemu_boot only: how many MiB of anonymous memory /init touches in pressure mode"
+        type: string
+        default: "6144"
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
@@ -160,6 +191,23 @@ jobs:
           USE_LZ4KD_BLACKLIST: ${{ inputs.lz4kd_module_blacklist != false }}
         run: bash ./scripts/30_apply_lz4kd.sh
 
+      - name: Integrate memcomp
+        if: ${{ inputs.use_memcomp }}
+        env:
+          MEMCOMP: "true"
+          # This branch builds the coexistence variant: memcomp keeps the
+          # in-memory compression of reclaimed anon pages, and a built-in zram
+          # keeps providing /dev/zram0, which the vendor userspace needs (a
+          # kernel without zram0 hangs Android before adbd, independent of the
+          # swap backend).  That is why the lz4kd compressor stays on here.
+          MEMCOMP_WITH_ZRAM: "true"
+          USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
+          VENDOR_ZRAM_BUILTIN: "false"
+          MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
+          MEMCOMP_PATCH_LIMIT: ${{ inputs.use_memcomp_patch_limit }}
+          MEMCOMP_PATCH_SKIP: ${{ inputs.use_memcomp_patch_skip }}
+        run: bash ./scripts/35_apply_memcomp.sh
+
       - name: Apply the local patches
         env:
           PATCH_DIR: ${{ github.workspace }}/patches
@@ -174,6 +222,9 @@ jobs:
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           VENDOR_PLATFORM_DRIVERS: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_platform_drivers || false }}
           VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
+          MEMCOMP: ${{ inputs.use_memcomp || false }}
+          MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
+          MEMCOMP_WITH_ZRAM: "true"
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
@@ -184,6 +235,9 @@ jobs:
           USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           USE_WSF: ${{ !inputs.plain && inputs.use_wsf || false }}
           VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
+          MEMCOMP: ${{ inputs.use_memcomp || false }}
+          MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
+          MEMCOMP_WITH_ZRAM: "true"
           # The modules are only built for the symbol audit (Module.symvers).
           BUILD_MODULES: ${{ inputs.kernel_source == 'vendor' && 'true' || 'false' }}
         run: bash ./scripts/60_build.sh
@@ -206,6 +260,35 @@ jobs:
       - name: Build the KernelPatch module
         if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_lkm }}
         run: bash ./scripts/65_build_kp_lkm.sh
+
+      # Off-device replay of the memcomp boot hang (docs/MEMCOMP-6.6-BACKPORT.md):
+      # the exact Image the device would get, booted under qemu-system-aarch64 on
+      # the virt machine with a tiny freestanding static /init.  The runner is
+      # x86, so the guest runs under TCG - correct but slow (2-4 min), hence opt-in.
+      - name: Boot the Image under QEMU
+        if: ${{ inputs.use_qemu_boot }}
+        env:
+          IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
+          QEMU_TIMEOUT: 420
+          QEMU_INIT_MODE: ${{ inputs.qemu_init_mode }}
+          QEMU_PRESSURE_MIB: ${{ inputs.qemu_pressure_mib }}
+          # This branch is about the memcomp+zram coexistence: the guest /init
+          # asks zram-control for a device and reports whether /dev/zram0
+          # appears, which is the state Android needs before it starts adbd.
+          QEMU_CHECK_ZRAM: "true"
+          QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
+          bash ./scripts/70_qemu_boot.sh
+
+      - name: Upload the QEMU boot log
+        if: ${{ always() && inputs.use_qemu_boot }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-boot-${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ github.run_id }}
+          path: artifacts/qemu/**
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Package the artifacts
         env:

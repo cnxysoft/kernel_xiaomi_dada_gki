@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Integrate memcomp (in-memory compression of anonymous memory) into the tree.
+#
+# memcomp compresses anonymous pages into zsmalloc and leaves the compressed
+# page described by a swap entry in the PTE, so it replaces the zram+lz4kd
+# stack instead of adding to it.  The patches in patches/memcomp/ are the
+# 6.6 port derived from walunt236/oppo_oplus_realme_sm8750 (branch
+# memcomp-6.6), three-way merged against this vendor tree; see
+# docs/MEMCOMP-6.6-BACKPORT.md.
+#
+# MEMCOMP=true enables it.  Plain memcomp is mutually exclusive with USE_LZ4KD
+# and VENDOR_ZRAM_BUILTIN: it replaces the zram stack, and its Kconfig requires
+# !ZSWAP.  MEMCOMP=true MEMCOMP_WITH_ZRAM=true is the coexistence variant: the
+# memcomp code is still applied, but the configuration keeps a built-in zram so
+# the vendor userspace still finds /dev/zram0 (see
+# config/vendor-memcomp-zram.config and docs/MEMCOMP-6.6-BACKPORT.md).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "${HERE}/lib.sh"
+
+WORK="${WORK:?WORK is not set}"
+KDIR="${WORK}/common"
+REPO_ROOT="$(cd "${HERE}/.." && pwd)"
+
+MEMCOMP="${MEMCOMP:-false}"
+PATCH_DIR="${MEMCOMP_PATCH_DIR:-${REPO_ROOT}/patches/memcomp}"
+
+[ -d "${KDIR}/mm" ] || die "expected the kernel tree at ${KDIR}"
+
+if [ "${MEMCOMP}" != "true" ]; then
+	log "memcomp disabled"
+	exit 0
+fi
+
+# The zram stack and memcomp describe compressed pages with the same swap entry
+# space.  Plain memcomp therefore hard-depends on "!ZSWAP" and the default
+# fragment turns zram off; building both is a configuration error, not a merge
+# to attempt.  MEMCOMP_WITH_ZRAM=true is the one deliberate exception: memcomp
+# keeps its own swap entry type above MAX_SWAPFILES and a built-in zram keeps
+# providing /dev/zram0, which the vendor userspace requires (without zram0
+# Android hangs before adbd even on a kernel with no other backend).
+if [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+	[ "${USE_LZ4KD:-false}" = "true" ] \
+		|| die "MEMCOMP_WITH_ZRAM=true needs USE_LZ4KD=true: the coexistence fragment keeps CONFIG_ZRAM_DEF_COMP_LZ4KD"
+	log "memcomp coexistence variant: built-in zram stays enabled"
+elif [ "${USE_LZ4KD:-true}" = "true" ]; then
+	die "MEMCOMP=true conflicts with USE_LZ4KD=true: set USE_LZ4KD=false (memcomp replaces zram+lz4kd), or MEMCOMP_WITH_ZRAM=true for the coexistence variant"
+fi
+if [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
+	die "MEMCOMP=true conflicts with VENDOR_ZRAM_BUILTIN=true (memcomp replaces zram)"
+fi
+if grep -q '^CONFIG_ZRAM=y' "${KDIR}/arch/arm64/configs/gki_defconfig"; then
+	log "note: gki_defconfig still enables ZRAM, config/vendor-memcomp.config turns it off"
+fi
+
+if [ "${MEMCOMP_CONTROL:-false}" = "true" ]; then
+	# Diagnostic build: the configuration fragment is applied by 50_config.sh,
+	# but the code series is deliberately left out, so the image has neither
+	# memcomp nor zram/zswap as an anonymous-swap backend.  It only exists to
+	# find out whether a boot hang comes from the memcomp code or from the
+	# surrounding configuration (LRU_GEN, zsmalloc chain size, ...).
+	log "memcomp control build: the code series is skipped on purpose"
+	exit 0
+fi
+
+[ -d "${PATCH_DIR}" ] || die "the memcomp patch series not found: ${PATCH_DIR}"
+
+PATCHES=()
+while IFS= read -r p; do
+	PATCHES+=("${p}")
+done < <(find "${PATCH_DIR}" -maxdepth 1 -name '[0-9][0-9][0-9][0-9]-*.patch' | sort)
+[ "${#PATCHES[@]}" -gt 0 ] || die "no patches found in ${PATCH_DIR}"
+
+log "memcomp series: ${#PATCHES[@]} patches from ${PATCH_DIR}"
+
+# Diagnostic only: apply just the first N patches of the series, so a boot hang
+# can be bisected to a part of the series instead of the whole backport.
+if [ -n "${MEMCOMP_PATCH_LIMIT:-}" ]; then
+	LIMITED=()
+	for p in "${PATCHES[@]}"; do
+		n="$(basename "${p}")"
+		n="${n%%-*}"
+		if [ "$((10#${n}))" -le "$((10#${MEMCOMP_PATCH_LIMIT}))" ]; then
+			LIMITED+=("${p}")
+		fi
+	done
+	[ "${#LIMITED[@]}" -gt 0 ] || die "MEMCOMP_PATCH_LIMIT=${MEMCOMP_PATCH_LIMIT} selects no patch"
+	PATCHES=("${LIMITED[@]}")
+	log "diagnostic: patch limit ${MEMCOMP_PATCH_LIMIT}, ${#PATCHES[@]} patches selected"
+fi
+
+# Diagnostic only: apply the whole series except the listed patches (comma
+# separated 4-digit numbers, e.g. "0006").  The prefixes above cannot compile on
+# their own because the later patches fill in symbols the core calls, so a
+# "series minus one patch" build is the practical bisect axis.
+MEMCOMP_SKIPPED=()
+if [ -n "${MEMCOMP_PATCH_SKIP:-}" ]; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		n="$(basename "${p}")"
+		n="${n%%-*}"
+		if [[ ",${MEMCOMP_PATCH_SKIP}," == *",${n},"* ]]; then
+			MEMCOMP_SKIPPED+=("${n}")
+			log "diagnostic: skipping ${p##*/}"
+			continue
+		fi
+		KEPT+=("${p}")
+	done
+	[ "${#KEPT[@]}" -gt 0 ] || die "MEMCOMP_PATCH_SKIP=${MEMCOMP_PATCH_SKIP} skips every patch"
+	PATCHES=("${KEPT[@]}")
+fi
+
+# mm/memcomp/ is a new directory: git apply creates the missing directories,
+# plain patch(1) does not.  The fetched tree is a git clone, so prefer git
+# apply and fall back to mkdir + patch for a non-git source tree.
+if git -C "${KDIR}" rev-parse --git-dir >/dev/null 2>&1; then
+	APPLY=(git -C "${KDIR}" apply -p1 --whitespace=nowarn)
+	APPLY_CHECK=(git -C "${KDIR}" apply -p1 --check --whitespace=nowarn)
+else
+	log "the source tree is not a git clone, using patch(1)"
+	mkdir -p "${KDIR}/mm/memcomp/tests"
+	APPLY=(patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3)
+	APPLY_CHECK=(patch -p1 --dry-run -d "${KDIR}" -F 3)
+fi
+
+for p in "${PATCHES[@]}"; do
+	log "checking ${p##*/}"
+	"${APPLY_CHECK[@]}" <"${p}" \
+		|| die "${p##*/} does not apply: the tree is not the expected vendor 6.6.144 base"
+done
+
+for p in "${PATCHES[@]}"; do
+	log "applying ${p##*/}"
+	"${APPLY[@]}" <"${p}" || die "cannot apply ${p##*/}"
+done
+
+# Sanity: the core, the Kconfig entry, the swap entry type and the build hook
+# all have to be in place, otherwise the follow-up build produces a kernel
+# without memcomp (or fails late in the build with a confusing error).
+for f in mm/memcomp.c include/linux/memcomp.h mm/memcomp_rmap.h \
+	mm/memcomp/anon_folio.h mm/memcomp/format.h; do
+	require_file "${KDIR}/${f}" "the memcomp source ${f}"
+done
+grep -qF 'config MEMCOMP' "${KDIR}/mm/Kconfig" || die "config MEMCOMP missing from mm/Kconfig"
+if [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+	# The series' mm/Kconfig must allow ZRAM=y in this variant; if it still
+	# says ZRAM=n, kconfig would silently drop MEMCOMP and the build would
+	# not be the coexistence variant at all.
+	if sed -n '/^config MEMCOMP$/,/^config /p' "${KDIR}/mm/Kconfig" | grep -q 'ZRAM=n'; then
+		die "the applied memcomp Kconfig still requires ZRAM=n: patches/memcomp/0001 is the plain variant, not the coexistence one"
+	fi
+	log "memcomp Kconfig permits CONFIG_ZRAM=y (coexistence variant)"
+fi
+grep -qF 'obj-$(CONFIG_MEMCOMP)' "${KDIR}/mm/Makefile" || die "mm/memcomp.o missing from mm/Makefile"
+NHEADERS="$(find "${KDIR}/mm/memcomp" -maxdepth 1 -name '*.h' | wc -l | tr -d ' ')"
+[ "${NHEADERS}" -ge 27 ] || die "expected 27 memcomp headers, found ${NHEADERS}"
+
+# A bisect build only carries part of the series, so the checks that belong to
+# the later patches are gated on the limit (default: the whole series).
+LIMIT_N="${MEMCOMP_PATCH_LIMIT:-99}"
+skip_checks=",${MEMCOMP_PATCH_SKIP:-},"
+skipped() { [[ "${skip_checks}" == *",$1,"* ]]; }
+if [ "${LIMIT_N}" -ge 2 ] && ! skipped 0002; then
+	grep -qF 'SWP_MEMCOMP' "${KDIR}/include/linux/swap.h" || die "SWP_MEMCOMP missing from include/linux/swap.h"
+	grep -qF 'is_memcomp_entry' "${KDIR}/include/linux/swapops.h" || die "is_memcomp_entry missing from include/linux/swapops.h"
+	grep -qF 'is_memcomp_entry' "${KDIR}/mm/swapfile.c" || die "memcomp handling missing from mm/swapfile.c"
+fi
+if [ "${LIMIT_N}" -ge 3 ] && ! skipped 0003; then
+	grep -qF 'memcomp_available' "${KDIR}/mm/vmscan.c" || die "memcomp hook missing from mm/vmscan.c"
+fi
+if [ "${LIMIT_N}" -ge 4 ] && ! skipped 0004; then
+	grep -qF 'is_memcomp_entry' "${KDIR}/mm/memory.c" || die "memcomp handling missing from mm/memory.c"
+fi
+
+log "memcomp integrated"
+if [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+	log "  remember to build with MEMCOMP=true MEMCOMP_WITH_ZRAM=true so config/vendor-memcomp-zram.config is used"
+else
+	log "  remember to build with MEMCOMP=true so config/vendor-memcomp.config is used"
+fi

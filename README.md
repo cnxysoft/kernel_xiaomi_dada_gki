@@ -68,7 +68,9 @@
 > - 特性表改成**按底座分列**（两条底座的 root 实现、SUSFS、KPM 来源都不同）；
 > - 文档里那条被推翻的因果链（「底座缺厂商符号 → 卡第一屏」）已统一改成历史记录；
 > - `memcomp` **不进主线**（实验分支 `feat/memcomp-experiment`），
->   评估与难点见 [docs/MEMCOMP.md（实验分支）](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/blob/feat/memcomp-experiment/docs/MEMCOMP.md)。
+>   评估与难点见 [docs/MEMCOMP.md（实验分支）](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/blob/feat/memcomp-experiment/docs/MEMCOMP.md)；
+>   6.6 回移的具体路线、补丁骨架与结论见本分支的
+>   [docs/MEMCOMP-6.6-BACKPORT.md](docs/MEMCOMP-6.6-BACKPORT.md)。
 >
 > ### ✅ 2026-12-09 更新：管理器加冕修好了，KPM 通道在真机上打通
 >
@@ -379,11 +381,14 @@ patches/vendor/0008-...kpm.patch     厂商底座：KPM + 统一 extension ioctl
 patches/vendor/0009-...manager.patch  厂商底座：按签名加冕管理器 + 正确的管理器包名
 patches/vendor/0010-...extensions.patch 厂商底座：extension handler 注册表 + susfs / umount_paths / version_spoof
 patches/vendor/0011-...cpu-spoof-dynamic-manager.patch 厂商底座：cpu_spoof + dynamic_manager handler（6/6 覆盖）
+patches/memcomp/0001..0006-*.patch   memcomp 6.6 回移补丁骨架（实验，ZRAM=n 路线）
 config/vendor*.config                厂商底座各特性的配置片段
+config/vendor-memcomp.config         memcomp 片段（含 ZRAM=n / ZSWAP=n / 链长 16）
 scripts/00_fetch_kernel.sh           下载并校验内核源码（厂商树 6.6.144 / ACK 6.6.118）
 scripts/10_toolchain.sh              下载官方 clang r510928
 scripts/20_apply_sukisu_susfs.sh     集成 root + SUSFS（厂商底座：移植 KPM）
 scripts/30_apply_lz4kd.sh            集成 lz4kd
+scripts/35_apply_memcomp.sh          集成 memcomp（与 lz4kd/zram 互斥）
 scripts/40_apply_patches.sh          应用本仓库的补丁
 scripts/50_config.sh                 应用本地配置
 scripts/60_build.sh                  make gki_defconfig && make Image
@@ -408,6 +413,7 @@ docs/EXTENSIONS.md                   扩展功能框架与六个 handler（含 c
 docs/FLASHING.md                     刷机、备份、回退与验证清单
 docs/BOOT_FROM_PARTITION_ROOTCAUSE.md  boot 分区 AVB footer 根因、对照矩阵与刷入配方
 docs/WSF.md                          WSF 防降级锁说明
+docs/MEMCOMP-6.6-BACKPORT.md         memcomp 6.6 回移：源码、API 对照、补丁顺序、风险与结论
 ```
 
 ---

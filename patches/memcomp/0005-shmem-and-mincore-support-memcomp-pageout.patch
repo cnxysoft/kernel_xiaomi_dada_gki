@@ -1,0 +1,406 @@
+Store shmem folios compressed and report them from mincore/madvise.
+
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -85,6 +85,9 @@
+ #include <linux/uuid.h>
+ #include <linux/quotaops.h>
+ #include <linux/android_vendor.h>
++#ifdef CONFIG_MEMCOMP
++#include <linux/memcomp.h>
++#endif
+ 
+ #include <linux/uaccess.h>
+ 
+@@ -846,6 +849,14 @@
+ 
+ 	xa_lock_irq(&mapping->i_pages);
+ 	error = shmem_replace_entry(mapping, folio->index, folio, radswap);
++#ifdef CONFIG_MEMCOMP
++	if (!error) {
++		swp_entry_t entry = radix_to_swp_entry(radswap);
++
++		if (is_memcomp_entry(entry) && !swp_offset(entry))
++			memcomp_publish_cache_zero();
++	}
++#endif
+ 	trace_android_vh_shmem_mod_shmem(folio->mapping, -nr);
+ 	folio->mapping = NULL;
+ 	mapping->nrpages -= nr;
+@@ -867,7 +878,15 @@
+ 	old = xa_cmpxchg_irq(&mapping->i_pages, index, radswap, NULL, 0);
+ 	if (old != radswap)
+ 		return -ENOENT;
++#ifdef CONFIG_MEMCOMP
++	if (is_memcomp_entry(radix_to_swp_entry(radswap)))
++		memcomp_invalidate_cache(
++			swp_offset(radix_to_swp_entry(radswap)));
++	else
++		free_swap_and_cache(radix_to_swp_entry(radswap));
++#else
+ 	free_swap_and_cache(radix_to_swp_entry(radswap));
++#endif
+ 	return 0;
+ }
+ 
+@@ -890,8 +909,23 @@
+ 	xas_for_each(&xas, page, max) {
+ 		if (xas_retry(&xas, page))
+ 			continue;
++#ifdef CONFIG_MEMCOMP
++		if (xa_is_value(page)) {
++			swp_entry_t entry = radix_to_swp_entry(page);
++
++			if (is_memcomp_entry(entry)) {
++				if (memcomp_entry_stat(swp_offset(entry),
++						       NULL, NULL))
++					swapped += PAGE_SIZE;
++			} else {
++				swapped += (1UL << xas_get_order(&xas)) <<
++					   PAGE_SHIFT;
++			}
++		}
++#else
+ 		if (xa_is_value(page))
+ 			swapped++;
++#endif
+ 		if (xas.xa_index == max)
+ 			break;
+ 		if (need_resched()) {
+@@ -902,7 +936,11 @@
+ 
+ 	rcu_read_unlock();
+ 
++#ifdef CONFIG_MEMCOMP
++	return swapped;
++#else
+ 	return swapped << PAGE_SHIFT;
++#endif
+ }
+ 
+ /*
+@@ -1458,6 +1496,10 @@
+ 	struct shmem_sb_info *sbinfo = SHMEM_SB(inode->i_sb);
+ 	swp_entry_t swap;
+ 	pgoff_t index;
++#ifdef CONFIG_MEMCOMP
++	unsigned long mc_token;
++	bool memcomp_attempted = false;
++#endif
+ 
+ 	/*
+ 	 * Our capabilities prevent regular writeback or sync from ever calling
+@@ -1472,6 +1514,38 @@
+ 	if (WARN_ON_ONCE((info->flags & VM_LOCKED) || sbinfo->noswap))
+ 		goto redirty;
+ 
++#ifdef CONFIG_MEMCOMP
++	if (memcomp_available() && !folio_test_large(folio) &&
++	    folio_test_uptodate(folio)) {
++		memcomp_count_initial_compress();
++		goto try_memcomp;
++	}
++	goto try_swap;
++
++try_memcomp:
++	memcomp_attempted = true;
++	if (!folio_test_large(folio)) {
++		if (memcomp_store_cache(folio, &mc_token)) {
++			swp_entry_t mc_entry = make_memcomp_entry(mc_token);
++
++			mutex_lock(&shmem_swaplist_mutex);
++			if (list_empty(&info->swaplist))
++				list_add(&info->swaplist, &shmem_swaplist);
++			mutex_unlock(&shmem_swaplist_mutex);
++
++			shmem_recalc_inode(inode, 0, 1);
++			shmem_delete_from_page_cache(folio,
++						     swp_to_radix_entry(mc_entry));
++			if (folio_test_dirty(folio))
++				folio_clear_dirty(folio);
++			folio->swap = mc_entry;
++			folio_unlock(folio);
++			return 0;
++		}
++	}
++
++try_swap:
++#endif
+ 	if (!total_swap_pages)
+ 		goto redirty;
+ 
+@@ -1857,6 +1931,9 @@
+ 	struct folio *folio = NULL;
+ 	swp_entry_t swap;
+ 	int error;
++#ifdef CONFIG_MEMCOMP
++	int nr_pages;
++#endif
+ 
+ 	VM_BUG_ON(!*foliop || !xa_is_value(*foliop));
+ 	swap = radix_to_swp_entry(*foliop);
+@@ -1864,6 +1941,89 @@
+ 
+ 	if (is_poisoned_swp_entry(swap))
+ 		return -EIO;
++
++#ifdef CONFIG_MEMCOMP
++	if (is_memcomp_entry(swap)) {
++		struct memcomp_ref mc_ref = { };
++		unsigned long token = swp_offset(swap);
++
++		if (!shmem_confirm_swap(mapping, index, swap))
++			return -EEXIST;
++
++		if (shmem_inode_acct_block(inode, 1))
++			return -ENOSPC;
++
++		folio = shmem_alloc_folio(gfp, info, index);
++		if (!folio) {
++			shmem_inode_unacct_blocks(inode, 1);
++			return -ENOMEM;
++		}
++		__folio_set_locked(folio);
++		__folio_set_swapbacked(folio);
++		nr_pages = folio_nr_pages(folio);
++
++		error = mem_cgroup_charge(folio, charge_mm,
++					  gfp & GFP_RECLAIM_MASK);
++		if (error) {
++			shmem_inode_unacct_blocks(inode, nr_pages);
++			folio_unlock(folio);
++			folio_put(folio);
++			return error;
++		}
++
++		if (token)
++			memcomp_load_folio_pin(token, &mc_ref);
++		if ((token && !mc_ref.slot) ||
++		    !shmem_confirm_swap(mapping, index, swap)) {
++			shmem_inode_unacct_blocks(inode, nr_pages);
++			folio_unlock(folio);
++			folio_put(folio);
++			if (mc_ref.slot)
++				memcomp_load_folio_abort(&mc_ref);
++			return -EEXIST;
++		}
++
++		error = token ? memcomp_load_folio(&mc_ref, folio) :
++			memcomp_load_folio_zero(folio);
++		if (error) {
++			shmem_inode_unacct_blocks(inode, nr_pages);
++			folio_unlock(folio);
++			folio_put(folio);
++			if (!shmem_confirm_swap(mapping, index, swap))
++				error = -EEXIST;
++			if (token)
++				memcomp_load_folio_abort(&mc_ref);
++			return error;
++		}
++
++		error = shmem_add_to_page_cache(folio, mapping, index,
++						swp_to_radix_entry(swap), gfp,
++						charge_mm);
++		if (error) {
++			shmem_inode_unacct_blocks(inode, nr_pages);
++			folio_unlock(folio);
++			folio_put(folio);
++			if (token)
++				memcomp_load_folio_abort(&mc_ref);
++			return error == -EEXIST ? -EEXIST : error;
++		}
++
++		shmem_recalc_inode(inode, 1, -1);
++
++		if (sgp == SGP_WRITE)
++			folio_mark_accessed(folio);
++
++		folio_mark_dirty(folio);
++		if (token)
++			memcomp_load_folio_commit(&mc_ref);
++		else
++			memcomp_invalidate_cache(0);
++		folio_add_lru(folio);
++
++		*foliop = folio;
++		return 0;
++	}
++#endif
+ 
+ 	si = get_swap_device(swap);
+ 	if (!si) {
+--- a/mm/mincore.c
++++ b/mm/mincore.c
+@@ -18,6 +18,7 @@
+ #include <linux/shmem_fs.h>
+ #include <linux/hugetlb.h>
+ #include <linux/pgtable.h>
++#include <linux/memcomp.h>
+ #include <linux/page_size_compat.h>
+ 
+ #include <linux/uaccess.h>
+@@ -50,6 +51,35 @@
+  * and is up to date; i.e. that no page-in operation would be required
+  * at this time if an application were to map and access this page.
+  */
++#ifdef CONFIG_MEMCOMP
++/* The XA guard, not the unreferenced value returned by filemap, pins token. */
++static int mincore_memcomp_page(struct address_space *mapping, pgoff_t index)
++{
++	struct memcomp_ref ref = { };
++	unsigned long token;
++	void *entry;
++	bool pinned, stable;
++	int present;
++
++	xa_lock_irq(&mapping->i_pages);
++	entry = xa_load(&mapping->i_pages, index);
++	if (!is_memcomp_shadow(entry)) {
++		xa_unlock_irq(&mapping->i_pages);
++		return -EAGAIN;
++	}
++	token = memcomp_shadow_token(entry);
++	pinned = !token || memcomp_entry_get_ref(token, &ref);
++	xa_unlock_irq(&mapping->i_pages);
++
++	present = pinned && memcomp_mincore(token);
++	xa_lock_irq(&mapping->i_pages);
++	stable = xa_load(&mapping->i_pages, index) == entry;
++	xa_unlock_irq(&mapping->i_pages);
++	memcomp_entry_put_ref(&ref);
++	return stable ? present : -EAGAIN;
++}
++#endif
++
+ static unsigned char mincore_page(struct address_space *mapping, pgoff_t index)
+ {
+ 	unsigned char present = 0;
+@@ -61,7 +91,21 @@
+ 	 * any other file mapping (ie. marked !present and faulted in with
+ 	 * tmpfs's .fault). So swapped out tmpfs mappings are tested here.
+ 	 */
++#ifdef CONFIG_MEMCOMP
++again:
++#endif
+ 	folio = filemap_get_incore_folio(mapping, index);
++#ifdef CONFIG_MEMCOMP
++	if (folio == ERR_PTR(-EEXIST)) {
++		int ret = mincore_memcomp_page(mapping, index);
++
++		if (ret < 0) {
++			cond_resched();
++			goto again;
++		}
++		return ret;
++	}
++#endif
+ 	if (!IS_ERR(folio)) {
+ 		present = folio_test_uptodate(folio);
+ 		folio_put(folio);
+@@ -98,6 +142,41 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_MEMCOMP
++/* Enter with PTL held; return with a fresh mapping, or NULL for ACTION_AGAIN. */
++static int mincore_memcomp_pte(pmd_t *pmd, unsigned long addr,
++			       struct mm_walk *walk, pte_t orig,
++			       pte_t **ptepp, spinlock_t **ptlp)
++{
++	struct memcomp_ref ref = { };
++	bool compressed = is_swap_pte(orig) &&
++		is_memcomp_entry(pte_to_swp_entry(orig));
++	unsigned long token = compressed ? swp_offset(pte_to_swp_entry(orig)) : 0;
++	bool pinned = true, stable;
++	unsigned char present = 0;
++
++	if (compressed && token)
++		pinned = memcomp_entry_get_ref(token, &ref);
++	pte_unmap_unlock(*ptepp, *ptlp);
++	if (compressed)
++		present = pinned && memcomp_mincore(token);
++	else
++		__mincore_unmapped_range(addr, addr + PAGE_SIZE, walk->vma, &present);
++
++	*ptepp = pte_offset_map_lock(walk->mm, pmd, addr, ptlp);
++	stable = *ptepp && pte_same(ptep_get(*ptepp), orig);
++	if (*ptepp)
++		pte_unmap_unlock(*ptepp, *ptlp);
++	/* A changed PTE may have dropped the last owner: put outside PTL. */
++	memcomp_entry_put_ref(&ref);
++	if (!*ptepp)
++		return -EAGAIN;
++	/* The first validation is the snapshot; do not retain a stale ptep. */
++	*ptepp = pte_offset_map_lock(walk->mm, pmd, addr, ptlp);
++	return stable ? present : -EAGAIN;
++}
++#endif
++
+ static int mincore_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
+ 			struct mm_walk *walk)
+ {
+@@ -120,7 +199,28 @@
+ 		return 0;
+ 	}
+ 	for (; addr != end; ptep++, addr += PAGE_SIZE) {
++#ifdef CONFIG_MEMCOMP
++again:
++		;
++#endif
+ 		pte_t pte = ptep_get(ptep);
++
++#ifdef CONFIG_MEMCOMP
++		if ((is_swap_pte(pte) && is_memcomp_entry(pte_to_swp_entry(pte))) ||
++		    (pte_none_mostly(pte) && vma->vm_file &&
++		     shmem_mapping(vma->vm_file->f_mapping))) {
++			int ret = mincore_memcomp_pte(pmd, addr, walk, pte, &ptep, &ptl);
++
++			if (!ptep) {
++				walk->action = ACTION_AGAIN;
++				return 0;
++			}
++			if (ret < 0)
++				goto again;
++			*vec = ret;
++			goto next;
++		}
++#endif
+ 
+ 		/* We need to do cache lookup too for pte markers */
+ 		if (pte_none_mostly(pte))
+@@ -147,6 +247,9 @@
+ #endif
+ 			}
+ 		}
++#ifdef CONFIG_MEMCOMP
++next:
++#endif
+ 		vec++;
+ 	}
+ 	pte_unmap_unlock(ptep - 1, ptl);
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/mman.h>
++#include <linux/memcomp.h>
+ #include <linux/pagemap.h>
+ #include <linux/syscalls.h>
+ #include <linux/mempolicy.h>
+@@ -725,7 +726,14 @@
+ 			swp_entry_t entry;
+ 
+ 			entry = pte_to_swp_entry(ptent);
+-			if (!non_swap_entry(entry)) {
++			if (is_memcomp_entry(entry)) {
++				max_nr = (end - addr) / PAGE_SIZE;
++				nr = memcomp_pte_batch(pte, max_nr);
++				nr_swap -= nr;
++				memcomp_invalidate_nr(swp_offset(entry), nr);
++				clear_not_present_full_ptes(mm, addr, pte, nr,
++							    tlb->fullmm);
++			} else if (!non_swap_entry(entry)) {
+ 				max_nr = (end - addr) / PAGE_SIZE;
+ 				nr = swap_pte_batch(pte, max_nr, ptent);
+ 				nr_swap -= nr;

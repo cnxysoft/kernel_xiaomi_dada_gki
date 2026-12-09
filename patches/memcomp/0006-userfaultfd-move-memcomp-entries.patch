@@ -1,0 +1,177 @@
+Move memcomp entries in UFFDIO_MOVE and procfs.
+
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -15,6 +15,7 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/hugetlb.h>
+ #include <linux/shmem_fs.h>
++#include <linux/memcomp.h>
+ #include <asm/tlbflush.h>
+ #include <asm/tlb.h>
+ #include "internal.h"
+@@ -1062,6 +1063,13 @@
+ 	unsigned long src_start = src_addr;
+ 	unsigned long src_end;
+ 
++	/*
++	 * A batched move must not cross either PTE page.  The original 6.6
++	 * calculation bounded only the destination PMD and then derived
++	 * src_end from the source PMD.  With different src/dst PMD offsets
++	 * that can advance dst_pte past its page table.  Bound the batch by
++	 * both PMD ends; the outer loop continues with fresh PMDs.
++	 */
+ 	len = pmd_addr_end(dst_addr, dst_addr + len) - dst_addr;
+ 	src_end = pmd_addr_end(src_addr, src_addr + len);
+ 	flush_cache_range(src_vma, src_addr, src_end);
+@@ -1194,6 +1202,28 @@
+ 	return PAGE_SIZE;
+ }
+ 
++static int move_memcomp_pte(struct mm_struct *mm,
++			    unsigned long dst_addr, unsigned long src_addr,
++			    pte_t *dst_pte, pte_t *src_pte,
++			    pte_t orig_dst_pte, pte_t orig_src_pte,
++			    spinlock_t *dst_ptl, spinlock_t *src_ptl)
++{
++	pte_t pte;
++
++	double_pt_lock(dst_ptl, src_ptl);
++	if (!pte_same(ptep_get(src_pte), orig_src_pte) ||
++	    !pte_same(ptep_get(dst_pte), orig_dst_pte)) {
++		double_pt_unlock(dst_ptl, src_ptl);
++		return -EAGAIN;
++	}
++
++	pte = ptep_get_and_clear(mm, src_addr, src_pte);
++	set_pte_at(mm, dst_addr, dst_pte, pte);
++	double_pt_unlock(dst_ptl, src_ptl);
++
++	return PAGE_SIZE;
++}
++
+ static int move_zeropage_pte(struct mm_struct *mm,
+ 			     struct vm_area_struct *dst_vma,
+ 			     struct vm_area_struct *src_vma,
+@@ -1243,6 +1273,9 @@
+ 	struct folio *src_folio = NULL;
+ 	struct mmu_notifier_range range;
+ 	long ret = 0;
++	swp_entry_t memcomp_checked_entry = { };
++	bool memcomp_token_checked = false;
++	struct memcomp_ref memcomp_checked_ref = { };
+ 
+ 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
+ 				src_addr, src_addr + len);
+@@ -1396,6 +1430,65 @@
+ 		struct folio *folio = NULL;
+ 
+ 		entry = pte_to_swp_entry(orig_src_pte);
++		if (is_memcomp_entry(entry)) {
++			int resident;
++
++			if (!pte_swp_exclusive(orig_src_pte)) {
++				ret = -EBUSY;
++				goto out;
++			}
++			if (!swp_offset(entry)) {
++				ret = move_memcomp_pte(mm, dst_addr, src_addr,
++						       dst_pte, src_pte,
++						       orig_dst_pte, orig_src_pte,
++						       dst_ptl, src_ptl);
++				goto out;
++			}
++			if (!memcomp_token_checked ||
++			    memcomp_checked_entry.val != entry.val) {
++				struct vm_fault vmf;
++
++				if (memcomp_checked_ref.slot)
++					memcomp_entry_resident_put(&memcomp_checked_ref);
++				pte_unmap(src_pte);
++				pte_unmap(dst_pte);
++				src_pte = dst_pte = NULL;
++				resident = memcomp_entry_resident_get(
++					swp_offset(entry), &memcomp_checked_ref);
++				if (resident < 0) {
++					ret = resident;
++					goto out;
++				}
++				if (resident) {
++					vmf = (struct vm_fault) {
++						.vma = src_vma,
++						.address = src_addr,
++						.pgoff = linear_page_index(src_vma,
++									   src_addr),
++						.pmd = src_pmd,
++						.orig_pte = orig_src_pte,
++					};
++					ret = memcomp_restore_resident(
++						&vmf, &memcomp_checked_ref);
++					memcomp_token_checked = false;
++					if (!ret)
++						goto retry;
++					goto out;
++				}
++				if (!memcomp_checked_ref.slot) {
++					ret = -EAGAIN;
++					goto out;
++				}
++				memcomp_checked_entry = entry;
++				memcomp_token_checked = true;
++				goto retry;
++			}
++			ret = move_memcomp_pte(mm, dst_addr, src_addr,
++					       dst_pte, src_pte,
++					       orig_dst_pte, orig_src_pte,
++					       dst_ptl, src_ptl);
++			goto out;
++		}
+ 		if (non_swap_entry(entry)) {
+ 			if (is_migration_entry(entry)) {
+ 				pte_unmap(src_pte);
+@@ -1458,6 +1551,8 @@
+ 	}
+ 
+ out:
++	if (memcomp_checked_ref.slot)
++		memcomp_entry_resident_put(&memcomp_checked_ref);
+ 	if (src_folio) {
+ 		folio_unlock(src_folio);
+ 		folio_put(src_folio);
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -16,6 +16,7 @@
+ #include <linux/swap.h>
+ #include <linux/sched/mm.h>
+ #include <linux/swapops.h>
++#include <linux/memcomp.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/page_idle.h>
+ #include <linux/page_size_compat.h>
+@@ -739,7 +740,26 @@
+ 	} else if (is_swap_pte(ptent)) {
+ 		swp_entry_t swpent = pte_to_swp_entry(ptent);
+ 
++#ifdef CONFIG_MEMCOMP
++		if (is_memcomp_entry(swpent)) {
++			int mapcount;
++
++			if (memcomp_entry_stat(swp_offset(swpent),
++					       NULL, &mapcount)) {
++				mss->swap += PAGE_SIZE;
++				if (mapcount >= 2) {
++					u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
++
++					do_div(pss_delta, mapcount);
++					mss->swap_pss += pss_delta;
++				} else {
++					mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
++				}
++			}
++		} else if (!non_swap_entry(swpent)) {
++#else
+ 		if (!non_swap_entry(swpent)) {
++#endif
+ 			int mapcount;
+ 
+ 			mss->swap += PAGE_SIZE;
