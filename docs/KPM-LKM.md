@@ -460,6 +460,17 @@ oops 区里也可能混着历史记录，只认 `KPLKM_STAGE_` 前缀；`_7_befo
 就是阶段名）。改 `kp_abort_stage=N` 重装一次 ko 再试，就是一次「设备重启换一个
 二分点」的阶段二分。
 
+**小技巧**：`kp_abort_stage` 的权限是 `0644`，装载后也可以直接写
+`/sys/module/kernelpatch/parameters/kp_abort_stage`，所以二分阶段时**不必每次重装
+ko**：
+
+```sh
+echo 7 > /sys/module/kernelpatch/parameters/kp_abort_stage   # 下次 load 在 stage 7 panic
+cat /sys/module/kernelpatch/parameters/kp_abort_stage        # 确认当前值
+```
+
+值是在 `kp_load_module()` 执行时读的，改完再 `ksud kpm load` 就生效。
+
 **不 panic 的读法**（`kp_abort_stage` 默认 0，行为和 M2.1 完全一致，只多 9 行
 `pr_info`）：正常装载时 `dmesg` 里是一串连续的
 
