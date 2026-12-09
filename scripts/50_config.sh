@@ -205,6 +205,15 @@ if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_KPM:-true}" = "true" ]; then
 	cat "${SUKISU_FRAGMENT}" >>"${DEFCONFIG}"
 fi
 
+# The QEMU writeback scenarios that need a real block device: virtio-blk
+# behind blkdebug (error injection) and ext4 (the swapfile extents).  The
+# vendor defconfig ships both as modules, and modules cannot be loaded by the
+# freestanding /init, so they are built in - for those two runs only.
+if [ "${KSU_IN_TREE}" = "true" ] && [ "${QEMU_WB_DEVICES:-false}" = "true" ]; then
+	printf '\n# --- QEMU writeback block devices ---\n' >>"${DEFCONFIG}"
+	cat "${WB_FRAGMENT}" >>"${DEFCONFIG}"
+fi
+
 # The Qualcomm platform drivers are optional: the stock kernel of the device
 # does not export their symbols either, so the faithful reproduction keeps
 # them off.  VENDOR_PLATFORM_DRIVERS=true turns them on.
@@ -241,4 +250,4 @@ if grep -q '^CONFIG_UNUSED_KSYMS_WHITELIST' "${DEFCONFIG}"; then
 fi
 
 log "configuration applied"
-grep -E '^(CONFIG_LOCALVERSION|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_ZRAM|CONFIG_ZRAM_MULTI_COMP|CONFIG_ZRAM_TRACK_ENTRY_ACTIME|CONFIG_ZRAM_DEF_COMP_LZ4KD|CONFIG_ZSWAP|CONFIG_MEMCOMP|CONFIG_ZSMALLOC|CONFIG_ZSMALLOC_CHAIN_SIZE|CONFIG_CRYPTO_LZ4KD|CONFIG_KSU|CONFIG_KPM|CONFIG_WSF)' "${DEFCONFIG}" | sed 's/^/    /' || true
+grep -E '^(CONFIG_LOCALVERSION|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_ZRAM|CONFIG_ZRAM_MULTI_COMP|CONFIG_ZRAM_TRACK_ENTRY_ACTIME|CONFIG_ZRAM_DEF_COMP_LZ4KD|CONFIG_ZSWAP|CONFIG_MEMCOMP|CONFIG_ZSMALLOC|CONFIG_ZSMALLOC_CHAIN_SIZE|CONFIG_CRYPTO_LZ4KD|CONFIG_KSU|CONFIG_KPM|CONFIG_WSF|CONFIG_EXT4_FS|CONFIG_VIRTIO_BLK|CONFIG_VIRTIO_PCI)' "${DEFCONFIG}" | sed 's/^/    /' || true

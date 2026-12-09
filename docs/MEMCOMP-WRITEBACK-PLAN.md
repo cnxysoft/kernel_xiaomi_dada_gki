@@ -161,6 +161,45 @@ hang 或 oops 即失败。**补充判据（swapfile-recon 实测）**：内存�
 在早期实现里出现过（fault 前取计数快照，读到的是 0）。`70_qemu_boot.sh` 现在把该
 判据实现为 `WB_VERDICT=no-readback` 并直接 `exit 1`。
 
+### 3.3.1 场景与逐场景判据（`QEMU_WB_SCENARIO`）
+
+上面 ①–④ 是性质，落地成五个 QEMU 场景，每个场景一条 boot、一个 `WB_VERDICT`。
+任一判据不满足即 `WB_VERDICT` 取表中"失败值"，脚本以非 0 退出（这是 harness
+"exit 0 = 只代表 harness 自身没坏"约定的唯一例外，注释写在脚本头部）。
+
+| 场景 | 设备/注入 | 通过判据 | 失败值 |
+| --- | --- | --- | --- |
+| `basic` | brd `/dev/ram0`，`memcomp.wb_type=0` | `settled>0`、`mismatches==0`、`write_errors==0`、`readback==settled`、触发前 `pswpout==0 && SwapUsed==0`（普通换出没碰专用设备，性质①）、`enabled==1` | `no-writeback` / `corrupted` / `io-errors` / `no-readback` / `plain-swap-io` / `swap-used-before-writeback` |
+| `control` | 同 `basic` 但 **cmdline 无 `memcomp.wb_type=`** | `target_type==-1`（`writeback` 显示 -1）、`enabled==0`、trigger `write()` 返回 `-ENODEV`、`settled/migrated/written/write_errors/reverted/readback` 全 0、页仍全对、`SwapUsed==0` | `control-writeback-enabled` / `control-trigger-accepted` / `control-leak` / `control-swap-used` / `corrupted` |
+| `fail` | virtio-blk `/dev/vda`（宿主预写 swap header）+ `blkdebug` `inject-error` `event=write_aio` `errno=5`（**无 `once`，所有写都 EIO**） | `settled==0`、`write_errors>0`、`reverted>0`、`pool_bytes_freed==0`、`readback==0`（条目回到 STORED，从 zsmalloc 读回）、`mismatches==0`（性质②：写失败不丢数据） | `unexpected-settle` / `no-write-error` / `no-revert` / `pool-leak` / `device-read` / `corrupted` |
+| `swapoff` | brd + `memcomp.wb_type=0`，settle 后、fault 前 `swapoff("/dev/ram0")` | `swapoff rc==0`、`swapoff_entries>0`、`swapoff_fail==0`、之后 `readback==0`（全部回到 zsmalloc）、`mismatches==0`、`settled>0`（性质③） | `swapoff-failed`（`-EBUSY` 且 walk 计数 0）/ `swapoff-walk-empty` / `swapoff-errors` / `still-on-device` / `corrupted` |
+| `swapfile` | virtio-blk `/dev/vda` 上 ext4 根盘 → guest 建 `/mnt/swapfile`（`fallocate` + 写 swap header + 全量写零 + `fsync`，让 extent 变 written）→ `swapon` 该文件 | `settled>0`、`write_errors==0`、`pswpout` 增量 `>0`（写经过 `swap_page_sector()`/`offset_to_swap_extent()`，性质④）、`readback>0`、`mismatches==0` | `no-writeback` / `io-errors` / `no-swap-io` / `no-readback` / `corrupted` |
+
+`fail`/`swapfile` 场景需要把 vendor defconfig 里的 `VIRTIO=m`、`VIRTIO_PCI=m`、
+`VIRTIO_BLK=m` 变成 `=y`，由 `config/vendor-memcomp-qemu-wb.config` 承担，并且只在
+`QEMU_WB_DEVICES=true`（workflow 里由 scenario 推导）时追加，默认构建不受影响。
+ext4 不在该 fragment 里：vendor defconfig 本来就是 `CONFIG_EXT4_FS=y`，把它写进
+fragment 反而会被 `50_config.sh` 先删掉上游行再追加，且删掉就会让
+`drivers/kernelsu` 的 `nuke_ext4_sysfs()` 引用不到 `ext4_unregister_sysfs`
+（run 48397349605/48397365741 的链接失败就是这么来的）。
+
+### 3.5 怎么跑（本地与 CI）
+
+```bash
+# 单个场景，本地有 Image 时
+QEMU_WRITEBACK=true QEMU_WB_SCENARIO=fail bash scripts/70_qemu_boot.sh
+
+# CI：一个场景一条 run（并行跑，约 15-20 分钟）
+gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
+  -f use_memcomp=true -f use_lz4kd=true -f kernel_name=Mi15-Dada-WB-fail \
+  -f use_qemu_boot=true -f qemu_init_mode=idle \
+  -f use_qemu_writeback=true -f qemu_wb_scenario=fail
+```
+
+`QEMU_WRITEBACK=true` 不带 `QEMU_WB_SCENARIO` 等价于 `basic`。artifacts 里
+`qemu-*.log` 的关键行以 `QEMU-BOOT: WB:` 开头，`qemu-*.summary.txt` 里有
+`writeback test: <verdict>`。
+
 ### 3.4 验收记录（每次 CI/QEMU 后回填）
 
 | 里程碑 | CI run | 关键日志行 | 结论 |
@@ -318,7 +357,11 @@ S1 落地后仍然没有的部分（与 S0 时相比，`writeback.h`/`writeback_
 - 补丁：`patches/memcomp/0007-memcomp-writeback-observability.patch`，由
   `scripts/35_apply_memcomp.sh` 按文件名顺序自动收集，无需改脚本。
 - CI：`gh workflow run Build_Kernel.yml --ref <branch> -f use_memcomp=true
-  -f use_lz4kd=false -f kernel_name=Mi15-Dada-Memcomp`，需要 QEMU 时加
-  `-f use_qemu_boot=true -f qemu_init_mode=pressure`。
+  -f use_lz4kd=true -f kernel_name=Mi15-Dada-Memcomp`。**`use_lz4kd` 必须是
+  `true`**：workflow 的 memcomp job 硬编码了 `MEMCOMP_WITH_ZRAM: "true"`（保留
+  内建 zram 供 Android 的 `/dev/zram0`），而 `scripts/35_apply_memcomp.sh` 断言
+  共存变体需要 `USE_LZ4KD=true`。QEMU 冒烟加 `-f use_qemu_boot=true
+  -f qemu_init_mode=pressure`，写回性质测试加 `-f use_qemu_writeback=true
+  -f qemu_wb_scenario=<basic|control|fail|swapoff|swapfile>`（见 §3.5）。
 - 读观测：`cat /sys/kernel/mm/memcomp/user_events`、
   `cat /sys/kernel/mm/memcomp/writeback`。
