@@ -113,13 +113,23 @@ for f in mm/memcomp.c include/linux/memcomp.h mm/memcomp_rmap.h \
 done
 grep -qF 'config MEMCOMP' "${KDIR}/mm/Kconfig" || die "config MEMCOMP missing from mm/Kconfig"
 grep -qF 'obj-$(CONFIG_MEMCOMP)' "${KDIR}/mm/Makefile" || die "mm/memcomp.o missing from mm/Makefile"
-grep -qF 'SWP_MEMCOMP' "${KDIR}/include/linux/swap.h" || die "SWP_MEMCOMP missing from include/linux/swap.h"
-grep -qF 'is_memcomp_entry' "${KDIR}/include/linux/swapops.h" || die "is_memcomp_entry missing from include/linux/swapops.h"
-grep -qF 'is_memcomp_entry' "${KDIR}/mm/memory.c" || die "memcomp handling missing from mm/memory.c"
-grep -qF 'is_memcomp_entry' "${KDIR}/mm/swapfile.c" || die "memcomp handling missing from mm/swapfile.c"
-grep -qF 'memcomp_available' "${KDIR}/mm/vmscan.c" || die "memcomp hook missing from mm/vmscan.c"
 NHEADERS="$(find "${KDIR}/mm/memcomp" -maxdepth 1 -name '*.h' | wc -l | tr -d ' ')"
 [ "${NHEADERS}" -ge 27 ] || die "expected 27 memcomp headers, found ${NHEADERS}"
+
+# A bisect build only carries part of the series, so the checks that belong to
+# the later patches are gated on the limit (default: the whole series).
+LIMIT_N="${MEMCOMP_PATCH_LIMIT:-99}"
+if [ "${LIMIT_N}" -ge 2 ]; then
+	grep -qF 'SWP_MEMCOMP' "${KDIR}/include/linux/swap.h" || die "SWP_MEMCOMP missing from include/linux/swap.h"
+	grep -qF 'is_memcomp_entry' "${KDIR}/include/linux/swapops.h" || die "is_memcomp_entry missing from include/linux/swapops.h"
+	grep -qF 'is_memcomp_entry' "${KDIR}/mm/swapfile.c" || die "memcomp handling missing from mm/swapfile.c"
+fi
+if [ "${LIMIT_N}" -ge 3 ]; then
+	grep -qF 'memcomp_available' "${KDIR}/mm/vmscan.c" || die "memcomp hook missing from mm/vmscan.c"
+fi
+if [ "${LIMIT_N}" -ge 4 ]; then
+	grep -qF 'is_memcomp_entry' "${KDIR}/mm/memory.c" || die "memcomp handling missing from mm/memory.c"
+fi
 
 log "memcomp integrated"
 log "  remember to build with MEMCOMP=true so config/vendor-memcomp.config is used"
