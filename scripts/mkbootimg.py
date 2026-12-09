@@ -258,7 +258,15 @@ def main() -> None:
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--cmdline", default="")
-    ap.add_argument("--header-version", type=int, default=3, choices=(3, 4))
+    ap.add_argument(
+        "--header-version",
+        type=int,
+        default=4,
+        choices=(3, 4),
+        help="header version of the synthesised image; v4 is the default "
+             "because the Xiaomi 15 (dada) bootloader rejects a v3 boot image "
+             "(it flashes fine but drops back to fastboot)",
+    )
     ap.add_argument("--os-version", type=parse_os_version, default=parse_os_version("15.0.0"))
     ap.add_argument("--os-patch-level", type=parse_os_patch_level, default=parse_os_patch_level("2026-01"))
     ap.add_argument(

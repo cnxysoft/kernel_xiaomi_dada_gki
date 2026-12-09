@@ -718,7 +718,8 @@ zstd compression level parameter: present
 
 补丁本身把原来写死的 level 3 换成一个带 clamp 的 module param，**默认行为与原厂完全一致**，
 唯一的新东西是一个可调参数和 `READ_ONCE()` 读取。除非它引入了编译期之外的运行期问题
-（可能性很低），它不是上一轮起不来的原因。产物在 `artifacts/vendortrace-zstdneg/`。
+（可能性很低），它不是上一轮起不来的原因。产物曾放在 `artifacts/vendortrace-zstdneg/`，
+清理时已随其余 vendortrace 目录一起删除，需要复现时重跑工作流即可。
 
 > 厂商底座上这个补丁由工作流输入 `vendor_zstd_neg` 控制，**默认开**；
 > 二分那一阵子曾经默认关过（用来隔离变量），主线底座定下来之后改回默认开。
@@ -836,10 +837,11 @@ zram、zswap、`dm-zsmalloc`、以及大量用到 zsmalloc 的文件系统与 bi
 V3 的 `zsmalloc` 与 `lzo_rle` 字面量消失，就是黑名单被成功摘掉的直接证据；
 `zram` 剩下的两处来自 zram 驱动自身（V4 同样有两处，但 V4 根本没有 lz4kd 补丁）。
 
-五个可刷镜像统一放在
+五个可刷镜像曾放在
 `.worktrees/bootfix/artifacts/bisect-2026-12-08/`，
 全部是**原厂 header + 我们的内核**（用 `scripts/mkbootimg.py --stock` 重打包），
-刷法与真机验证过的那次完全一致。
+刷法与真机验证过的那次完全一致。bootfix 工作树清理时镜像已删除，只留下当时录下的
+真机证据 `artifacts/evidence/bootfix/evidence-v2-device.txt`，需要重刷时按上面的方法重打包即可。
 
 真正的判读要等真机结果，判读矩阵见 `docs/FLASHING.md` 第 6.1 节。
 

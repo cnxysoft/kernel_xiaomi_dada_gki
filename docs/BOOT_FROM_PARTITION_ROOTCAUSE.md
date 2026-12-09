@@ -219,3 +219,20 @@ sys.boot.reason           = bootloader
   `step52_final_state.txt`（最终状态与三分区 sha256）。
 - 仓库内回归测试：`scripts/selftest_avb_footer.sh`（正/负样本、二次加 footer 幂等、
   缺 avbtool 必须失败）。
+
+## 7. 追加：boot header 必须是 v4（2026-12-09 真机实测）
+
+AVB footer 修好之后，CI 产物仍然起不来，原因不在 footer 而在 **boot image header 版本**：
+
+| 镜像 | header | 结果 |
+|---|---|---|
+| CI 从零合成（`80_package.sh` 旧默认 `BOOT_HEADER_VERSION=3`） | v3，1580 字节 | fastboot 写入成功，`fastboot reboot` 后约十秒回到 fastboot |
+| 同一个内核用原厂 header 重打（`mkbootimg.py --stock boot-stockheader.img` + `add_avb_footer.sh`） | v4，1584 字节 | 正常启动 |
+
+两次的 AVB footer 都通过了 `check_avb_footer.py`（footer 1.0、链式 vbmeta、三个 build prop 齐全），
+所以差异只能在 header：dada 的引导器只接受 v4 的 boot 分区镜像。v4 比 v3 多 4 字节
+（`signature_size`，写 0 即可，解锁设备不校验 GKI 签名）。
+
+修法：`scripts/80_package.sh` 的 `BOOT_HEADER_VERSION` 默认改为 4，`mkbootimg.py` 的
+`--header-version` 默认也改为 4，并在打包断言里保留 `header_version` 校验；
+有 `STOCK_BOOT` 时依旧逐字节沿用原厂 header（那条路径本来就产出 v4）。
