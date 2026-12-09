@@ -8,15 +8,16 @@ MODDIR=${MODPATH:-/data/adb/modules/mem_control}
 STATE_DIR=/data/adb/mem_control
 CFG="$STATE_DIR/config.env"
 
-ui_print "- 安装 内核控制模块 (Mem Control) v2.1.0"
+ui_print "- 安装 内核控制模块 (Mem Control) v2.1.1"
 
 mkdir -p "$STATE_DIR" 2>/dev/null
 
 if [ ! -f "$CFG" ]; then
-	# No boot switches: a saved configuration is restored on every boot, and
-	# "unlock" (ENABLED=0) turns that restore off.
+	# No boot switches: a saved configuration is restored on every boot.
+	# ENABLED=0 by default: the WSF lock is only re-applied after the user
+	# explicitly presses "应用并固定" (or "取消固定" resets it to 0 again).
 	cat >"$CFG" <<'EOF'
-ENABLED=1
+ENABLED=0
 WSF=150
 SWAPPINESS_ENABLED=1
 SWAPPINESS=150

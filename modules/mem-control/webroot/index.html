@@ -573,6 +573,7 @@
 
     <div class="actions" style="grid-template-columns:1fr;">
       <button class="btn btn-primary" id="btnZramApply" disabled>应用</button>
+      <button class="btn btn-secondary" id="btnZramReset" disabled>清除压缩器设置</button>
     </div>
   </div>
 
@@ -893,7 +894,9 @@
     }
 
     const pendingPrimary = !!(cfgPrimary && active && cfgPrimary !== active);
-    const pendingSecondary = secSupported && ((cfgSecondary || "") !== secActive);
+    // Only a saved secondary can be "pending": an empty value means "no
+    // secondary was ever asked for", which is not a mismatch with the kernel.
+    const pendingSecondary = !!(cfgPrimary && secSupported) && ((cfgSecondary || "") !== secActive);
     const pending = present && (pendingPrimary || pendingSecondary);
     const pendNote = $("zramPendingNote");
     if (pendNote) pendNote.classList.toggle("show", pending);
@@ -911,6 +914,7 @@
     if (applyBtn) applyBtn.textContent = initialized ? "切换并重置" : "应用";
     lockBtn("btnZramApply", !present || !list.length || !pickedAlgo || (initialized && !changed));
     lockBtn("btnRecompSave", !present);
+    lockBtn("btnZramReset", !present);
     return pending;
   }
 
@@ -1104,7 +1108,7 @@
 
   function setBusy(b) {
     busy = !!b;
-    ["btnApply", "btnUnlock", "btnRefresh", "btnZramApply", "btnZstdApply", "btnZstdReset", "btnRecompSave"]
+    ["btnApply", "btnUnlock", "btnRefresh", "btnZramApply", "btnZramReset", "btnZstdApply", "btnZstdReset", "btnRecompSave"]
       .forEach((id) => {
         const el = $(id);
         if (el) el.disabled = busy || !!el._locked;
@@ -1145,27 +1149,53 @@
 
   async function doUnlock() {
     const ok = window.confirm(
-      "取消所有固定？\n\n" +
-      "这会解除 WSF / swappiness 固定、清除已保存的压缩器与等级设置，并停止冷页重压缩；重启后不会恢复任何设置。\n\n" +
+      "取消 WSF / swappiness 固定？\n\n" +
+      "这只会解除 WSF 与 swappiness 的固定，重启后不再重新固定。\n\n" +
+      "压缩器、冷页参数与 zstd 等级会原样保留，冷页 daemon 继续运行；要清除它们请用 zram 卡里的「清除压缩器设置」。\n\n" +
       "确定继续？"
     );
     if (!ok) return;
     setBusy(true);
     try {
       const data = await runCtl("unlock 70");
-      // unlock drops the saved compressors and zstd level: clear the local
-      // picks so the card does not keep showing a configuration that is gone.
+      // The compressor setup survives "unlock": resync the local picks with
+      // the configuration that is still saved.
+      pickedAlgo = (data.config && data.config.zram_algo) || "";
+      pickedAlgo2 = null;
+      pickedPrio = "";
+      recompDirty = false;
+      render(data, false);
+      toast("已取消固定：WSF/swappiness 已解锁，压缩器设置与冷页 daemon 保留");
+    } catch (e) {
+      toast("取消失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doZramReset() {
+    const ok = window.confirm(
+      "清除已保存的压缩器设置？\n\n" +
+      "这会删除保存的主/二级压缩器与 zstd 等级，并停止冷页重压缩 daemon。\n\n" +
+      "当前正在运行的 zram 不受影响（继续用现有压缩器），下次开机会回到内核默认。\n\n" +
+      "WSF / swappiness 的固定不受影响。\n\n确定继续？"
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const data = await runCtl("zram-reset");
       pickedAlgo = "";
       pickedAlgo2 = null;
       pickedPrio = "";
       pickedLevel = "";
       recompDirty = false;
       render(data, false);
-      toast("已取消固定：WSF/swappiness 已解锁，压缩器与等级设置已清除，冷页 daemon 已停止");
+      toast("已清除压缩器设置，冷页 daemon 已停止");
     } catch (e) {
-      toast("取消失败: " + e.message, true);
+      toast("清除失败: " + e.message, true);
     } finally {
       setBusy(false);
+      refresh(false);
     }
   }
 
@@ -1276,6 +1306,7 @@
   $("btnUnlock").addEventListener("click", doUnlock);
   $("btnZramApply").addEventListener("click", doZramApply);
   $("btnRecompSave").addEventListener("click", doRecompSave);
+  $("btnZramReset").addEventListener("click", doZramReset);
   $("btnZstdApply").addEventListener("click", doZstdApply);
   $("btnZstdReset").addEventListener("click", doZstdReset);
   ["recompIdle", "recompThresh", "recompInterval"].forEach((id) => {

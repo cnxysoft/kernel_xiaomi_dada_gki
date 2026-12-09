@@ -10,10 +10,11 @@
 # Every command prints one JSON object on stdout.  The WebUI parses it with
 # JSON.parse(), so the output has to stay valid JSON even on failures.
 #
-# There is no "apply on boot" switch: saving the configuration (apply /
-# zram-apply / zstd-apply) is the persistent state and is restored on every
-# boot; "unlock" (取消固定) sets ENABLED=0 and the boot path then restores
-# nothing.
+# There is no "apply on boot" switch: saving a setting is the persistent
+# state.  ENABLED only says whether the WSF/swappiness lock is re-applied on
+# boot ("unlock" 取消固定 sets it to 0); the compressors and the zstd level
+# are restored whenever their own keys are non-empty, so releasing the WSF
+# lock does not silently drop the zram setup.
 #
 # Only POSIX sh is used here, and only toybox/busybox applets.
 
@@ -51,7 +52,7 @@ ZSTD_PARAM="/sys/module/zstd/parameters/comp_level"
 
 # ---------------------------------------------------------------- defaults
 
-ENABLED=1
+ENABLED=0
 WSF=150
 SWAPPINESS_ENABLED=1
 SWAPPINESS=150
@@ -931,6 +932,19 @@ cmd_apply() {
 	cmd_status
 }
 
+# "zram-reset": drop the saved compressors and the zstd level, and stop the
+# cold-page daemon.  It does not touch the WSF/swappiness lock.
+cmd_zram_reset() {
+	load_cfg
+	stop_daemon
+	ZRAM_ALGO_SEL=""
+	ZRAM_ALGO2_SEL=""
+	ZSTD_LEVEL=""
+	save_cfg
+	log "zram-reset ok: cleared the saved compressors and the zstd level"
+	cmd_status
+}
+
 cmd_unlock() {
 	load_cfg
 	_restore=${1:-70}
@@ -938,15 +952,16 @@ cmd_unlock() {
 	[ "$_restore" -ge 10 ] && [ "$_restore" -le 500 ] || _restore=70
 
 	unlock_lock "$_restore"
+
+	# "取消固定" releases the WSF and swappiness pins and stops the boot path
+	# from re-applying them.  The compressor setup is a separate choice, so
+	# its keys and the cold-page daemon are deliberately left alone: only an
+	# explicit "zram-reset" clears those.
+	WSF=$_restore
+	SWAPPINESS_LOCK=0
 	ENABLED=0
-	# "unlock" means nothing is restored on the next boot: drop the zram and
-	# zstd wishes too, otherwise a reboot would quietly bring the lock back.
-	ZRAM_ALGO_SEL=""
-	ZRAM_ALGO2_SEL=""
-	ZSTD_LEVEL=""
-	stop_daemon
 	save_cfg
-	log "unlock ok: restored wsf=$_restore, cleared the boot configuration"
+	log "unlock ok: restored wsf=$_restore, released the WSF/swappiness lock"
 
 	cmd_status
 }
@@ -1119,7 +1134,6 @@ cmd_zram_config() {
 	fi
 	ZRAM_ALGO2_SEL=$_s
 	ZRAM_ALGO2_PRIO=$_prio
-	ENABLED=1
 	save_cfg
 	log "zram: configured primary=${_p:-kernel default} secondary=${_s:-none} prio=$_prio"
 	cmd_status
@@ -1132,8 +1146,8 @@ cmd_zram_config() {
 # unlock or a configuration change stops it.
 cmd_daemon() {
 	load_cfg
-	if [ "$ENABLED" != "1" ] || [ -z "$ZRAM_ALGO2_SEL" ]; then
-		log "daemon: nothing to do (enabled=$ENABLED secondary=${ZRAM_ALGO2_SEL:-none})"
+	if [ -z "$ZRAM_ALGO2_SEL" ]; then
+		log "daemon: nothing to do (secondary=${ZRAM_ALGO2_SEL:-none})"
 		return 0
 	fi
 	if ! zram_idle_supported; then
@@ -1146,7 +1160,7 @@ cmd_daemon() {
 	while :; do
 		sleep "$RECOMP_INTERVAL"
 		load_cfg
-		if [ "$ENABLED" != "1" ] || [ -z "$ZRAM_ALGO2_SEL" ]; then
+		if [ -z "$ZRAM_ALGO2_SEL" ]; then
 			log "daemon: the configuration changed, stopping"
 			break
 		fi
@@ -1194,8 +1208,7 @@ cmd_zstd_apply() {
 	fi
 
 	ZSTD_LEVEL=$_level
-	# Applying a setting is the persistent state.
-	ENABLED=1
+	# A saved level is the persistent state; ENABLED only gates the WSF lock.
 	save_cfg
 	log "zstd: level set to $_level"
 	cmd_status
@@ -1215,34 +1228,28 @@ cmd_cfg_set() {
 		'' | *[!a-z0-9_-]*) fail "invalid compression algorithm name" ;;
 		esac
 		ZRAM_ALGO_SEL=$_val
-		ENABLED=1
 		;;
 	zram_algo2)
 		case "$_val" in
 		'' | *[!a-z0-9_-]*) fail "invalid compression algorithm name" ;;
 		esac
 		ZRAM_ALGO2_SEL=$_val
-		ENABLED=1
 		;;
 	zram_algo2_prio)
 		is_uint "$_val" && [ "$_val" -ge 1 ] && [ "$_val" -le 3 ] || fail "the secondary priority must be 1, 2 or 3"
 		ZRAM_ALGO2_PRIO=$_val
-		ENABLED=1
 		;;
 	recomp_idle)
 		is_uint "$_val" && [ "$_val" -ge 60 ] || fail "the idle threshold must be at least 60 seconds"
 		RECOMP_IDLE=$_val
-		ENABLED=1
 		;;
 	recomp_thresh)
 		is_uint "$_val" || fail "invalid recompression threshold"
 		RECOMP_THRESH=$_val
-		ENABLED=1
 		;;
 	recomp_interval)
 		is_uint "$_val" && [ "$_val" -ge 60 ] || fail "the interval must be at least 60 seconds"
 		RECOMP_INTERVAL=$_val
-		ENABLED=1
 		;;
 	zstd_level)
 		if [ -n "$_val" ]; then
@@ -1252,7 +1259,6 @@ cmd_cfg_set() {
 			fi
 		fi
 		ZSTD_LEVEL=$_val
-		ENABLED=1
 		;;
 	*)
 		fail "unknown config key: ${_key:-<empty>}"
@@ -1312,8 +1318,8 @@ cmd_boot() {
 	fi
 
 	# There is no separate "apply on boot" switch: a saved configuration
-	# means the user applied it, so it is restored.  ENABLED=0 (取消固定)
-	# means the boot path restores nothing.
+	# is restored.  ENABLED=0 (取消固定) only skips re-applying the WSF lock;
+	# the compressor setup below has its own keys and is restored anyway.
 	if [ "$ENABLED" = "1" ]; then
 		# The vendor init scripts write these knobs during boot, so wait
 		# until the system is up before locking anything.
@@ -1331,20 +1337,18 @@ cmd_boot() {
 	fi
 
 	# The zstd level is a plain module parameter: restoring it is always safe.
-	if [ "$ENABLED" = "1" ] && [ -n "$ZSTD_LEVEL" ] && zstd_present; then
+	if [ -n "$ZSTD_LEVEL" ] && zstd_present; then
 		printf '%s\n' "$ZSTD_LEVEL" >"$ZSTD_PARAM" 2>/dev/null ||
 			log "boot: could not restore the zstd level"
 	fi
 
 	# Last attempt for the compressor: post-fs-data tried while the device
 	# was certainly empty, this one covers a slow zram setup.
-	if [ "$ENABLED" = "1" ]; then
-		boot_zram_algo || true
-	fi
+	boot_zram_algo || true
 
 	# Start the cold-page recompression daemon when a secondary compressor
 	# is configured.  It is stopped by "unlock" and by a configuration change.
-	if [ "$ENABLED" = "1" ] && [ -n "$ZRAM_ALGO2_SEL" ] && zram_idle_supported; then
+	if [ -n "$ZRAM_ALGO2_SEL" ] && zram_idle_supported; then
 		stop_daemon
 		( nohup sh "$0" daemon >/dev/null 2>&1 & ) 2>/dev/null || true
 	fi
@@ -1368,10 +1372,6 @@ cmd_early_boot() {
 		load_cfg
 	fi
 
-	if [ "$ENABLED" != "1" ]; then
-		log "early-boot: nothing to restore"
-		exit 0
-	fi
 	if [ ! -d "$ZRAM_DEV" ]; then
 		log "early-boot: no zram device"
 		exit 0
@@ -1433,6 +1433,7 @@ zram-config)
 	shift
 	cmd_zram_config "$@"
 	;;
+zram-reset) cmd_zram_reset ;;
 zstd-apply)
 	shift
 	cmd_zstd_apply "$@"
