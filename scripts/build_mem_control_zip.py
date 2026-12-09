@@ -11,7 +11,7 @@ on Windows.
 
 Usage:
     python3 scripts/build_mem_control_zip.py [--src modules/mem-control]
-                                                [--out artifacts/mem_control-v2.0.3.zip]
+                                                [--out artifacts/mem_control-v2.1.0.zip]
 """
 
 import argparse
@@ -67,7 +67,7 @@ def mode_of(rel):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--src", default="modules/mem-control")
-    parser.add_argument("--out", default="artifacts/mem_control-v2.0.3.zip")
+    parser.add_argument("--out", default="artifacts/mem_control-v2.1.0.zip")
     args = parser.parse_args()
 
     src = os.path.abspath(args.src)

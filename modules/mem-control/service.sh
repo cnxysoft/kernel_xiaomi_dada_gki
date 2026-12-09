@@ -5,11 +5,12 @@
 # /data/adb/mem_control/config.env is restored here when ENABLED=1:
 #   * the WSF lock and swappiness
 #   * the zstd level
-#   * the zram compressor - only while the device is still empty, because the
-#     kernel refuses a compressor change on an initialized device.
+#   * the zram compressors (primary and secondary) and the cold page
+#     recompression daemon.
 #
-# The zram device is NEVER reset at boot: a reset drops the whole zram
-# content, and that must never happen behind the user's back.
+# The secondary compressor can only be registered while zram is empty, so the
+# early stage (post-fs-data.sh) rebuilds zram once when the configuration asks
+# for it - at boot, never while swap is in use.
 
 MODDIR=${0%/*}
 CTL="$MODDIR/bin/memctl.sh"

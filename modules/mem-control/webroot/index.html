@@ -258,6 +258,37 @@
     border-color: rgba(56, 189, 248, 0.5);
   }
   .algo.selected:not(.current) .tag { color: var(--accent); opacity: 0.9; }
+  .algo.disabled {
+    opacity: 0.42; cursor: not-allowed;
+    border-style: dashed; background: transparent;
+  }
+  .algo.disabled:active { transform: none; }
+  .algo.disabled .tag { color: var(--muted); }
+
+  .subhead { font-size: 13px; font-weight: 700; margin: 2px 0 8px; }
+  .subhead .hint { font-size: 11px; font-weight: 400; color: var(--muted); margin-left: 6px; }
+  .sect { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 12px; }
+  .field-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 8px 0; font-size: 13px;
+  }
+  .field-row + .field-row { border-top: 1px solid var(--border); }
+  .field-row .desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .num-input, select.sel {
+    background: var(--card-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 7px 9px; font-size: 13px; font-weight: 600;
+    font-family: inherit; width: 104px; text-align: right;
+  }
+  select.sel { width: auto; min-width: 84px; text-align: left; }
+  .num-input:disabled, select.sel:disabled { opacity: 0.45; }
+  .stat-line {
+    display: flex; flex-wrap: wrap; gap: 6px 14px;
+    background: var(--card-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 11px;
+    font-size: 12px; color: var(--muted); margin-bottom: 12px;
+  }
+  .stat-line b { color: var(--text); font-weight: 600; }
 
   .level-grid {
     display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
@@ -325,7 +356,7 @@
         <div class="s" id="zramSizeSub">--</div>
       </div>
       <div class="metric">
-        <div class="k">当前压缩器</div>
+        <div class="k">zram 压缩器组合</div>
         <div class="v" id="zramAlgo">--</div>
         <div class="s" id="zramAlgoSub">--</div>
       </div>
@@ -341,8 +372,13 @@
       </div>
     </div>
 
+    <div class="stat-line" style="margin-top:8px;margin-bottom:0;">
+      <span>冷页重压缩 daemon：<b id="daemonStatusText">--</b></span>
+      <span id="daemonSubText"></span>
+    </div>
+
     <div class="warn-box danger" id="pendingBox">
-      ⚠️ 已切换压缩算法但尚未重置：zram 里已有的页面仍用旧算法压缩，重置后才会全部生效（重置会丢弃现有 swap 内容）。
+      ⚠️ 已保存的压缩器组合与内核当前生效值不一致：zram 里已有的页面仍用旧算法压缩，重置后才会全部生效（重置会丢弃现有 swap 内容）。
     </div>
 
     <div class="info-box hidden" id="zstdMissingBox">
@@ -458,32 +494,85 @@
     </div>
   </div>
 
-  <!-- zram 压缩算法 -->
+  <!-- zram 多级压缩 / 冷页重压缩 -->
   <div class="card">
     <div class="card-head">
-      <div class="card-title">zram 压缩算法</div>
+      <div class="card-title">zram 多级压缩</div>
       <span class="badge info" id="zramBadge">--</span>
+    </div>
+
+    <div class="stat-line">
+      <span>主 <b id="zramPrimaryName">--</b></span>
+      <span>二级 <b id="zramSecondaryName">--</b></span>
+      <span>daemon <b id="zramDaemonName">--</b></span>
     </div>
 
     <div class="info-box" id="zramInfo">
       算法列表直接读自 <b>/sys/block/zram0/comp_algorithm</b>，只列出当前内核真正编译进去的算法，不写死算法名。
     </div>
 
+    <div class="subhead">主压缩器</div>
     <div class="algo-list" id="algoList">
       <span class="info-box" style="width:100%">读取中…</span>
     </div>
 
+    <div class="sect">
+      <div class="subhead">二级压缩器<span class="hint">超时未访问的冷页交给它重压</span></div>
+      <div class="algo-list" id="algo2List">
+        <span class="info-box" style="width:100%">读取中…</span>
+      </div>
+      <div class="info-box hidden" id="algo2UnsupportedNote">
+        <b>本内核不支持（缺 CONFIG_ZRAM_MULTI_COMP）。</b>只能使用主压缩器，二级压缩器与冷页重压缩均不可用。
+      </div>
+      <div class="field-row">
+        <div>二级优先级<div class="desc">内核重压冷页时优先选优先级小的压缩器</div></div>
+        <select class="sel" id="algo2Prio">
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="sect">
+      <div class="subhead">冷页重压缩<span class="hint">只写配置，不重置设备</span></div>
+      <div class="info-box">
+        超过 idle 未访问的页会被二级压缩器重压；threshold 是重压后仍大于该值的页才保留在二级压缩器中。
+      </div>
+      <div class="field-row">
+        <div>idle 超时（秒）<div class="desc">≥ 60，默认 3600</div></div>
+        <input class="num-input" id="recompIdle" type="number" min="60" step="60" value="3600" />
+      </div>
+      <div class="field-row">
+        <div>保留阈值（字节）<div class="desc">默认 2048，重压后仍超过它才留在二级</div></div>
+        <input class="num-input" id="recompThresh" type="number" min="0" step="1" value="2048" />
+      </div>
+      <div class="field-row">
+        <div>daemon 周期（秒）<div class="desc">≥ 60，默认 1800</div></div>
+        <input class="num-input" id="recompInterval" type="number" min="60" step="60" value="1800" />
+      </div>
+      <div class="actions" style="grid-template-columns:1fr;margin-top:10px;">
+        <button class="btn btn-secondary" id="btnRecompSave" disabled>保存冷页参数</button>
+      </div>
+      <div class="info-box" style="margin-top:10px;margin-bottom:0;">
+        保存不会立刻重置设备，也不会立即改写正在运行的 daemon；daemon 每轮都会重新读配置，下次开机按新参数生效。
+      </div>
+    </div>
+
     <div class="warn-box" id="zramPendingNote">
-      ⚠️ 切换只对新写入的页面生效，zram 里已有的页面仍用旧算法。要完全生效需要重置 zram，重置会丢弃现有 swap 内容。
+      ⚠️ 已保存的压缩器组合与内核当前生效值不一致：zram 里已有的页面仍用旧算法，需要「切换并重置」才会全部生效（会丢弃现有 swap 内容）。
+    </div>
+
+    <div class="warn-box" id="zramNoIdleNote">
+      ⚠️ 本内核缺少 CONFIG_ZRAM_TRACK_ENTRY_ACTIME，冷页重压缩 daemon 无法运行，二级压缩器只会保留配置。
     </div>
 
     <div class="info-box" id="zramBootNote">
-      开机早期若 zram 还是空的，会自动写入所选算法；开机路径<b>绝不重置</b> zram（重置会丢 swap 内容）。
+      应用即持久化：压缩器组合与冷页参数会存盘并在下次开机自动恢复；开机路径<b>绝不重置</b> zram（重置会丢 swap 内容）。
     </div>
 
-    <div class="actions equal">
-      <button class="btn btn-secondary" id="btnZramApply" disabled>切换算法</button>
-      <button class="btn btn-danger" id="btnZramReset" disabled>切换并重置</button>
+    <div class="actions" style="grid-template-columns:1fr;">
+      <button class="btn btn-primary" id="btnZramApply" disabled>应用</button>
     </div>
   </div>
 
@@ -495,13 +584,17 @@
     </div>
 
     <div class="info-box" id="zstdInfo">
-      读自 <b>/sys/module/zstd/parameters/comp_level</b>。负数是快速模式（更省 CPU、压缩率低），正数 1–19 是常规等级，默认 3。写入后会回读确认。
+      二级压缩器为 zstd 时用于冷页重压缩的等级，读自 <b>/sys/module/zstd/parameters/comp_level</b>。负数是快速模式（更省 CPU、压缩率低），正数 1–19 是常规等级，默认 3。写入后会回读确认。
+    </div>
+
+    <div class="info-box hidden" id="zstdInactiveNote">
+      二级压缩器不是 zstd，此等级暂不生效：先把 zram 卡的二级压缩器设为 zstd，这个等级才会用于冷页重压缩。
     </div>
 
     <div class="level-grid" id="levelGrid"></div>
 
     <div class="info-box">
-      应用后开机自动恢复所选等级：zstd 等级只是模块参数，恢复它不会丢任何数据。
+      应用即持久化：所选等级会在下次开机自动恢复，不会丢任何数据。
     </div>
 
     <div class="actions">
@@ -547,8 +640,8 @@
   </div>
 
   <div class="foot">
-    Mem Control v2.0.3 · 零后台常驻进程 · 应用即持久化，取消即还原<br />
-    WSF 锁：写入静默成功、内核值保持锁定、随时可解锁
+    Mem Control v2.1.0 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
+    WSF 锁：写入静默成功、内核值保持锁定、随时可解锁 · 应用即持久化，取消即还原
   </div>
 </div>
 
@@ -641,6 +734,13 @@
   // The algorithm the user picked in the UI, and the level they picked.
   let pickedAlgo = "";
   let pickedLevel = "";
+  // Secondary compressor pick. null means "follow the saved configuration",
+  // "" means "explicitly no secondary compressor".
+  let pickedAlgo2 = null;
+  let pickedPrio = "";
+  // True while the user edits the cold-page fields, so a background refresh
+  // does not overwrite what is being typed.
+  let recompDirty = false;
 
   function updatePreview() {
     const wsf = Number($("wsfSlider").value) || 150;
@@ -668,76 +768,164 @@
     $("swpSliderVal").textContent = $("swpSlider").value;
   }
 
-  function renderAlgos(st) {
-    const list = (st.zram && st.zram.algorithms) || [];
-    const active = (st.zram && st.zram.active) || "";
-    const chosen = (st.config && st.config.zram_algo) || "";
-    const initialized = Number(st.zram && st.zram.initialized) === 1;
+  // Renders the whole zram card: primary/secondary compilers, priority and
+  // the cold-page recompression knobs.  Every field is read defensively: the
+  // status JSON may come from an older script, and a missing field must only
+  // degrade the UI, never crash render().
+  function renderZram(st) {
+    const zr = (st && st.zram) || {};
+    const cfg = (st && st.config) || {};
+    const present = Number(zr.present) === 1;
+    const list = Array.isArray(zr.algorithms) ? zr.algorithms : [];
+    const active = zr.active || "";
+    const initialized = Number(zr.initialized) === 1;
+    const secSupported = Number(zr.secondary_supported) === 1;
+    const secActive = zr.secondary_active || "";
+    const idleSupported = Number(zr.idle_supported) === 1;
+    const daemon = Number(zr.daemon_running) === 1;
+
+    const cfgPrimary = cfg.zram_algo || "";
+    const cfgSecondary = cfg.zram_algo2 || "";
+    const cfgPrio = String(cfg.zram_algo2_prio || 1);
+
+    if (!pickedAlgo && (cfgPrimary || active)) pickedAlgo = cfgPrimary || active;
+    if (pickedPrio === "") pickedPrio = cfgPrio;
+    // "" is a valid pick (no secondary), so null is the "follow config" flag.
+    const secChoice = pickedAlgo2 === null ? (cfgSecondary || secActive) : pickedAlgo2;
+
+    const primEl = $("zramPrimaryName");
+    const secEl = $("zramSecondaryName");
+    const daemonEl = $("zramDaemonName");
+    if (primEl) primEl.textContent = present ? (active || "未知") : "--";
+    if (secEl) secEl.textContent = present ? (secActive || "未注册") : "--";
+    if (daemonEl) {
+      daemonEl.textContent = daemon ? "运行中" : "未运行";
+      daemonEl.style.color = daemon ? "var(--green)" : "var(--muted)";
+    }
+
+    const numOr = (v, d) => (Number(v) > 0 ? String(Number(v)) : String(d));
+    const idleEl = $("recompIdle");
+    const threshEl = $("recompThresh");
+    const intEl = $("recompInterval");
+    [idleEl, threshEl, intEl].forEach((el) => { if (el) el.disabled = !present; });
+    if (!recompDirty) {
+      if (idleEl) idleEl.value = numOr(cfg.recomp_idle, 3600);
+      if (threshEl) threshEl.value = numOr(cfg.recomp_thresh, 2048);
+      if (intEl) intEl.value = numOr(cfg.recomp_interval, 1800);
+    }
+
     const box = $("algoList");
-    box.innerHTML = "";
+    const box2 = $("algo2List");
+    const prioEl = $("algo2Prio");
+    if (box) box.innerHTML = "";
+    if (box2) box2.innerHTML = "";
+    const note2 = $("algo2UnsupportedNote");
+    if (note2) note2.classList.toggle("hidden", !(present && !secSupported));
+    if (box2) box2.classList.toggle("hidden", !present || !secSupported);
 
-    if (!st.zram || !st.zram.present) {
-      box.innerHTML = '<span class="info-box" style="width:100%">这个内核没有 zram 设备（/sys/block/zram0 不存在），无法切换压缩算法。</span>';
-      $("btnZramApply").disabled = true;
-      $("btnZramReset").disabled = true;
-      $("zramBadge").textContent = "无 zram";
-      $("zramBadge").className = "badge off";
-      return;
-    }
-
-    if (!list.length) {
+    if (box && present && !list.length) {
       box.innerHTML = '<span class="info-box" style="width:100%">读不到 /sys/block/zram0/comp_algorithm 的内容。</span>';
-      $("btnZramApply").disabled = true;
-      $("btnZramReset").disabled = true;
-      return;
     }
 
-    if (!pickedAlgo) pickedAlgo = chosen || active;
-
-    list.forEach((name) => {
-      const b = document.createElement("button");
-      b.className = "algo";
-      if (name === active) b.classList.add("current");
-      if (name === pickedAlgo && name !== active) b.classList.add("selected");
-      const tag = name === active ? "当前生效" : initialized ? "需重置" : name === pickedAlgo ? "已选择" : "可切换";
-      b.innerHTML = `${name}<span class="tag">${tag}</span>`;
-      b.addEventListener("click", () => {
-        pickedAlgo = name;
-        renderAlgos(lastState);
+    if (box && present && list.length) {
+      list.forEach((name) => {
+        const b = document.createElement("button");
+        b.className = "algo";
+        if (name === active) b.classList.add("current");
+        if (name === pickedAlgo && name !== active) b.classList.add("selected");
+        const tag = name === active ? "当前生效" : initialized ? "需重置" : name === pickedAlgo ? "已选择" : "可切换";
+        b.innerHTML = `${name}<span class="tag">${tag}</span>`;
+        b.addEventListener("click", () => {
+          pickedAlgo = name;
+          // The kernel refuses a secondary compressor equal to the primary,
+          // so drop a now-invalid secondary pick instead of letting it fail.
+          const curSec = pickedAlgo2 === null ? (cfgSecondary || secActive) : pickedAlgo2;
+          if (curSec === name) pickedAlgo2 = "";
+          renderZram(lastState || {});
+        });
+        box.appendChild(b);
       });
-      box.appendChild(b);
-    });
-
-    $("zramBadge").textContent = `当前 ${active || "未知"}`;
-    $("zramBadge").className = "badge locked";
-    // The kernel only accepts a new primary compressor on an empty device, so
-    // a plain switch cannot work once the device is initialized: route the
-    // user through "switch and reset" instead of failing with a toast.
-    // A plain switch is impossible once the device is initialized, so the
-    // button goes away instead of dangling there greyed out and confusing.
-    $("btnZramApply").disabled = initialized;
-    $("btnZramApply").style.display = initialized ? "none" : "";
-    $("btnZramApply").textContent = "切换算法";
-    $("btnZramReset").disabled = initialized && (!pickedAlgo || pickedAlgo === active);
-    $("btnZramReset").style.flex = initialized ? "1" : "";
-    const note = $("zramBootNote");
-    if (note) {
-      note.innerHTML = initialized
-        ? `当前 zram 已初始化（${bytesToGiB(st.zram.disksize)}）：内核只允许在 zram 为空时更换主压缩器，所以要换算法必须用「切换并重置」，重置会丢弃现有 swap 内容。开机时只有在 zram 尚未初始化的情况下才会写入所选算法。`
-        : "开机早期若 zram 还是空的，会自动写入所选算法；开机路径<b>绝不重置</b> zram（重置会丢 swap 内容）。";
     }
+
+    if (box2 && present && secSupported) {
+      const addChip = (label, value, isActive, tag, disabled) => {
+        const b = document.createElement("button");
+        b.className = "algo";
+        if (isActive) b.classList.add("current");
+        else if (value === secChoice) b.classList.add("selected");
+        if (disabled) {
+          b.classList.add("disabled");
+          b.disabled = true;
+        }
+        b.innerHTML = `${label}<span class="tag">${tag}</span>`;
+        if (!disabled) {
+          b.addEventListener("click", () => {
+            pickedAlgo2 = value;
+            renderZram(lastState || {});
+          });
+        }
+        box2.appendChild(b);
+      };
+      addChip("无", "", secActive === "", secActive === "" ? "当前生效" : secChoice === "" ? "已选择" : "关闭二级", false);
+      list.forEach((name) => {
+        const sameAsPrimary = name === pickedAlgo;
+        const tag = sameAsPrimary ? "与主相同"
+          : name === secActive ? "当前生效"
+            : name === secChoice ? "已选择" : "可选";
+        addChip(name, name, name === secActive, tag, sameAsPrimary);
+      });
+    }
+
+    if (prioEl) {
+      prioEl.disabled = !present || !secSupported || !secChoice;
+      if (!prioEl.disabled) prioEl.value = String(pickedPrio);
+    }
+
+    const badge = $("zramBadge");
+    if (badge) {
+      if (!present) {
+        badge.textContent = "无 zram";
+        badge.className = "badge off";
+      } else {
+        badge.textContent = `主 ${active || "未知"}${secActive ? " · 二级 " + secActive : ""}`;
+        badge.className = "badge locked";
+      }
+    }
+
+    const pendingPrimary = !!(cfgPrimary && active && cfgPrimary !== active);
+    const pendingSecondary = secSupported && ((cfgSecondary || "") !== secActive);
+    const pending = present && (pendingPrimary || pendingSecondary);
+    const pendNote = $("zramPendingNote");
+    if (pendNote) pendNote.classList.toggle("show", pending);
+    const idleNote = $("zramNoIdleNote");
+    if (idleNote) idleNote.classList.toggle("show", present && !idleSupported);
+
+    // On an initialized device the only working path is "switch and reset",
+    // so the single button changes its label and warns before wiping swap.
+    const changed = !!pickedAlgo && (
+      pickedAlgo !== active ||
+      (secChoice || "") !== secActive ||
+      String(pickedPrio) !== cfgPrio
+    );
+    const applyBtn = $("btnZramApply");
+    if (applyBtn) applyBtn.textContent = initialized ? "切换并重置" : "应用";
+    lockBtn("btnZramApply", !present || !list.length || !pickedAlgo || (initialized && !changed));
+    lockBtn("btnRecompSave", !present);
+    return pending;
   }
 
   function renderLevels(st) {
     const present = !!(st.zstd && st.zstd.present);
     const cur = (st.zstd && st.zstd.level) || "";
     const chosen = (st.config && st.config.zstd_level) || "";
+    const secActive = (st.zram && st.zram.secondary_active) || "";
     const grid = $("levelGrid");
     grid.innerHTML = "";
 
     $("zstdMissingBox").classList.toggle("hidden", present);
-    $("btnZstdApply").disabled = !present;
-    $("btnZstdReset").disabled = !present;
+    $("zstdInactiveNote").classList.toggle("hidden", !(present && secActive !== "zstd"));
+    lockBtn("btnZstdApply", !present);
+    lockBtn("btnZstdReset", !present);
 
     if (!present) {
       $("zstdBadge").textContent = "内核无此参数";
@@ -792,7 +980,7 @@
     const badge = $("lockBadge");
     badge.textContent = locked ? "已全局固定" : "系统动态控制";
     badge.className = "badge " + (locked ? "locked" : "dynamic");
-    $("effWsf").textContent = st.effective_wsf;
+    $("effWsf").textContent = st.effective_wsf !== undefined && st.effective_wsf !== null ? st.effective_wsf : "--";
 
     const pill = $("sinkPill");
     if (locked && backend === "bindmount") {
@@ -805,19 +993,21 @@
         pill.className = "intercept-pill";
       }
     } else if (locked) {
-      pill.textContent = `内核锁定值: ${st.wsf_effective}`;
+      pill.textContent = `内核锁定值: ${st.wsf_effective !== undefined ? st.wsf_effective : "--"}`;
       pill.className = "intercept-pill";
     } else {
-      pill.textContent = `节点当前值: ${st.wsf_node_read}`;
+      pill.textContent = `节点当前值: ${st.wsf_node_read !== undefined ? st.wsf_node_read : "--"}`;
       pill.className = "intercept-pill";
     }
 
-    $("zMin").textContent = pagesToMiB(st.zone.min_pages);
-    $("zLow").textContent = pagesToMiB(st.zone.low_pages);
-    $("zHigh").textContent = pagesToMiB(st.zone.high_pages);
+    const zone = st.zone || {};
+    $("zMin").textContent = pagesToMiB(zone.min_pages);
+    $("zLow").textContent = pagesToMiB(zone.low_pages);
+    $("zHigh").textContent = pagesToMiB(zone.high_pages);
 
-    const mt = Number(st.meminfo_kb.total) || 1;
-    const ma = Number(st.meminfo_kb.available) || 0;
+    const mi = st.meminfo_kb || {};
+    const mt = Number(mi.total) || 1;
+    const ma = Number(mi.available) || 0;
     const usedPct = Math.max(0, Math.min(100, (1 - ma / mt) * 100));
     $("memAvailText").textContent = `MemAvailable: ${kbToGiB(ma)} / ${kbToGiB(mt)}`;
     $("memPctText").textContent = `已用 ${usedPct.toFixed(1)}%`;
@@ -826,39 +1016,54 @@
     bar.className = "bar-fill" + (usedPct >= 90 ? " danger" : usedPct >= 85 ? " warn" : "");
 
     const freeCached = $("memFreeCached");
-    if (freeCached) freeCached.textContent = `free / cached: ${kbToGiB(st.meminfo_kb.free)} / ${kbToGiB(st.meminfo_kb.cached)}`;
+    if (freeCached) freeCached.textContent = `free / cached: ${kbToGiB(mi.free)} / ${kbToGiB(mi.cached)}`;
+    // Swappiness: always show the value the kernel actually reads (it may be
+    // the sink value while the lock is active).
+    const swpRead = st.swappiness_read !== undefined && st.swappiness_read !== null
+      ? st.swappiness_read : "--";
+    $("swpCur").textContent = String(swpRead);
     if (Number(st.swappiness_locked) === 1) {
-      const lockedSwp = st.config ? st.config.swappiness : st.swappiness_read;
-      $("swpCur").textContent = `${lockedSwp} (已锁)`;
       const swpSink = st.swappiness_sink;
-      $("swpSub").textContent = (swpSink && Number(swpSink) !== Number(lockedSwp))
-        ? `已拦截写入: ${swpSink}`
-        : `假墙值: ${swpSink || lockedSwp}`;
-      $("swpSub").style.color = (swpSink && Number(swpSink) !== Number(lockedSwp)) ? "var(--amber)" : "var(--muted)";
+      $("swpSub").textContent = (swpSink && Number(swpSink) !== Number(swpRead))
+        ? `已固定 · 已拦截写入: ${swpSink}`
+        : "已固定 · 假墙生效";
+      $("swpSub").style.color = (swpSink && Number(swpSink) !== Number(swpRead)) ? "var(--amber)" : "var(--muted)";
     } else {
-      $("swpCur").textContent = `${st.swappiness_read}`;
-      $("swpSub").textContent = "未锁定";
+      $("swpSub").textContent = "未锁定 · 系统动态";
       $("swpSub").style.color = "var(--muted)";
     }
 
-    // zram panel
-    if (st.zram && st.zram.present) {
-      $("zramSize").textContent = bytesToGiB(st.zram.disksize);
-      $("zramSizeSub").textContent = `已存 ${bytesToGiB(st.zram.orig_data_size)} → 压到 ${bytesToGiB(st.zram.compr_data_size)}`;
-      $("zramAlgo").textContent = st.zram.active || "未知";
-      $("zramAlgoSub").textContent = `可用 ${(st.zram.algorithms || []).length} 种 · ${Number(st.zram.swap_active) === 1 ? "swap 已启用" : "swap 未启用"}${Number(st.zram.initialized) === 1 ? " · 已初始化" : ""}`;
+    // zram + cold-page daemon overview
+    const zr = st.zram || {};
+    if (Number(zr.present) === 1) {
+      $("zramSize").textContent = bytesToGiB(zr.disksize);
+      $("zramSizeSub").textContent = `已存 ${bytesToGiB(zr.orig_data_size)} → 压到 ${bytesToGiB(zr.compr_data_size)}`;
+      $("zramAlgo").textContent = `主 ${zr.active || "未知"} · 二级 ${zr.secondary_active || "无"}`;
+      $("zramAlgoSub").textContent = `可用 ${(zr.algorithms || []).length} 种 · ${Number(zr.swap_active) === 1 ? "swap 已启用" : "swap 未启用"}${Number(zr.initialized) === 1 ? " · 已初始化" : ""}`;
     } else {
       $("zramSize").textContent = "无";
       $("zramSizeSub").textContent = "内核没有 zram";
       $("zramAlgo").textContent = "无";
       $("zramAlgoSub").textContent = "";
     }
-    try { renderAlgos(st); } catch (e) { console.error("renderAlgos", e); }
+    const cfgAll = st.config || {};
+    const daemonOn = Number(zr.daemon_running) === 1;
+    const daemonState = $("daemonStatusText");
+    if (daemonState) {
+      daemonState.textContent = daemonOn ? "运行中" : "未运行";
+      daemonState.style.color = daemonOn ? "var(--green)" : "var(--muted)";
+    }
+    const daemonSub = $("daemonSubText");
+    if (daemonSub) {
+      const secName = zr.secondary_active || "";
+      daemonSub.textContent = secName
+        ? `二级 ${secName} · 每 ${Number(cfgAll.recomp_interval) || 1800}s 一轮`
+        : "未配置二级压缩器，daemon 不常驻";
+    }
 
-    const pending = st.config && st.config.zram_algo && st.zram &&
-      st.zram.active && st.config.zram_algo !== st.zram.active;
-    $("pendingBox").classList.toggle("show", !!pending);
-    $("zramPendingNote").classList.toggle("show", !!(st.zram && st.zram.present));
+    let zramPending = false;
+    try { zramPending = renderZram(st); } catch (e) { console.error("renderZram", e); }
+    $("pendingBox").classList.toggle("show", !!zramPending);
 
     try { renderLevels(st); } catch (e) { console.error("renderLevels", e); }
     try { renderMemcomp(st); } catch (e) { console.error("renderMemcomp", e); }
@@ -884,9 +1089,26 @@
     $("memcompMissing").classList.toggle("hidden", present);
   }
 
+  // The busy flag must not clobber the per-control state render() computes:
+  // when a command finished, setBusy(false) used to re-enable every button,
+  // including the ones that must stay disabled.  lockBtn() records the
+  // logical state and setBusy() only overrides it while a command runs.
+  let busy = false;
+
+  function lockBtn(id, locked) {
+    const el = $(id);
+    if (!el) return;
+    el._locked = !!locked;
+    el.disabled = busy || !!locked;
+  }
+
   function setBusy(b) {
-    ["btnApply", "btnUnlock", "btnRefresh", "btnZramApply", "btnZramReset", "btnZstdApply", "btnZstdReset"]
-      .forEach((id) => { $(id).disabled = b; });
+    busy = !!b;
+    ["btnApply", "btnUnlock", "btnRefresh", "btnZramApply", "btnZstdApply", "btnZstdReset", "btnRecompSave"]
+      .forEach((id) => {
+        const el = $(id);
+        if (el) el.disabled = busy || !!el._locked;
+      });
   }
 
   async function refresh(syncControls) {
@@ -922,11 +1144,24 @@
   }
 
   async function doUnlock() {
+    const ok = window.confirm(
+      "取消所有固定？\n\n" +
+      "这会解除 WSF / swappiness 固定、清除已保存的压缩器与等级设置，并停止冷页重压缩；重启后不会恢复任何设置。\n\n" +
+      "确定继续？"
+    );
+    if (!ok) return;
     setBusy(true);
     try {
       const data = await runCtl("unlock 70");
+      // unlock drops the saved compressors and zstd level: clear the local
+      // picks so the card does not keep showing a configuration that is gone.
+      pickedAlgo = "";
+      pickedAlgo2 = null;
+      pickedPrio = "";
+      pickedLevel = "";
+      recompDirty = false;
       render(data, false);
-      toast("已取消固定：WSF 已还原、swappiness 已解锁，开机不再自动应用");
+      toast("已取消固定：WSF/swappiness 已解锁，压缩器与等级设置已清除，冷页 daemon 已停止");
     } catch (e) {
       toast("取消失败: " + e.message, true);
     } finally {
@@ -934,42 +1169,73 @@
     }
   }
 
-  async function doZramApply(withReset) {
+  async function doZramApply() {
+    const st0 = lastState || {};
+    const zr = st0.zram || {};
+    const cfgZ = st0.config || {};
+    const initialized = Number(zr.initialized) === 1;
     if (!pickedAlgo) {
-      toast("先选一个压缩算法", true);
+      toast("先选一个主压缩器", true);
       return;
     }
-    const initialized = !!(lastState && lastState.zram && Number(lastState.zram.initialized) === 1);
-    if (!withReset && initialized) {
-      // A plain switch is refused by the kernel once the device is
-      // initialized: go straight to the flow that can actually work.
-      withReset = true;
+    const sec = pickedAlgo2 === null ? (cfgZ.zram_algo2 || "") : pickedAlgo2;
+    if (sec && sec === pickedAlgo) {
+      toast("二级压缩器不能和主压缩器相同", true);
+      return;
     }
-    if (withReset) {
-      const used = bytesToGiB((lastState && lastState.zram && lastState.zram.orig_data_size) || 0);
+    const prio = String(pickedPrio || cfgZ.zram_algo2_prio || 1);
+    if (initialized) {
+      const usedMiB = (Number(zr.orig_data_size) || 0) / 1048576;
       const ok = window.confirm(
-        "切换并重置 zram？\n\n" +
-        `当前 swap 已存 ${used}，重置会全部丢弃。\n\n` +
-        "内核只允许在 zram 为空时更换压缩算法，所以这一步会：\n" +
-        "1) swapoff /dev/zram0（把换出的页面搬回内存，可能短时占用更多内存）\n" +
-        "2) 重置 zram —— 现有 swap 内容全部丢弃\n" +
-        "3) 写入新压缩算法并恢复原来的 zram 容量\n" +
-        "4) swapon /dev/zram0 重新启用 swap\n\n" +
+        "切换压缩器并重置 zram？\n\n" +
+        `这会重建 zram 并丢弃当前 swap 内容（当前已存 ${usedMiB.toFixed(0)} MiB）。\n\n` +
+        `将应用：主 ${pickedAlgo} · 二级 ${sec || "无"} · 优先级 ${prio}\n\n` +
+        "内核只允许在 zram 为空时更换压缩器，所以会先 swapoff、重置 zram、恢复容量再重新 swapon。\n\n" +
         "确定继续？"
       );
       if (!ok) return;
     }
     setBusy(true);
     try {
-      const data = await runCtl(`zram-apply ${pickedAlgo} ${withReset ? 1 : 0}`);
+      const data = await runCtl(`zram-config ${pickedAlgo} ${sec || "-"} ${prio} ${initialized ? 1 : 0}`);
       pickedAlgo = "";
+      pickedAlgo2 = null;
+      pickedPrio = "";
       render(data, false);
-      toast(withReset ? `已切换到 ${data.zram.active} 并重置 zram` : `已切换到 ${data.zram.active}`);
+      const got = data.zram || {};
+      toast(initialized
+        ? `已切换：主 ${got.active || "?"} · 二级 ${got.secondary_active || "无"}（swap 内容已丢弃）`
+        : "已应用压缩器配置（开机会自动恢复）");
     } catch (e) {
-      toast("切换失败: " + e.message, true);
+      toast("应用失败: " + e.message, true);
     } finally {
       setBusy(false);
       refresh(false);
+    }
+  }
+
+  // The cold-page knobs only touch the config file: no reset, no device
+  // write.  The daemon re-reads the config on every pass.
+  async function doRecompSave() {
+    const idle = Math.max(60, Math.floor(Number($("recompIdle").value) || 0) || 3600);
+    const threshRaw = String($("recompThresh").value || "").trim();
+    const thresh = threshRaw === "" ? 2048 : Math.max(0, Math.floor(Number(threshRaw) || 0));
+    const interval = Math.max(60, Math.floor(Number($("recompInterval").value) || 0) || 1800);
+    setBusy(true);
+    try {
+      await runCtl(`cfg-set recomp_idle ${idle}`);
+      await runCtl(`cfg-set recomp_thresh ${thresh}`);
+      const data = await runCtl(`cfg-set recomp_interval ${interval}`);
+      recompDirty = false;
+      $("recompIdle").value = String(idle);
+      $("recompThresh").value = String(thresh);
+      $("recompInterval").value = String(interval);
+      render(data, false);
+      toast(`冷页参数已保存：idle ${idle}s · 阈值 ${thresh}B · 周期 ${interval}s（daemon 下一轮生效）`);
+    } catch (e) {
+      toast("保存失败: " + e.message, true);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1008,10 +1274,14 @@
   $("btnRefresh").addEventListener("click", () => refresh(false));
   $("btnApply").addEventListener("click", doApply);
   $("btnUnlock").addEventListener("click", doUnlock);
-  $("btnZramApply").addEventListener("click", () => doZramApply(false));
-  $("btnZramReset").addEventListener("click", () => doZramApply(true));
+  $("btnZramApply").addEventListener("click", doZramApply);
+  $("btnRecompSave").addEventListener("click", doRecompSave);
   $("btnZstdApply").addEventListener("click", doZstdApply);
   $("btnZstdReset").addEventListener("click", doZstdReset);
+  ["recompIdle", "recompThresh", "recompInterval"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("input", () => { recompDirty = true; });
+  });
   $("wsfSlider").addEventListener("input", updatePreview);
   $("swpSlider").addEventListener("input", updatePreview);
   $("swpEnable").addEventListener("change", updatePreview);
