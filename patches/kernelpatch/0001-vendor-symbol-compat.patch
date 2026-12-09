@@ -1,0 +1,215 @@
+diff --git a/lkm/Kbuild b/lkm/Kbuild
+index e3e175b..172244d 100644
+--- a/lkm/Kbuild
++++ b/lkm/Kbuild
+@@ -8,6 +8,8 @@ obj-$(CONFIG_KP_LKM) += kernelpatch.o
+ kernelpatch-objs := \
+ 	core/init.o \
+ 	infra/symbol_resolver.o \
++	infra/kallsyms_compat.o \
++	infra/export_compat.o \
+ 	infra/patch_memory.o \
+ 	infra/syscall_table.o \
+ 	infra/sha256.o \
+@@ -83,6 +85,9 @@ CFLAGS_hook/hook_engine.o += -fno-lto
+ # secpass calls kernel function pointers through backup variables; exempt from
+ # CFI so the backup calls don't recurse into the CFI slowpath.
+ CFLAGS_infra/secpass.o += -fno-sanitize=cfi
++# The vendor-export compatibility definitions call the real kernel functions
++# through resolved pointers; see infra/export_compat.c.
++CFLAGS_infra/export_compat.o += -fno-sanitize=cfi
+ # _transit4 runs from a kernel text function's inline hook; x18 there is NOT the
+ # module's shadow-call-stack. Disable SCS so the transit never writes x30 through
+ # x18 (str x30,[x18]) into garbage -> CPU fault -> watchdog bite on that core.
+diff --git a/lkm/infra/export_compat.c b/lkm/infra/export_compat.c
+new file mode 100644
+index 0000000..aad53e9
+--- /dev/null
++++ b/lkm/infra/export_compat.c
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Copyright (C) 2023 bmax121. All Rights Reserved.
++ *
++ * Compatibility definitions for kernel symbols the LKM links directly but the
++ * Qualcomm/Lineage vendor tree does not export to modules.
++ *
++ * lkm/ is developed against Android GKI (ACK), which exports a large set of
++ * internals for vendor modules.  ACK exports the three symbols below and the
++ * rest of this module calls them directly because of that.  The vendor tree we
++ * build against does not export them, so an external module that references
++ * them stops at "modpost: ... undefined!" (and an .ko forced past that would
++ * fail to load with "Unknown symbol ...").
++ *
++ * Each definition here satisfies the in-module reference - the call does not
++ * leave the module and the kernel's symbol table is untouched - and forwards
++ * to the real kernel function, resolved by name at first use through
++ * kallsyms_lookup_name() (see kallsyms_compat.c; kernelpatch_init() resolves
++ * that before any of these are reached, so the lookup itself never runs in
++ * atomic context).
++ *
++ * The calls go through function pointers whose types match the kernel
++ * prototypes exactly (the compiler checks that against the headers included
++ * below), and this object is built with -fno-sanitize=cfi so a vendor tree
++ * that compiles a callee with a different CFI type hash cannot turn the
++ * forwarding call into a CFI failure.
++ */
++#include <linux/errno.h>
++#include <linux/kallsyms.h>
++#include <linux/kernel.h>
++#include <linux/sched.h>
++#include <linux/uaccess.h>
++#include <asm/fixmap.h>
++
++#include "../include/kp_lkm.h"
++
++static void *kp_compat_lookup(const char *name)
++{
++	unsigned long addr = kallsyms_lookup_name(name);
++
++	if (!addr)
++		logke("cannot resolve %s\n", name);
++	return (void *)addr;
++}
++
++/* ---- __set_fixmap(): arch/arm64/mm/fixmap.c, used by patch_memory.c ------- */
++typedef void (*kp_set_fixmap_t)(enum fixed_addresses idx, phys_addr_t phys,
++				pgprot_t prot);
++static kp_set_fixmap_t kp_set_fixmap_fn;
++
++void __set_fixmap(enum fixed_addresses idx, phys_addr_t phys, pgprot_t prot)
++{
++	kp_set_fixmap_t fn = READ_ONCE(kp_set_fixmap_fn);
++
++	if (unlikely(!fn)) {
++		fn = (kp_set_fixmap_t)kp_compat_lookup("__set_fixmap");
++		if (!fn)
++			return;
++		WRITE_ONCE(kp_set_fixmap_fn, fn);
++	}
++	fn(idx, phys, prot);
++}
++
++/* ---- copy_to_kernel_nofault(): mm/maccess.c, used by patch_memory/kpm ---- */
++typedef long (*kp_copy_to_kernel_nofault_t)(void *dst, const void *src,
++					    size_t size);
++static kp_copy_to_kernel_nofault_t kp_copy_to_kernel_nofault_fn;
++
++long notrace copy_to_kernel_nofault(void *dst, const void *src, size_t size)
++{
++	kp_copy_to_kernel_nofault_t fn = READ_ONCE(kp_copy_to_kernel_nofault_fn);
++
++	if (unlikely(!fn)) {
++		fn = (kp_copy_to_kernel_nofault_t)
++			kp_compat_lookup("copy_to_kernel_nofault");
++		if (!fn)
++			return -EFAULT;
++		WRITE_ONCE(kp_copy_to_kernel_nofault_fn, fn);
++	}
++	return fn(dst, src, size);
++}
++
++/* ---- find_get_task_by_vpid(): kernel/pid.c, used by accctl --------------- */
++typedef struct task_struct *(*kp_find_get_task_by_vpid_t)(pid_t nr);
++static kp_find_get_task_by_vpid_t kp_find_get_task_by_vpid_fn;
++
++struct task_struct *find_get_task_by_vpid(pid_t nr)
++{
++	kp_find_get_task_by_vpid_t fn = READ_ONCE(kp_find_get_task_by_vpid_fn);
++
++	if (unlikely(!fn)) {
++		fn = (kp_find_get_task_by_vpid_t)
++			kp_compat_lookup("find_get_task_by_vpid");
++		if (!fn)
++			return NULL;
++		WRITE_ONCE(kp_find_get_task_by_vpid_fn, fn);
++	}
++	return fn(nr);
++}
+diff --git a/lkm/infra/kallsyms_compat.c b/lkm/infra/kallsyms_compat.c
+new file mode 100644
+index 0000000..1f49ec4
+--- /dev/null
++++ b/lkm/infra/kallsyms_compat.c
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Copyright (C) 2023 bmax121. All Rights Reserved.
++ *
++ * kallsyms_lookup_name() compatibility definition for kernels that do not
++ * export it to modules.
++ *
++ * Android GKI (ACK) exports kallsyms_lookup_name() for vendor modules, and the
++ * rest of this module links it directly because of that.  A tree that only
++ * carries the mainline kallsyms interface - the Qualcomm/Lineage vendor tree
++ * this module is built against does - exports sprint_symbol() and friends but
++ * not kallsyms_lookup_name(), so an external module that references it gets a
++ * "modpost: undefined!" link failure, and an .ko built past that would fail to
++ * load with "Unknown symbol kallsyms_lookup_name".
++ *
++ * Defining the name inside the module fixes both problems without touching the
++ * kernel: the definition satisfies every in-module reference (including the
++ * function pointer a KPM receives as "kallsyms_lookup_name"), and the real
++ * function is bootstrapped once per module load through a kprobe, which only
++ * needs the GPL-exported register_kprobe()/unregister_kprobe().  A tree that
++ * does export the symbol gets the same behaviour: the probe resolves the
++ * built-in function by name and every call is forwarded to it.
++ *
++ * The call is made through a function pointer whose type matches the kernel
++ * prototype exactly, so the kCFI type hash at the indirect call site matches
++ * the one in the kernel function's __cfi_ preamble.
++ */
++#include <linux/errno.h>
++#include <linux/kallsyms.h>
++#include <linux/kernel.h>
++#include <linux/kprobes.h>
++#include <linux/mutex.h>
++
++#include "../include/kp_lkm.h"
++
++typedef unsigned long (*kp_kallsyms_lookup_name_t)(const char *name);
++
++static kp_kallsyms_lookup_name_t kp_kallsyms_lookup_name_fn;
++static DEFINE_MUTEX(kp_kallsyms_lookup_name_lock);
++
++#if IS_ENABLED(CONFIG_KPROBES)
++static int kp_kallsyms_bootstrap(void)
++{
++	/* register_kprobe() resolves the symbol itself; .addr is the address we
++	 * want, and the probe never has to fire because it is removed at once. */
++	struct kprobe probe = {
++		.symbol_name = "kallsyms_lookup_name",
++	};
++	int ret;
++
++	ret = register_kprobe(&probe);
++	if (ret) {
++		logke("cannot probe kallsyms_lookup_name: %d\n", ret);
++		return ret;
++	}
++	kp_kallsyms_lookup_name_fn = (kp_kallsyms_lookup_name_t)(void *)probe.addr;
++	unregister_kprobe(&probe);
++	logki("kallsyms_lookup_name resolved through kprobe at %px\n",
++	      kp_kallsyms_lookup_name_fn);
++	return 0;
++}
++#else
++static int kp_kallsyms_bootstrap(void)
++{
++	logke("CONFIG_KPROBES is disabled: kallsyms_lookup_name cannot be resolved\n");
++	return -EOPNOTSUPP;
++}
++#endif
++
++unsigned long kallsyms_lookup_name(const char *name)
++{
++	if (unlikely(!READ_ONCE(kp_kallsyms_lookup_name_fn))) {
++		mutex_lock(&kp_kallsyms_lookup_name_lock);
++		if (!kp_kallsyms_lookup_name_fn)
++			kp_kallsyms_bootstrap();
++		mutex_unlock(&kp_kallsyms_lookup_name_lock);
++	}
++	if (!kp_kallsyms_lookup_name_fn)
++		return 0;
++	return kp_kallsyms_lookup_name_fn(name);
++}

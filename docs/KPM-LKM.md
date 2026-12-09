@@ -79,51 +79,60 @@ make -C "${KDIR}" O="${KOUT}" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
 的 cpufeature 编号，被当成无条件回调执行时会在模块代码还没可执行时跳进去。
 脚本断言这两个 section 确实没了。
 
-## 4. 本仓库唯一的一处适配：`kallsyms_lookup_name`
+## 4. 本仓库的适配：四个未导出的符号
 
-`lkm/` 直接 `#include <linux/kallsyms.h>` 并**直接调用**
-`kallsyms_lookup_name()`（`lkm/infra/symbol_resolver.c`、`lkm/infra/secpass.c`、
-`lkm/kpm/module.c` 等），因为 **ACK/GKI 给厂商模块导出了这个符号**。
+`lkm/` 是按 **Android GKI（ACK）** 的导出面写的：ACK 为厂商模块导出了一大批内核
+内部符号，`lkm/` 就直接调用它们（不是运行时 `kallsyms_lookup_name` 解析，是
+**链接期**引用）。本仓库用的厂商树（`3aTup0k/android_kernel_qcom_sm8750 @
+lineage-23.2`）导出面比 ACK 小，缺这四个：
 
-本仓库的厂商树（`3aTup0k/android_kernel_qcom_sm8750 @ lineage-23.2`）的
-`kernel/kallsyms.c` 只导出：
+| 符号 | 定义位置 | 谁在用 | 厂商树导出？ |
+|---|---|---|---|
+| `kallsyms_lookup_name` | `kernel/kallsyms.c:271` | `lkm/infra/symbol_resolver.c` 等全部符号解析 | ❌（只导出 `sprint_symbol*`） |
+| `__set_fixmap` | `arch/arm64/mm/fixmap.c:113` | `lkm/infra/patch_memory.c` 的 rodata poke | ❌ |
+| `copy_to_kernel_nofault` | `mm/maccess.c:58` | `patch_memory.c`、`lkm/kpm/module.c` | ❌ |
+| `find_get_task_by_vpid` | `kernel/pid.c:473` | `lkm/supercall/accctl.c` | ❌ |
 
-```
-EXPORT_SYMBOL_GPL(sprint_symbol);
-EXPORT_SYMBOL_GPL(sprint_symbol_build_id);
-EXPORT_SYMBOL_GPL(sprint_symbol_no_offset);
-```
-
-`kallsyms_lookup_name` 定义在 `kernel/kallsyms.c:271`，但**没有导出**。后果是
-两级：modpost 报 `undefined!` 直接链接失败；就算强行放过去，`insmod` 也会
-`Unknown symbol kallsyms_lookup_name`。
+后果分两级：modpost 直接 `ERROR: modpost: "__set_fixmap" ... undefined!` 让链接
+失败；就算强行放过去，`insmod` 也会 `Unknown symbol ...`。（CI 第一次跑就是
+modpost 挂了，报的正是后三个 —— `kallsyms_lookup_name` 已经由下面这个补丁解决。）
 
 两条路可选：
 
-1. 给内核加一行 `EXPORT_SYMBOL_GPL(kallsyms_lookup_name)`（ACK 自己就是这么干的）。
-   **但那是改内核 C 代码 + 改导出的 KMI 面**，本路线的卖点就是「内核零改动」，
-   所以没有采用。
+1. 给内核加 `EXPORT_SYMBOL_GPL(...)`（ACK 自己就是这么干的）。
+   **但那要改内核 C 代码、还要扩大导出的 KMI 面**，而本路线的卖点就是「内核
+   零改动、不动 KMI」，所以没有采用。
 2. 在本仓库侧给 KP 打个构建期补丁：
-   `patches/kernelpatch/0001-kallsyms-lookup-name-compat.patch`。
+   `patches/kernelpatch/0001-vendor-symbol-compat.patch`（新增两个文件 + 改
+   `lkm/Kbuild` 三行）。**采用这条。**
 
-补丁做两件事：把 `lkm/infra/kallsyms_compat.c` 加进 `kernelpatch-objs`，并在里面
-**定义** `unsigned long kallsyms_lookup_name(const char *name)`：
+补丁做的事：
 
-- 模块内部的引用全部解析到这个定义（链接问题消失，`insmod` 也不会缺符号）；
-- 定义里用 `register_kprobe()`（`EXPORT_SYMBOL_GPL`，本树有导出，
-  `CONFIG_KPROBES=y`）探测 `kallsyms_lookup_name` 自己的地址，拿到真实函数后
-  `unregister_kprobe()` 立刻摘掉探针，之后每次调用都转发过去；
-- 调用走函数指针，类型与内核原型完全一致，所以 kCFI 在间接调用点的类型哈希
-  与内核函数 `__cfi_` 前导一致，不会被 `__cfi_check` 打死；
-- 内核完全不知道这件事：kallsyms 表没变，符号也没导出。
+- **`lkm/infra/kallsyms_compat.c`**：模块内**定义**
+  `unsigned long kallsyms_lookup_name(const char *name)`。模块里的所有引用都
+  解析到这个定义；定义内部用 `register_kprobe()`（`EXPORT_SYMBOL_GPL`，本树有
+  导出，`CONFIG_KPROBES=y`）按名字探测 `kallsyms_lookup_name` 自己的地址，拿到
+  真实函数后立刻 `unregister_kprobe()`，之后每次调用转发过去。
+- **`lkm/infra/export_compat.c`**：三个同名转发函数
+  （`__set_fixmap` / `copy_to_kernel_nofault` / `find_get_task_by_vpid`），函数
+  原型从内核头文件里抄（`<asm/fixmap.h>`、`<linux/uaccess.h>`、`<linux/sched.h>`），
+  编译器会校验一致性；真实地址同样在首次调用时经 `kallsyms_lookup_name` 解析并
+  缓存。
 
-脚本的行为是**按需**的：`$KOUT/Module.symvers` 里有 `kallsyms_lookup_name`
-（即换回 ACK 树）就**不**打补丁；没有才打，并断言 `CONFIG_KPROBES=y`、补丁确实
-改到了 `lkm/Kbuild`、`nm` 里能看到 `kallsyms_lookup_name` 是**已定义**符号
-（`T`/`t`，不是 `U`）。构建元数据里会记一行 `kallsyms compat: yes/no`。
+**kCFI 安全**：内核开了 `CONFIG_CFI_CLANG=y`，所以转发调用不能触发类型哈希
+检查。两个措施：一是转发用的函数指针类型与内核原型完全一致（不一致的话编译期
+就报 conflicting types，而不是等到运行时 panic）；二是 `export_compat.o` 用
+`-fno-sanitize=cfi` 编译（和上游给 `secpass.o`、`hook_engine.o` 的处理同理），
+间接调用点不生成 kCFI 检查。
 
-这也是给上游的一个 issue 素材：「GKI 之外的内核（Qualcomm/Lineage 厂商树）
-没有导出 `kallsyms_lookup_name`，`lkm/` 需要一条非导出回退路径」。
+**脚本按需打补丁**：遍历 `$KOUT/Module.symvers`，四个符号里缺哪个记哪个；
+有缺才 `git apply`，并断言 `CONFIG_KPROBES=y`、补丁确实改到了 `lkm/Kbuild`、
+`nm` 里每个补上的符号都是**已定义**符号（`T`/`t`，不是 `U`）。换回 ACK 树
+（四个都导出）时**不会**打补丁，走原生链接。构建元数据里记一行
+`symbol compat:`。
+
+这也是给上游的一个 issue 素材：「非 GKI 的厂商树导出面不同，`lkm/` 需要一条
+非导出回退路径」。
 
 ## 5. CI 用法
 
@@ -201,7 +210,7 @@ WORK=/home/runner/gki-work bash scripts/65_build_kp_lkm.sh
    `MODULE_SIG_FORCE` 状态。
 6. **`.altinstructions`**。已由 objcopy 去掉并断言；不要为了「少一步」把这步
    删掉。
-7. **`kallsyms_lookup_name` 非导出**（第 4 节）。脚本已按需打补丁；换内核树
+7. **厂商树导出面偏小**（第 4 节）：四个符号未导出，靠模块侧适配补丁补齐。脚本已按需打补丁；换内核树
    （比如换回 ACK）时行为会自动切回「不打补丁」。
 8. **上游 README 滞后**。`lkm/README.md` 里「kpm loader / inline hook 未实现」
    的描述已经过时（代码里有），别照它判断能力边界。

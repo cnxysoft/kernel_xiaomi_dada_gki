@@ -14,9 +14,10 @@
 # kpimg route.
 #
 # One local patch is applied to that clone when the kernel does not export
-# kallsyms_lookup_name(): lkm/ links the name directly because ACK/GKI exports
-# it for vendor modules, and this vendor tree does not.  See
-# patches/kernelpatch/0001-kallsyms-lookup-name-compat.patch.
+# everything lkm/ links: lkm/ calls several kernel internals directly because
+# ACK/GKI exports them for vendor modules (kallsyms_lookup_name, __set_fixmap,
+# copy_to_kernel_nofault, find_get_task_by_vpid), and this vendor tree does
+# not.  See patches/kernelpatch/0001-vendor-symbol-compat.patch.
 #
 # Inputs (environment):
 #   WORK        build root                  (default: /home/runner/gki-work)
@@ -164,30 +165,39 @@ if [ ! -s "${KOUT}/Module.symvers" ]; then
 fi
 require_file "${KOUT}/Module.symvers" "the kernel Module.symvers"
 
-# ------------------------------------------------- kallsyms_lookup_name
-# KernelPatch links kallsyms_lookup_name() directly, which Android GKI exports
-# for vendor modules.  This vendor tree exports only sprint_symbol*(): the
-# symbol exists in the kernel but is not available to modules, so modpost would
-# stop the link with "undefined!" and a module forced past that point would
-# fail to load with "Unknown symbol kallsyms_lookup_name".  The patch adds an
-# in-module definition that bootstraps the real function through a kprobe, so
-# the kernel itself stays untouched.  A tree that does export the symbol (the
-# ACK/GKI source) is built without the patch.
-KALLSYMS_COMPAT=0
-KP_COMPAT_PATCH="${KP_COMPAT_PATCH:-${REPO_ROOT}/patches/kernelpatch/0001-kallsyms-lookup-name-compat.patch}"
-if awk -F'\t' '$2 == "kallsyms_lookup_name" { found = 1 } END { exit !found }' "${KOUT}/Module.symvers"; then
-	log "kallsyms_lookup_name is exported to modules (no compatibility patch needed)"
-else
-	require_file "${KP_COMPAT_PATCH}" "the kallsyms_lookup_name compatibility patch"
+# ------------------------------------------------- vendor symbol exports
+# lkm/ is developed against Android GKI (ACK), which exports a large set of
+# kernel internals for vendor modules, and it links the ones it needs directly.
+# This vendor tree exports only part of that set: a link then stops at
+# "modpost: ... undefined!" and a module forced past that would fail to load
+# with "Unknown symbol ...".  The patch gives the module its own definitions
+# that forward to the real functions resolved by name, so the kernel itself
+# stays untouched.  A tree that exports everything (the ACK source) is built
+# without the patch.
+KP_COMPAT_SYMS="kallsyms_lookup_name __set_fixmap copy_to_kernel_nofault find_get_task_by_vpid"
+KP_COMPAT_PATCH="${KP_COMPAT_PATCH:-${REPO_ROOT}/patches/kernelpatch/0001-vendor-symbol-compat.patch}"
+COMPAT_APPLIED=0
+KP_MISSING=""
+for sym in ${KP_COMPAT_SYMS}; do
+	if ! awk -F'\t' -v s="${sym}" '$2 == s { found = 1 } END { exit !found }' "${KOUT}/Module.symvers"; then
+		KP_MISSING="${KP_MISSING} ${sym}"
+	fi
+done
+if [ -n "${KP_MISSING}" ]; then
+	require_file "${KP_COMPAT_PATCH}" "the vendor symbol compatibility patch"
 	grep -q '^CONFIG_KPROBES=y' "${KOUT}/.config" \
-		|| die "kallsyms_lookup_name is not exported and CONFIG_KPROBES is off: the module cannot resolve it"
-	log "kallsyms_lookup_name is not exported by this kernel"
+		|| die "the kernel does not export:${KP_MISSING} and CONFIG_KPROBES is off, so the module cannot resolve them"
+	log "the kernel does not export:${KP_MISSING}"
 	log "applying ${KP_COMPAT_PATCH##*/}"
 	git -C "${KP_SRC}" apply "${KP_COMPAT_PATCH}" \
 		|| die "cannot apply ${KP_COMPAT_PATCH} to ${KP_SRC}"
-	grep -q 'kallsyms_compat.o' "${KP_SRC}/lkm/Kbuild" \
-		|| die "the compatibility patch did not add the kallsyms_compat object"
-	KALLSYMS_COMPAT=1
+	for obj in kallsyms_compat.o export_compat.o; do
+		grep -q "${obj}" "${KP_SRC}/lkm/Kbuild" \
+			|| die "the compatibility patch did not add ${obj} to lkm/Kbuild"
+	done
+	COMPAT_APPLIED=1
+else
+	log "the kernel exports every symbol lkm/ links (no compatibility patch needed)"
 fi
 
 # ------------------------------------------------------------- the module
@@ -266,12 +276,14 @@ for sym in ${REQUIRED_SYMS}; do
 done
 log "  $(printf '%s\n' "${SYMS}" | wc -l) symbols in total"
 
-# The compatibility definition has to end up in the module (a defined symbol,
-# not an undefined one); modpost would otherwise have failed the link already.
-if [ "${KALLSYMS_COMPAT}" = "1" ]; then
-	grep -Eq '^[0-9a-f]+ [Tt] kallsyms_lookup_name$' "${NM_OUT}" \
-		|| die "the compatibility definition of kallsyms_lookup_name is not in ${KO}"
-	log "  symbol present: kallsyms_lookup_name (compatibility definition)"
+# Every compatibility definition has to end up in the module as a defined
+# symbol (not an undefined one); modpost would otherwise have failed the link.
+if [ "${COMPAT_APPLIED}" = "1" ]; then
+	for sym in ${KP_MISSING}; do
+		grep -Eq "^[0-9a-f]+ [Tt] ${sym}$" "${NM_OUT}" \
+			|| die "the compatibility definition of ${sym} is not in ${KO}"
+		log "  symbol present: ${sym} (compatibility definition)"
+	done
 fi
 
 # --- no .altinstructions left
@@ -299,10 +311,10 @@ mkdir -p "${KP_LKM_OUT}"
 install -m 0644 "${KO}" "${KP_LKM_OUT}/kernelpatch.ko"
 SHA256="$(sha256sum "${KP_LKM_OUT}/kernelpatch.ko" | cut -d' ' -f1)"
 CLANG_VER="$("${CLANG_DIR}/bin/clang" --version | head -n1)"
-if [ "${KALLSYMS_COMPAT}" = "1" ]; then
-	COMPAT_NOTE="yes (kprobe definition of kallsyms_lookup_name)"
+if [ "${COMPAT_APPLIED}" = "1" ]; then
+	COMPAT_NOTE="yes (module-side definitions for:${KP_MISSING})"
 else
-	COMPAT_NOTE="no (kallsyms_lookup_name is exported)"
+	COMPAT_NOTE="no (the kernel exports everything lkm/ links)"
 fi
 
 {
@@ -317,7 +329,7 @@ fi
 	echo "sha256:          ${SHA256}"
 	echo "symbols:         $(printf '%s' "${REQUIRED_SYMS}" | tr ' ' ',')"
 	echo "altinstructions: none"
-	echo "kallsyms compat: ${COMPAT_NOTE}"
+	echo "symbol compat:   ${COMPAT_NOTE}"
 } >"${KP_LKM_OUT}/kernelpatch.txt"
 
 log "kernelpatch.ko: ${KP_LKM_OUT}/kernelpatch.ko"
@@ -336,7 +348,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo "| vermagic | \`${VERMAGIC}\` |"
 		echo "| size | ${SIZE} bytes |"
 		echo "| sha256 | \`${SHA256}\` |"
-		echo "| kallsyms compat | ${COMPAT_NOTE} |"
+		echo "| symbol compat | ${COMPAT_NOTE} |"
 	} >>"${GITHUB_STEP_SUMMARY}"
 fi
 
