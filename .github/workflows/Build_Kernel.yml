@@ -79,6 +79,10 @@ on:
         description: "Diagnostic only: apply the memcomp configuration but not the memcomp code, i.e. a kernel with no anonymous-swap backend at all. Requires use_memcomp=true. Used to bisect the first on-device boot hang - see docs/MEMCOMP-6.6-BACKPORT.md"
         type: boolean
         default: false
+      use_qemu_boot:
+        description: "Diagnostic only: boot the built Image under qemu-system-aarch64 (TCG) with a tiny static initramfs and capture the serial log in artifacts/qemu. Requires no device - see docs/MEMCOMP-6.6-BACKPORT.md"
+        type: boolean
+        default: false
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
@@ -239,6 +243,29 @@ jobs:
       - name: Build the KernelPatch module
         if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_lkm }}
         run: bash ./scripts/65_build_kp_lkm.sh
+
+      # Off-device replay of the memcomp boot hang (docs/MEMCOMP-6.6-BACKPORT.md):
+      # the exact Image the device would get, booted under qemu-system-aarch64 on
+      # the virt machine with a 300-line static /init.  The runner is x86, so the
+      # guest runs under TCG - correct but slow (2-4 min), hence opt-in.
+      - name: Boot the Image under QEMU
+        if: ${{ inputs.use_qemu_boot }}
+        env:
+          IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
+          QEMU_TIMEOUT: 300
+          QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
+          bash ./scripts/70_qemu_boot.sh
+
+      - name: Upload the QEMU boot log
+        if: ${{ always() && inputs.use_qemu_boot }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-boot-${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ github.run_id }}
+          path: artifacts/qemu/**
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Package the artifacts
         env:
