@@ -390,7 +390,7 @@ memcomp 需要 swap 子系统的**记账与 entry 编码基础设施**（`swp_en
 | R11 | SUSFS + memcomp + memfd-ashmem 三方同文件 | 合并顺序错就冲突 | 低 | 固定顺序 20→35→40；补丁上下文已按"厂商 6.6.144 + SUSFS"生成 |
 | R12 | **回写只有显式触发**（`memcomp.wb_type=` + 写 sysfs），没有 vmscan/kswapd 高压判定与 feedback 控制器 | 内存压力上来时不会自动把冷页挪到 swap 设备，R1 的 OOM 风险只被**收窄**而未消除；与 zram writeback 的自动行为不同 | 必然（S1 范围内） | 上层可按需触发（sysfs N）；S2 与控制器一起接 vmscan 判定；文档不承诺"自动救急" |
 | R13 | **swapfile 生命周期**：`/data` swapfile 由 `extm_file` 创建/重建，f2fs 必须 `creat → F2FS_IOC_SET_PIN_FILE → fallocate`（先 fallocate 会 EFBIG），未 pin 时 swapon 触发 `f2fs_migrate_blocks`（452ms/168 extent） | 重建 swapfile 时若未先 `swapoff`，旧 slot 里的 SWAPPED 条目会指向已释放的 swap 设备（读回 -EIO） | 中 | 组件层必须"先 swapoff 再重建"；真机脚本骨架已写进 `docs/MEMCOMP-WRITEBACK-PLAN.md` §1.1 |
-| R14 | **写失败路径未做错误注入**：`revert` 回 STORED 的代码只有审阅，`blkdebug`/dm-error 用例未跑 | I/O 出错时是否真的保住数据（不丢页、不 panic）未验证 | 中 | S2 测试②（`docs/MEMCOMP-WRITEBACK-PLAN.md` §3.3②） |
+| R14 | ~~写失败路径未做错误注入~~ **已关闭**：`blkdebug` 全量 EIO 注入（run 48407786314）证明失败批全部 `revert` 回 zsmalloc、`settled 0`、`pool 0`、4096 页逐字节完好、无 oops | 已用 QEMU 用例覆盖 | 低 | 已完成（§13.4.1） |
 | R15 | **packed 邻居页长期驻留 swap cache**：`keep_cached` 在 slot 仍有 >2 个引用时把页留在 swap cache | 回写后内存里仍保有这些页，`pool_bytes_freed` 之外的净收益被部分抵消；长跑可能看到 `NR_SWAPCACHE` 上升 | 中 | 观察 `/proc/meminfo` 的 `SwapCached`；必要时收紧 `keep_cached` 条件或加周期性清理 |
 
 ---
@@ -1210,6 +1210,27 @@ mmap 16 MiB 匿名页填确定性 pattern → `MADV_PAGEOUT` → 写
 同一轮 S0 观测也生效：`payload_reads 4096`、`payload_releases 4096`，两者年龄桶
 命中落在第 3 桶（4～8 秒，正是"压实完成 → 读回"的间隔），说明 cluster epoch 代理可用。
 
+#### 13.4.1 四个性质各有带失败判据的用例（commit `4ab38b9` + `da05afa`）
+
+`scripts/70_qemu_boot.sh` 现在有五个场景（`QEMU_WB_SCENARIO`），CI 输入
+`use_qemu_writeback=true` + `qemu_wb_scenario=<scenario>`，每个场景都在
+`writeback test:` 判 `pass` 后作业才绿（判据见
+`docs/MEMCOMP-WRITEBACK-PLAN.md` §3.3.1）。全部在新内核上跑过：
+
+| 性质 | run | 关键日志行 | 结论 |
+| --- | --- | --- | --- |
+| ① 普通换出不走专用设备 + 默认零变化（对照） | [48402854001](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48402854001) | `pretrigger pswpout 0 pswpin 0 swaptotal 0 swapused 0`；`settled 4096 migrated 102304 written 1081344 pool 200704`；`vmstat pswpout 0 -> 264` | pass |
+| ① 不指定 `memcomp.wb_type` → 入口完全不生效 | [48402871430](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48402871430) | `target_type -1`；`trigger rc 19`（`-ENODEV`）；`enabled 0`；计数全 0；`mismatches 0` | pass |
+| ② 写失败保数据（blkdebug 全量 EIO） | [48407786314](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48407786314) | `trigger rc 5`；`write_errors 32 reverted 497 settled 0 pool 0 readback 0`；`mismatches 0`；`pswpout 0 -> 32` | pass |
+| ③ 存活 token 下 `swapoff` 目标设备 | [48402906071](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48402906071) | `swapoff rc 0`；`swapoff_entries 4096 swapoff_fail 0`；事后 `read_io` 不再增长；`swapoff used 0`；`mismatches 0` | pass |
+| ④ ext4 文件 swapfile 的 extent 映射 | [48407812481](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48407812481) | `swapon rc 0`；`settled 4096`；`pswpout 0 -> 264`；`read_io 264 read_cached 3832`；`vda stat` 读 2178/写 67728 扇区；`mismatches 0` | pass |
+
+读法：②的 `written 131072` 是"已提交给块层"的字节（提交即计），32 个请求全部
+被 blkdebug 判 EIO，所以它不为 0 正是"I/O 真到了块层"的证据；数据完整性看
+`settled 0` + `reverted 497` + `pool 0` + `readback 0` + `mismatches 0`。
+①的 `read_io 264 + read_cached 3832 = 4096`：264 个 packed folio 走了设备读、
+3832 个成员命中 swap cache。
+
 ### 13.5 仍未移植（显式记录，不静默降级）
 
 - **没有自动触发**：6.12 的 feedback 控制器（`feedback_values/drain_next/budget_values/
@@ -1217,10 +1238,6 @@ mmap 16 MiB 匿名页填确定性 pattern → `MADV_PAGEOUT` → 写
   `mm/vmscan.c` 的高压判定（`memcomp_writeback_high_pressure()`，+85 行）都**未移植**。
   当前只有 `memcomp.wb_type=` + 写 sysfs 的显式触发，所以 **R1 的 OOM 风险只是收窄、
   没有消除**；不要对外承诺"低内存自动救急"。
-- **`swapoff` 未跑用例**：`memcomp_swapoff()` 已挂在 `try_to_unuse()`，但没有
-  "仍有存活 token 时 swapoff 目标设备"的 QEMU 用例；swapfile-recon 的实测结论是
-  "内存条目还在时直接 swapoff 会 `-EBUSY`"，正确路径必须先经 `swapoff_walk` 迁回。
-- **写失败注入未做**：`revert` 路径只有代码审阅，`blkdebug`/dm-error 用例见计划 §3.3②。
 - **defrag 未移植**（`defrag.h` 164 行 / `memcomp_pool_compact()`），zsmalloc 碎片仍不可整理。
 - **真机未验证**：`/data` swapfile + f2fs pin + 实际回写/读回都需要真机，**需要用户批准**。
 

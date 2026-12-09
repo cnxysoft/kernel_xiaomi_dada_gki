@@ -2,8 +2,11 @@
 
 状态：**S0 与 S1 已实现并验证**（本分支 `feat/memcomp-wb`，补丁
 `patches/memcomp/0007-memcomp-writeback-observability.patch` 与
-`patches/memcomp/0008-memcomp-writeback-swap-entries.patch`）；S2（错误注入 / 并发 /
-设备隔离 / 压力驱动）尚未开始。S1 的端到端证据见 §3.4 的 CI run 48386102744。
+`patches/memcomp/0008-memcomp-writeback-swap-entries.patch`）。S1 的端到端证据见
+§3.4 的 CI run 48386102744；上表四个性质各有带失败判据的 QEMU 用例，五个场景
+（basic / control / fail / swapoff / swapfile）在 run 48402854001 / 48402871430 /
+48407786314 / 48402906071 / 48407812481 全部 `pass`。S2 剩下的部分是并发、
+设备隔离与压力驱动的自动触发（§6）。
 本文是计划、验收口径与取舍记录，随实现推进更新。
 
 参考：上游 `nakixii/memcomp` main @ `27b3b92`（6.12.23）的
@@ -211,7 +214,7 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
 | control 判成 `control-trigger-accepted` | `wb_err(unsigned long rc)` 里 `rc < 0` 永远为假，所有 `rc` 行都打印 0 | control 日志 `trigger rc 0`，而 `enabled 0`、全计数 0、`mismatches 0` | 参数改 `long`；control 另加 `control-trigger-unreadable`（行缺失不再算"被接受"） |
 | control 日志 `target_type 0` 而非 -1 | `wb_value()` 只解析数字，负号被丢掉 | 同上 | 新增 `wb_print_token()` 原样打印该字段 |
 | swapoff 判成 `still-on-device` | 判据要求事后 `readback==0`，但 walk 自己用 `read_io` 读回全部条目 | run 48397356325：`after-swapoff swapoff_entries 4096 swapoff_fail 0 read_io 4096`，事后 `read_io` 仍 4096（无新增）、`mismatches 0`、`swapoff used 0` | 改判据为"事后 readback 不大于 swapoff 样本" |
-| fail/swapfile 构建失败 | `config/vendor-memcomp-qemu-wb.config` 只进了 `FRAGMENTS`（仅用于从 defconfig 删除符号）而没被 `cat` 追加，且 fragment 写了 `CONFIG_EXT4_FS=y` 导致 vendor 的 `=y` 被删 → `drivers/kernelsu` 的 `nuke_ext4_sysfs` 引用 `ext4_unregister_sysfs` 链接失败 | `ld.lld: error: undefined symbol: ext4_unregister_sysfs` | `50_config.sh` 显式追加 fragment；fragment 只留 `VIRTIO/VIRTIO_PCI/VIRTIO_BLK=y` |
+| fail/swapfile 构建失败（两次） | ①`config/vendor-memcomp-qemu-wb.config` 只进了 `FRAGMENTS`（只用于从 defconfig 删除符号）而没被 `cat` 追加；②补上追加后仍失败，因为 fragment 的**注释**里写了 `# CONFIG_EXT4_FS=y …`，而 `50_config.sh` 的符号提取正则 `^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*\| is not set)` 把这种注释也当成符号定义 → vendor 的 `EXT4_FS=y` 又被删掉 | `ld.lld: error: undefined symbol: ext4_unregister_sysfs`（`drivers/kernelsu/runtime/boot_event.o` 的 `nuke_ext4_sysfs`） | 显式 `cat` 追加 fragment；fragment 的注释里不再让 `CONFIG_` 出现在行首；fragment 只留 `VIRTIO/VIRTIO_PCI/VIRTIO_BLK=y` |
 
 这也解释了为什么 `basic` 一次就通过（run 48397333271）：它的判据不依赖任何 `rc`
 值，而 control/swapoff 恰好依赖。
@@ -227,13 +230,24 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
 | S0 | 48379997042 | `mm/memcomp/writeback_batch.h:243: error: call to undeclared function 'memcomp_decompress_payload'`（缺前向声明） | 失败（补丁） |
 | S0 + S1 写 | 48381604971 | `settled 4096`、`migrated 102304`、`written 1081344`、`verified pages 4096 mismatches 0`；但 `writeback test: corrupted` | 数据路径通过，harness 判据 bug（串口 CRLF 被吞进字段） |
 | S0 + S1 写/读 | **48386102744** | 见下方"本次运行的关键行" | **pass** |
-| 性质① basic | 48397333271 | `Adding 65532k swap on /dev/ram0`、`pretrigger pswpout 0 swapused 0`、`stats settled 4096 migrated 102304 written 1081344 pool 200704`、`after read_io 264 read_cached 3832`、`verified pages 4096 mismatches 0` | **pass** |
-| 性质① control | 48397342680 | `enabled 0`、全计数 0、`verified pages 4096 mismatches 0`、`vmstat pswpout 0 -> 0` | 性质成立；`trigger rc`/`target_type` 判据 bug（§3.3.2），修后重跑 |
-| 性质③ swapoff | 48397356325 | `swapoff rc 0`、`swapoff used 0`、`after-swapoff swapoff_entries 4096 swapoff_fail 0 read_io 4096`、事后 `read_io` 仍 4096、`verified pages 4096 mismatches 0` | 性质成立；判据 bug（§3.3.2），修后重跑 |
-| 性质② fail | 48397349605 | 构建期链接失败（fragment 未追加，§3.3.2） | 失败（构建），修后重跑 |
-| 性质④ swapfile | 48397365741 | 同上 | 失败（构建），修后重跑 |
-| S1 测试② | — | 写失败注入（`blkdebug`/dm-error + `revert` 回 STORED） | 未做（S2） |
+| 性质① basic（第一轮） | 48397333271 | `Adding 65532k swap on /dev/ram0`、`pretrigger pswpout 0 swapused 0`、`stats settled 4096 migrated 102304 written 1081344 pool 200704`、`after read_io 264 read_cached 3832`、`verified pages 4096 mismatches 0` | **pass** |
+| 性质① control（第一轮） | 48397342680 | `enabled 0`、全计数 0、`verified pages 4096 mismatches 0`、`vmstat pswpout 0 -> 0` | 性质成立；`trigger rc`/`target_type` 判据 bug（§3.3.2），修后重跑 |
+| 性质③ swapoff（第一轮） | 48397356325 | `swapoff rc 0`、`swapoff used 0`、`after-swapoff swapoff_entries 4096 swapoff_fail 0 read_io 4096`、事后 `read_io` 仍 4096、`verified pages 4096 mismatches 0` | 性质成立；判据 bug（§3.3.2），修后重跑 |
+| 性质② fail（第一轮） | 48397349605 | 构建期链接失败（fragment 未追加，§3.3.2） | 失败（构建），修后重跑 |
+| 性质④ swapfile（第一轮） | 48397365741 | 同上 | 失败（构建），修后重跑 |
+| 性质① basic（最终） | **48402854001** | `pretrigger pswpout 0 pswpin 0 swaptotal 0 swapused 0`、`stats settled 4096 migrated 102304 written 1081344 pool 200704`、`after read_io 264 read_cached 3832`、`verified pages 4096 mismatches 0`、`vmstat pswpout 0 -> 264` | **pass** |
+| 性质① 对照 control（最终） | **48402871430** | 无 `memcomp.wb_type=`：`target_type -1`、`trigger rc 19`（`-ENODEV` 拒绝）、`enabled 0`、`settled/migrated/written/write_errors/reverted/readback` 全 0、`mismatches 0`、`pswpout 0 -> 0` | **pass** |
+| 性质② fail（最终） | **48407786314** | blkdebug 全量 EIO：`trigger rc 5`（EIO 上抛给写者）、`write_errors 32`、`reverted 497`、`settled 0`、`pool 0`、`readback 0`、`mismatches 0`、`pswpout 0 -> 32`（32 个 4 KiB 写请求，均被注入失败） | **pass** |
+| 性质③ swapoff（最终） | **48402906071** | `swapoff rc 0`、`after-swapoff swapoff_entries 4096 swapoff_fail 0 read_io 4096`（walk 把每个条目读回）、事后 `read_io` 仍 4096（无新增设备读）、`swapoff used 0`、`mismatches 0`、`pswpout 0 -> 264, pswpin 0 -> 4096` | **pass** |
+| 性质④ swapfile（最终） | **48407812481** | ext4 根盘 + `/mnt/swapfile`：`swapon rc 0`、`settled 4096`、`pswpout 0 -> 264`、`after read_io 264 read_cached 3832`、`mismatches 0`、`vda stat` 读 273 次/2178 扇区、写 297 次/67728 扇区（含建盘时写下的 32 MiB 零页） | **pass** |
+| S1 测试② | — | 写失败注入（`blkdebug`/dm-error + `revert` 回 STORED） | 已完成，见 48407786314 |
 | S1 测试③ | 部分 | swapcache miss 读回已由 `read_io 264` 覆盖；"存活 token 下 swapoff"未做（S2） | 部分 |
+
+读法：`fail` 场景的 `written 131072` 是"已经提交给块层的写"字节数（提交即计），
+32 个请求全部被 blkdebug 判 EIO，所以它不为 0 反而是"I/O 真到了块层"的证据；
+数据完整性的判据是 `settled 0` + `reverted 497` + `pool 0` + `readback 0` +
+`mismatches 0`。`basic`/`swapfile` 的 `read_io 264`+`read_cached 3832` = 4096 页，
+说明 264 个 packed folio 走了设备、3832 个成员命中 swap cache。
 | 真机 | — | `/data` swapfile + f2fs pin + 实际回写/读回 | 待用户批准 |
 
 **run 48386102744 的关键行**（`use_memcomp=true use_lz4kd=true use_qemu_writeback=true`，
