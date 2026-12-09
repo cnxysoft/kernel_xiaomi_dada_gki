@@ -233,8 +233,7 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	# registered: KPM (from 0008), susfs, umount_paths (list only, the
 	# legacy ioctl keeps adding and removing) and version_spoof (including
 	# the KSU_IOCTL_GET_FULL_VERSION answer).  cpu_spoof and
-	# dynamic_manager stay unregistered on purpose; a later patch adds them
-	# by registering one more handler.
+	# dynamic_manager stay unregistered in this patch; 0011 adds them.
 	EXT_PATCH="${HERE}/../patches/vendor/0010-kernelsu-extension-handlers.patch"
 	require_file "${EXT_PATCH}" "the extension handlers patch"
 	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${EXT_PATCH}" >/dev/null \
@@ -248,6 +247,32 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 		"${KDIR}/drivers/kernelsu/supercall/dispatch.c" \
 		|| die "the extension handlers patch did not wire version_spoof into get_info"
 	log "  the extension registry, susfs, umount_paths and version_spoof are in"
+
+	# The two ids 0010 left out.  cpu_spoof rewrites the CPU identity the
+	# kernel reports (MIDR, BogoMIPS, ELF hwcap, vDSO clock mode) through
+	# kallsyms - the vendor gki_defconfig sets CONFIG_KALLSYMS_ALL, which the
+	# data symbol half needs.  dynamic_manager persists the extra manager
+	# list to /data/adb/ksu/.dynamic_managers and lets manager_identity.h
+	# accept a manager whose APK signature userspace registered there.
+	FULL_EXT_PATCH="${HERE}/../patches/vendor/0011-kernelsu-cpu-spoof-and-dynamic-manager.patch"
+	require_file "${FULL_EXT_PATCH}" "the cpu_spoof/dynamic_manager patch"
+	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${FULL_EXT_PATCH}" >/dev/null \
+		|| die "the cpu_spoof/dynamic_manager patch does not apply to the vendor tree"
+	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${FULL_EXT_PATCH}" >/dev/null \
+		|| die "the cpu_spoof/dynamic_manager patch failed to apply"
+	grep -q 'ksu_extension_cpu_spoof_handler' \
+		"${KDIR}/drivers/kernelsu/extension/extension.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not register cpu_spoof"
+	grep -q 'ksu_extension_dynamic_manager_handler' \
+		"${KDIR}/drivers/kernelsu/extension/extension.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not register dynamic_manager"
+	grep -q 'ksu_dynamic_manager_load' \
+		"${KDIR}/drivers/kernelsu/runtime/boot_event.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not load the manager list"
+	grep -q 'ksu_check_apk_signature' \
+		"${KDIR}/drivers/kernelsu/manager/apk_sign.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not add the signature helper"
+	log "  cpu_spoof and dynamic_manager are in"
 
 	# The tree brings its own SUSFS; there is nothing to fetch for it.
 	SUSFS_VER="$(sed -n -E 's/^#define SUSFS_VERSION[[:space:]]+"(.*)"/\1/p' \

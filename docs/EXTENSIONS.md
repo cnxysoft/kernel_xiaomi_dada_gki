@@ -3,9 +3,13 @@
 > 结论先行：厂商树自带的 KernelSU 只有一张**一个条目**的静态表（只有 KPM），
 > 管理器（SukiSU-Nova 3.0.0）枚举这张表，所以整页扩展功能都显示「不支持」。
 > `patches/vendor/0010-kernelsu-extension-handlers.patch` 把这张表换成
-> SukiSU-Nova 的**注册表**，并注册了三个树里能兑现的 handler：
-> **susfs**、**umount_paths**、**version_spoof**。cpu_spoof 与
-> dynamic_manager 本次**不注册**，但框架保证以后只需加一行注册。
+> SukiSU-Nova 的**注册表**并注册 **susfs**、**umount_paths**、
+> **version_spoof**；
+> `patches/vendor/0011-kernelsu-cpu-spoof-and-dynamic-manager.patch`
+> 再补上 **cpu_spoof**（id 1）与 **dynamic_manager**（id 3）。
+> 至此 `drivers/uapi/extension.h` 里的 6 个 id **全部**有 handler，
+> 管理器看到的是「6 个扩展、6 个支持」；唯一仍有外部依赖的是 KPM 的实际
+> 加载动作（需要设备上有 KernelPatch，见 `docs/KPM.md`）。
 
 ## 为什么需要这个补丁
 
@@ -75,22 +79,24 @@ struct ksu_extension_handler {
 | `ABI` | `id` 必须是探针 id `0xFFFFFFFF`，回 `api_version=2` |
 
 `ENUM` 的返回里 `caps = SUPPORTED | handler->caps`，`name` 就是 handler 的
-`name`（`KPM` / `susfs` / `umount_paths` / `version_spoof`），`forced` 恒为 0。
+`name`（`KPM` / `cpu_spoof` / `umount_paths` / `dynamic_manager` / `susfs` /
+`version_spoof`，顺序就是 id 升序），`forced` 恒为 0。
 
 ## 支持矩阵
 
-| id | 名字 | caps | GET | SET | IO | WIPE | 本补丁 |
+| id | 名字 | caps | GET | SET | IO | WIPE | 来源 |
 |---|---|---|---|---|---|---|---|
-| 0 | `KPM` | 0 | ✅（就绪） | ❌ `-EOPNOTSUPP` | ✅ `do_kpm`（0008） | ❌ | 保持 0008 行为 |
-| 1 | `cpu_spoof` | — | — | — | — | — | ❌ **未注册**（后续补丁） |
-| 2 | `umount_paths` | 0 | ✅（`value=0`） | ❌ | ✅ 仅 `LIST` | ❌ | ✅ |
-| 3 | `dynamic_manager` | — | — | — | — | — | ❌ **未注册**（后续补丁） |
-| 4 | `susfs` | `REBOOT` | ✅（`value=0`） | ❌ | ❌ | ❌ | ✅ 存根 |
-| 5 | `version_spoof` | 0 | ✅（`value=0`） | ❌ | ✅ `GET/SET/RESET` | ✅ | ✅ |
+| 0 | `KPM` | 0 | ✅（就绪） | ❌ `-EOPNOTSUPP` | ✅ `do_kpm` | ❌ | 0008 |
+| 1 | `cpu_spoof` | 0 | ❌ | ❌ | ✅ `SET_SPOOF_CPU` | ❌ | 0011 |
+| 2 | `umount_paths` | 0 | ✅（`value=0`） | ❌ | ✅ 仅 `LIST` | ❌ | 0010 |
+| 3 | `dynamic_manager` | `STICKY\|PERSIST` | ✅（`enabled`） | ✅（`enabled`） | ✅ `GET/ADD/REMOVE/SET_ENABLED/CLEAR` | ❌ | 0011 |
+| 4 | `susfs` | `REBOOT` | ✅（`value=0`） | ❌ | ❌ | ❌ | 0010 |
+| 5 | `version_spoof` | 0 | ✅（`value=0`） | ❌ | ✅ `GET/SET/RESET` | ✅ | 0010 |
 
-未注册的 id（1、3）对任何操作都返回 `-EOPNOTSUPP`，`ENUM` 不会列出它们 ——
-这正是上游语义。管理器因此看到「4 个扩展（无 KPM 时 3 个）」，而不是
-「全部不支持」。
+6 个 id 全部注册，`ENUM` 列出 6 项、每一项 `caps` 都带 `SUPPORTED`，
+管理器的扩展页因此是「6/6 支持」。具体某个扩展能不能真的干活由**操作时的
+返回值**表达（例如 cpu_spoof 解析不到 kallsyms 符号时返回 `-ENXIO`、KPM 没有
+KernelPatch 时返回 `-EOPNOTSUPP`），不由 GUI 猜。
 
 ## 各扩展说明
 
@@ -175,9 +181,106 @@ ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
 
 状态只存在内存里：**重启（或 WIPE）即恢复**，这是它没有 `PERSIST` 的原因。
 
+### cpu_spoof（id 1，`caps=0`，0011）
+
+只有 `io_handler`，没有 `get`/`set`：管理器每下发一次就改一次，内核没有可回读
+的状态，所以 caps 是 0（既没有 `STICKY` 也没有 `PERSIST`）。
+
+`KSU_EXTENSION_IO` 的载荷是 `drivers/uapi/extension.h` 新增的：
+
+```c
+struct ksu_set_spoof_cpu_cmd {
+    __u32 cpu_index;   /* 目标 CPU；>= num_possible_cpus() → -EINVAL */
+    __u32 midr;        /* 新的 MIDR（/proc/cpuinfo 及所有 MIDR 读取者） */
+    __u32 bogomips;    /* 新的 BogoMIPS（只对 cpu 0 生效） */
+    __u64 hwcap;       /* 新的 HWCAP 位图（只对 cpu 0 生效） */
+    __u64 hwcap2;      /* 新的 HWCAP2 位图（只对 cpu 0 生效） */
+};
+```
+
+内核侧改写什么（与上游一致，全部经 `find_kernel_symbol_exact()`）：
+
+| 目标 | 符号 | 作用 |
+|---|---|---|
+| `cpu_data[cpu].reg_midr` | `cpu_data` | `/proc/cpuinfo`、`MIDR_EL1` 的读者看到的新 CPU |
+| `loops_per_jiffy` | `loops_per_jiffy` | BogoMIPS（`bogomips * 500000 / (100 * HZ)`，与校准同公式） |
+| `elf_hwcap[0..1]` | `elf_hwcap` | ELF HWCAP/HWCAP2（即 `cpu_get_elf_hwcap(2)()` 的返回值） |
+| `vdso_data[CS_HRES_COARSE/CS_RAW].clock_mode`、`curr_clocksource->vdso_clock_mode`、`vdso_default` | `vdso_data` / `curr_clocksource` / `vdso_default` | 让 vDSO 时钟语义跟着伪装的 SoC 走 |
+| `system_cpucaps` 里的 `ARM64_WORKAROUND_1418040` | `system_cpucaps` | 6.6 没有 `cpu_hwcaps`，走回退路径清位 |
+
+- **vDSO / erratum 那一段只在「伪装成非 N1、非 A76、非 Kryo-4xx-Gold」时做**：
+  这三个 part 的 vDSO 时钟行为正是 `ARM64_WORKAROUND_1418040` 建模的对象，
+  假装成它们要保留原样，假装成别的 SoC 才需要改。
+- 符号全部经 kallsyms 解析，**数据符号需要 `CONFIG_KALLSYMS_ALL=y`**（厂商
+  `gki_defconfig` 里就是 `y`）。任何一个符号解析失败都会
+  `pr_warn("ksu: set_spoof_cpu failed to resolve '%s'")` 并返回 `-ENXIO`，
+  不会「装作成功」。
+- 语义边界：**只改调用之后读到的身份**，不改调度/频率/算力；`reg_midr` 是
+  全局 per-CPU 数据，所以对**所有进程**同时生效（上游也是这个语义），
+  不是 per-UID。
+- 真机风险：改掉 `reg_midr`/`elf_hwcap` 之后，用户态（`bionic`、`perfmgr`、
+  `hwcomposer`）会按新 CPU 选代码路径；伪装成差异大的 SoC 可能走进没测过的
+  分支。上游把它做成「管理器显式下发」而不是开机自动做，原因就在这里。
+
+### dynamic_manager（id 3，`caps=STICKY|PERSIST`，0011）
+
+唯一同时带 `STICKY` 和 `PERSIST` 的 handler（框架要求有 `set` 才能声明
+`STICKY`，`PERSIST` 也必须有 `set`）。
+
+**它解决的是「管理器 APK 被改包名 / 重签名之后还能不能当管理器」**：树原本只认
+`KSU_PACKAGE_NAME`（0009 之后是 `com.sukisu.nova`）或签名表里固定的那几把证书；
+这个扩展允许管理器把额外的 **(包名, 证书长度, 证书 sha256, uid)** 记到内核里，
+之后这些包名/uid 也被当成管理器。
+
+- 状态在 `drivers/kernelsu/extension/dynamic_manager.c`：一个 `enabled` 开关 +
+  最多 16 条 `{cert_size, uid, package[128], hash[65]}`；`uid` 存的是**去掉 user
+  偏移后的 appid**（`uid % KSU_PER_USER_RANGE`），所以一条记录对所有 user 生效。
+- 持久化：ksud 写 `/data/adb/ksu/.dynamic_managers`，二进制布局就是
+  `uapi/manager.h` 的字段顺序：
+  ```c
+  struct dynamic_manager_state {   /* 与 uapi/manager.h 里的定义一致 */
+      __u32 magic;    /* 0x4d534b44 ("DMKS") */
+      __u32 version;  /* 1 */
+      __u32 enabled;
+      __u32 count;
+      struct ksu_manager_entry entries[16];
+  };
+  ```
+  内核在 `on_post_fs_data()`（`drivers/kernelsu/runtime/boot_event.c`，
+  `ksu_load_allow_list()` 之后）把它读回来 —— 这时 `/data` 已挂载；`core/init.c`
+  里不做，因为 `module_init` 跑得比 `/data` 早。magic/version/count/enabled 或
+  任何一条 entry 不合法就整体丢弃（enabled=false、count=0）。
+- `KSU_EXTENSION_IO` 的载荷是 `struct ksu_manager_cmd`，
+  `operation` 取 `GET / ADD / REMOVE / SET_ENABLED / CLEAR`；`GET` 回填
+  `enabled/count/entries[]`。`KSU_EXTENSION_GET`/`SET` 只暴露 `enabled`
+  （`value` = 0/1），和文件里的 `enabled` 是同一个字段。
+- ADD 时校验 `cert_size ∈ [1,1024]`、包名（首字符字母，之后
+  `[A-Za-z0-9._]`，长度 <128）、hash（64 位十六进制）、`uid != KSU_INVALID_APPID`；
+  签名核对走 `ksu_check_apk_signature()`（`manager/apk_sign.c` 里对
+  `check_v2_signature()` 的薄封装，0009 的静态表不受影响）。
+- **授权语义（与上游 c60f21b 逐字一致）**：`is_manager()` / `is_uid_manager()`
+  现在走 `ksu_manager_uid_authorized()`，即「`ksu_manager_appid` 命中」**或**
+  「`enabled` 且该 appid 在动态表里」。注意上游这一版**按 uid 认**：
+  `ksu_dynamic_manager_package_authorized()`（要求过 `verified` 位）以及
+  `verify_apk()/match()/uid_for_package()/package_registered()/reset_verification()`
+  这组辅助函数在上游**没有任何调用者**，ksud 也不在写入前验签（它只从
+  `packages.list` 查 uid，hash 由操作者填）。本仓库保持同样的语义，**没有私自
+  增加调用点** —— 也就是说：信任边界是「谁能下发命令」（`KSU_IOCTL_EXTENSION`
+  的 `perm_check = manager_or_root`，即 root 或已加冕的管理器）加上文件系统
+  权限（`/data/adb/ksu/`）。
+- 真实使用前提：管理器必须是 SukiSU-Nova 3.0.0 这一代（它才会用 extension
+  通道下发并写上面那个文件）；老管理器不会碰这个通道，内核侧就是
+  「enabled=false、表为空」，行为与 0010 之前完全一致。
+- `CONFIG_KSU_DISABLE_MANAGER=y` 时整个 handler 不编译、不注册（`io` 直接
+  `-EOPNOTSUPP`），和树里其它 manager 代码一致。
+- 风险：这是**权限相关**的扩展。写进一条记录的（uid 或已验签的包）就能拿到
+  管理器身份，所以「谁能写 `/data/adb/ksu/.dynamic_managers`」等于「谁能提权到
+  管理器」；出厂/CI 产物里 `enabled=false`、表为空，需要显式开启。
+
 ## 如何新增一个扩展
 
-以 `cpu_spoof` 为例，三步，**不用改 ABI、不用改 `ksu_extension_ioctl()`**：
+以 `cpu_spoof`（0011 就是这么加的）为例，三步，**不用改 ABI、不用改
+`ksu_extension_ioctl()`**：
 
 1. 新建 `drivers/kernelsu/extension/cpu_spoof.c`，导出一个
    `const struct ksu_extension_handler`：
@@ -216,7 +319,7 @@ id 已经在 `drivers/uapi/extension.h` 的 `enum ksu_extension_id` 里留好
 |---|---|---|---|
 | 未注册 id 的 `GET` | `return 0` + `caps/value=0` | `-EOPNOTSUPP` | 与 0008 的既有行为、任务验收口径一致；`ENUM` 语义相同 |
 | `force_extension=` 内核参数 / `apply_forced` / `desc.forced` | 有 | 无（`forced` 恒 0） | 本树不需要「强制启用」调试开关 |
-| `cpu_spoof` / `dynamic_manager` | 已注册 | 未注册 | 两者都需要扩展层之外的工作，见下节 |
+| `cpu_spoof` / `dynamic_manager` | 已注册 | 0011 注册，C 实体与上游逐行对齐 | 上游把 handler 定义写在 `extension.c` 里，本树沿用 0010 的「一个 handler 一个文件」布局 |
 | `umount_paths` 的 ADD/DEL/WIPE | 自己再实现一遍 | 不实现，走旧 ioctl | 避免两个写者写 `mount_list` |
 | `umount_paths` 的 LIST 缓冲 | 按自己算的 offset 拷贝，不看 `buf_size`（**越界**） | 按 `buf_size` 分配、只写完整行、显式 NUL、截断 | 安全 |
 | `susfs` | 只有 get | 相同 | — |
@@ -319,7 +422,22 @@ $ patch -p1 --no-backup-if-mismatch -F 3 < 0010-...patch   → exit 0
 `offset` / `fuzz` / `FAILED` / `Reversed` 任何一行**；三支补丁全部应用后
 `drivers/kernelsu` + `drivers/uapi` 与开发树逐字节相同。
 
-### 3. 用到的厂商符号（逐个 `rg` 确认存在）
+### 3. 顺序应用 0008 → 0009 → 0010 → 0011（0011 加入后重跑）
+
+0011 加入后又从同样的干净树（厂商 `base`）重放了整串，用的是 CI 里那条
+`patch -p1 -F 3`：
+
+```bash
+$ patch -p1 --dry-run -F 3 < 0008-...patch   → exit 0，无 offset/fuzz
+$ patch -p1 --no-backup-if-mismatch -F 3 < 0008-...patch   → exit 0
+$ 0009 → exit 0；0010 → exit 0；0011 → exit 0（都没有 offset / fuzz / FAILED）
+```
+
+四支补丁全部应用后，`drivers/kernelsu` 与 `drivers/uapi` 和开发树
+**逐字节相同**（`diff -r` 无输出）；0011 也能干净反向回退
+（`patch -p1 -R --dry-run -F 3 < 0011-...patch` → exit 0）。
+
+### 4. 用到的厂商符号（逐个 `rg` 确认存在）
 
 | 符号 | 位置（厂商树） |
 |---|---|
@@ -339,7 +457,25 @@ $ patch -p1 --no-backup-if-mismatch -F 3 < 0010-...patch   → exit 0
 `strscpy`/`memchr`/`scnprintf`、`copy_to_user`/`copy_from_user`、
 `u64_to_user_ptr`（`include/linux/uaccess.h`）。
 
-### 4. 代码自查（无泄漏 / 无锁问题 / 无越界）
+0011 另外依赖这些（源码里确认存在；**能不能被 kallsyms 解析是运行时属性**，
+解析不到时 handler 会在 `dmesg` 里点名并返回 `-ENXIO`）：
+
+| 符号 | 位置（厂商树） |
+|---|---|
+| `struct cpuinfo_arm64` / `reg_midr` | `arch/arm64/include/asm/cpu.h` |
+| `cpu_data`（per-CPU） | `arch/arm64/kernel/cpuinfo.c` |
+| `loops_per_jiffy` | `init/calibrate.c` |
+| `elf_hwcap` | `arch/arm64/kernel/cpufeature.c:96`（`DECLARE_BITMAP(elf_hwcap, MAX_CPU_FEATURES)`） |
+| `system_cpucaps` | `arch/arm64/kernel/cpufeature.c:108` |
+| `vdso_data` | `arch/arm64/kernel/vdso.c:76`（`struct vdso_data *`） |
+| `vdso_default` | `drivers/clocksource/arm_arch_timer.c:91`（`static`，靠 `CONFIG_KALLSYMS_ALL` 可见） |
+| `curr_clocksource` | `drivers/clocksource/clocksource.c` |
+| `find_kernel_symbol_exact` | `drivers/kernelsu/infra/symbol_resolver.c`（0008 引入） |
+| `check_v2_signature` | `drivers/kernelsu/manager/apk_sign.c`（0009 之后） |
+| `track_throne` | `drivers/kernelsu/manager/throne_tracker.h` |
+| `ksu_manager_appid` / `KSU_PER_USER_RANGE` / `KSU_INVALID_APPID` | `manager/throne_tracker.c:21` / `manager/manager_identity.h` |
+
+### 5. 代码自查（无泄漏 / 无锁问题 / 无越界）
 
 - **内存**：只有 `umount_paths` 的 LIST 路径有分配（`kvmalloc`），所有返回
   分支都会 `kvfree`；其余 handler 无分配。
@@ -354,41 +490,84 @@ $ patch -p1 --no-backup-if-mismatch -F 3 < 0010-...patch   → exit 0
     拷贝长度 `len + 1 <= buf_size`；
   - `version_spoof`：只拷贝 `sizeof(struct ksu_version_spoof_cmd)`。
 - **引用计数**：没有 `get_task_struct`/`kref` 之类的引用操作。
+- **0011 的分配**：只有 `dynamic_manager` 的 IO 路径 `kzalloc(sizeof(struct
+  ksu_manager_cmd))`，`out:` 分支统一 `kfree`；`load()` 里 `kzalloc` 的 state
+  与 `filp_open()` 的 file 在所有返回分支都释放（`IS_ERR` 也判断）。
+- **0011 的锁**：`dynamic_manager_lock`（rwlock）在内核侧只保护「内存里的表 +
+  enabled」，文件读写走 `dynamic_manager_update_lock`（mutex）；顺序恒为
+  「先 mutex 后 rwlock」，不存在反向路径。`cpu_spoof` 不加锁：它只写 per-CPU
+  数据和几个全局标量（与上游一致，管理器一次下发一路改）。
+- **0011 的用户态边界**：`copy_from_user`/`copy_to_user` 都是
+  `sizeof(struct ksu_manager_cmd)` / `sizeof(struct ksu_set_spoof_cpu_cmd)`
+  的定长对象，没有按用户给的 offset/长度拷贝。
 
 ## 已知风险（只能在 CI / 真机上验证的部分）
 
-1. **真正编译一遍**：本补丁在厂商树上 `git apply` / `patch` 全绿，但没有在
+1. **真正编译一遍**：补丁在厂商树上 `git apply` / `patch` 全绿，但没有在
    本机跑 `make`（Windows + 没有内核工具链/生成头文件）。C 语法与符号已逐行
-   核对，真正的编译验证要交给 CI（`kernel_source=vendor`）。
+   核对，真正的编译验证交给 CI（`kernel_source=vendor`）。
+2. **`cpu_spoof` 依赖 `CONFIG_KALLSYMS_ALL=y`**：数据符号（`cpu_data`、
+   `elf_hwcap`、`vdso_data`、`vdso_default` …）只有开了它才在 kallsyms 里。
+   厂商 `gki_defconfig` 是 `y`，但如果 CI 的 `.config` 合并把这一项关掉，
+   handler 会一直返回 `-ENXIO`（`dmesg` 里能看到具体是哪个符号没解析到），
+   表现为「管理器显示 support、但是改不动」。
+3. **`cpu_spoof` 改了全局 per-CPU 身份**：伪装成差异大的 SoC 之后，用户态
+   （bionic 的 HWCAP 分支、perfmgr、hwcomposer）会走没测过的代码路径，可能
+   掉性能或异常；这是上游把「改不改」交给管理器显式下发的原因，本仓库保持
+   同语义（开机不自动改）。
+4. **`dynamic_manager` 是权限相关的口子**：写进表里的 appid 会被当成管理器
+   （与上游一致，按 uid 认，`verify_apk` 系列辅助函数上游这一版没有调用者）。
+   `KSU_IOCTL_EXTENSION` 的权限是 `manager_or_root`，所以能下发的只有 root 或
+   已加冕的管理器；但 `/data/adb/ksu/.dynamic_managers` 本身的文件权限同样
+   重要，出厂/CI 产物默认 `enabled=false`、表为空。
 2. **`drivers/kernelsu/include/uapi` 是 symlink**：Linux 克隆上是
    `../../uapi`，所以 `#include "uapi/..."` 解析到 `drivers/uapi/`；
    Windows 克隆上它退化成文本文件（不影响补丁本身，只影响本机编译）。
-3. **管理器 UI 行为**：`kernel-suki` 页面里 susfs/umount/version_spoof 三个
-   扩展是否如预期显示「已支持」、version_spoof 改写的版本号管理器是否接受，
-   只能在真机上看。
-4. **KPM**：`KPM` handler 的 GET 仍然恒「支持」，实际调用依旧依赖设备上有
+3. **管理器 UI 行为**：`kernel-suki` 页面里 6 个扩展是否都显示「已支持」、
+   version_spoof 改写的版本号管理器是否接受、cpu_spoof / dynamic_manager 的
+   面板能否正常下发，只能在真机上看。
+5. **KPM**：`KPM` handler 的 GET 仍然恒「支持」，实际调用依旧依赖设备上有
    KernelPatch（KP），没有 KP 时 `do_kpm` 返回 `-EOPNOTSUPP` —— 这是上游
-   设计，不是本补丁的缺陷。
-5. **`KSU_VERSION_FULL` 取值**：默认 `v32680-unknown@unknown`（CI 无 git），
+   设计，不是本补丁的缺陷，见下一节。
+6. **`KSU_VERSION_FULL` 取值**：默认 `v32680-unknown@unknown`（CI 无 git），
    管理器若对版本串格式做严格解析，可能只显示不支持；可在 CI 里显式传
    `KSU_VERSION_FULL`。
 
-## 下一步
+## KPM 真可用的路径（评估结论）
 
-### dynamic_manager（id 3）
+extension 层已经全通：ABI/ENUM/GET/IO 都能到达 `do_kpm()`，KPM 的 id 0、
+caps、`KSU_IOCTL_KPM` 旧通道都在。**卡点在 `do_kpm()` 末尾那道 KernelPatch
+桥**：
 
-- 需要 `STICKY | PERSIST`：`ops->set` 写状态，重启后要能读回来
-  （上游用 `pkg_observer`/文件持久化，本树没有对应基础设施）；
-- 风险：持久化路径、selinux 策略、与管理器加冕的先后顺序；
-- 建议单独补丁 + 单独的 `CONFIG_` 开关，默认关。
+```c
+fn = find_kernel_symbol_exact("__arm64_sys_truncate");
+...
+if (!fn || fn(&regs) != SUKISU_KPM_ABI_VERSION)   /* ABI 2 */
+    return -EOPNOTSUPP;
+```
 
-### cpu_spoof（id 1）
+KernelPatch（KP）是一个**独立的内核 patching 框架**：它自带 arm64 指令改写、
+内存 patch、自己的 syscall 入口和 superkey，并把 `__arm64_sys_truncate` 换成
+自己的 handler 来转接 KPM 的调用。设备上没有 KP，所以桥探测失败，`.kpm` 的
+加载/卸载做不了 —— 这是**上游的设计**（上游 `kpm/bridge.h` 开头写着
+"Kernel-only ABI v2, mirrored in KernelPatch patch/sukisu/supercall.h"），
+不是本仓库移植的缺陷。
 
-- 只需要 `io_handler`：per-UID 的 cpufreq/sched 伪装，需要在
-  `setuid` hook（`hook/setuid_hook.c`）与调度器之间插一层；
-- 风险：与厂商 `perfmgr`/`cpufreq` 驱动抢控制权，可能触发频率锁；
-- 建议先做「只读状态/空实现」的 handler（管理器不再显示不支持），
-  真正生效的逻辑再单独补丁。
+三条路：
 
-两者都不需要改 `drivers/uapi/extension.h` 的 id，也不需要改
-`ksu_extension_ioctl()` —— 这正是本补丁把静态表换成注册表的目的。
+| 路径 | 工作量 | 风险 | 结论 |
+|---|---|---|---|
+| **A. 引入 KernelPatch** | XL：把 KP 本体（patch 引擎 + arm64 指令改写 + hook + superkey）适配到 6.6.144，再和本树已有的 syscall hook（`hook/arm64/syscall_hook.c`）、SUSFS 的 hook 共存 | 三者抢同一批 syscall；KP 是按内核版本逐版适配的，6.6.144 上要真机反复调；出问题就是开机不起来 | **不做**，属于独立立项，不是「加一个补丁」 |
+| **B. 自研等价加载器** | XL：等于重写 KP 的 patch 引擎（ELF 解析 + 重定位 + 指令改写 + 与 KSU hook 的冲突处理） | 稳定性/安全性都要自己扛，且上游 `.kpm` 格式是按 KP 的 ABI 编的，要严格对齐 | **不做** |
+| **C. 保持现状（本次采用）** | 0 | 管理器 KPM 页面显示「支持」，但操作返回 `-EOPNOTSUPP` | 通道打通 + 语义诚实：能不能干活由返回值表达 |
+
+也就是说，本仓库对 KPM 的能力边界是：**管理器能看见 KPM、能发命令、内核
+能收到并如实拒绝**；要真正加载 `.kpm`，唯一现实路径是 A，并且需要单独立项
+（把 KP 按 6.6.144 适配，再解决它和 KSU/SUSFS hook 的共存）。
+
+## 剩余工作
+
+- 真机验收（由 Lead 决定何时刷机）：6 个扩展是否全部显示「已支持」、
+  `cpu_spoof` 下发后 `/proc/cpuinfo` 的 CPU implementer/part 是否变化、
+  `dynamic_manager` 开启并把一个自签管理器加进表之后它能否拿到管理器身份。
+- 如果以后要真 KPM：按上一节路径 A 单独立项。

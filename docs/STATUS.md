@@ -103,8 +103,11 @@ A/B 事实：`boot_a` 是我们打了 footer 的镜像（sha256 `888320a5…`）
 
 1. **真机复验**（设备连上 adb 或用户自己动手）：扩展页、Mem Control 面板。
 2. `main` 推送 `c1008a2`（清理文档 + 本文）。
-3. 扩展补丁真机通过后，把 `feat/sukisu-ext` 合入 `main`；再谈
-   `cpu_spoof`（id 1）与 `dynamic_manager`（id 3）的独立补丁（默认关）。
+3. 扩展补丁真机通过后，把 `feat/sukisu-ext`（含 `0011` 的 `cpu_spoof` 与
+   `dynamic_manager`）合入 `main`。两个 handler 都**没有额外的编译开关**：
+   `cpu_spoof` 只有管理器显式下发才动作（开机不改任何东西），
+   `dynamic_manager` 默认 `enabled=false`、表为空（文件不存在），等价于
+   「未启用」，所以不需要 `CONFIG_` 开关。
 4. zram 双压缩：真机验证 idle 重压与回退路径后合入 `main`。
 5. memcomp：阶段 A 编译已过，阶段 B（真机 uffd 对拍）/C（默认启用）待定；
    真机未验证前不设默认。

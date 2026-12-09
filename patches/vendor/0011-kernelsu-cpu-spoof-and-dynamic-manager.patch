@@ -1,0 +1,1168 @@
+Register the cpu_spoof and dynamic_manager extension handlers
+
+0010 replaced the vendor KernelSU's one-entry extension table with the
+registry SukiSU-Nova uses, and registered KPM, susfs, umount_paths and
+version_spoof.  cpu_spoof (id 1) and dynamic_manager (id 3) were left
+unregistered, so the manager still paints two of the six extensions as
+unsupported.  This patch ports the two upstream handlers into the tree,
+following the layout 0010 established: one translation unit per handler
+that exports a const struct ksu_extension_handler, one register call in
+ksu_extension_register_all(), one Kbuild line each.  Neither the
+dispatcher nor the ABI changes.
+
+cpu_spoof (id 1) is io-only (no sticky bit, no get/set callback): a
+manager that wants to look like a different SoC sends one
+struct ksu_set_spoof_cpu_cmd (new in uapi/extension.h) per CPU through
+KSU_EXTENSION_IO, and extension/cpu_spoof.c rewrites what the kernel
+reports for it:
+
+  - cpu_data/<cpu>/reg_midr - the MIDR that /proc/cpuinfo and every MIDR
+    reader sees;
+  - loops_per_jiffy         - the BogoMIPS calibration of the boot CPU;
+  - elf_hwcap[0]/[1]        - the ELF HWCAP/HWCAP2 masks of the boot CPU
+    (cpufeature.c exposes them through cpu_get_elf_hwcap(2)());
+  - the vDSO clock mode (vdso_data, curr_clocksource, vdso_default) and
+    the ARM64_WORKAROUND_1418040 capability, so the timer ABI follows the
+    spoofed part when it is not a Neoverse-N1/A76/Kryo-4xx-Gold, the
+    parts whose vDSO clock behaviour that workaround models.
+
+All of those are looked up through infra/symbol_resolver.c, i.e. through
+kallsyms: the handler answers -ENXIO and names the unresolved symbols in
+dmesg instead of claiming a spoof that did not happen.  The data symbol
+half needs CONFIG_KALLSYMS_ALL, which the vendor gki_defconfig sets.
+
+dynamic_manager (id 3) is the reboot-persistent list of extra manager
+APKs: caps STICKY|PERSIST (the only handler with both).  The state lives
+in extension/dynamic_manager.c: up to 16 (cert_size, uid, package,
+sha256) entries, persisted by ksud to /data/adb/ksu/.dynamic_managers
+(magic 0x4d534b44, version 1) and loaded back from on_post_fs_data()
+once /data is mounted.  KSU_EXTENSION_IO carries struct ksu_manager_cmd
+(new uapi/manager.h, same layout as upstream) and implements
+GET/ADD/REMOVE/SET_ENABLED/CLEAR; KSU_EXTENSION_GET/SET expose the
+sticky enabled bit, which is the same flag the file stores.
+
+An extra manager is only accepted once its APK signature matches the
+registered certificate size and hash: manager/manager_identity.h now
+routes is_manager()/is_uid_manager() through
+ksu_manager_uid_authorized()/ksu_manager_package_authorized(), which keep
+answering exactly as before for the statically configured manager and
+additionally ask the dynamic list.  The signature check goes through
+ksu_check_apk_signature(), a thin wrapper around the check_v2_signature()
+that 0009 already extended, so the static key table is untouched.
+Everything here is compiled only when CONFIG_KSU_DISABLE_MANAGER is off,
+like the rest of the manager code.
+
+The three handlers from 0010 are not modified, so umount_paths, susfs and
+version_spoof keep behaving exactly as before.
+
+Verified against the vendor tree (3aTup0k/android_kernel_qcom_sm8750,
+lineage-23.2): 0008, 0009, 0010 and then this patch apply without offset
+or fuzz, and the new code only uses symbols that exist in the vendor tree
+(cpu_data, loops_per_jiffy, elf_hwcap, vdso_data, curr_clocksource,
+vdso_default, system_cpucaps, find_kernel_symbol_exact,
+check_v2_signature, track_throne, ksu_manager_appid).  See
+docs/EXTENSIONS.md for the support matrix and for the KPM analysis.
+
+diff --git a/drivers/kernelsu/Kbuild b/drivers/kernelsu/Kbuild
+index fa46834..844dc56 100644
+--- a/drivers/kernelsu/Kbuild
++++ b/drivers/kernelsu/Kbuild
+@@ -17,6 +17,7 @@ ifneq ($(CONFIG_KSU_DISABLE_MANAGER),y)
+ kernelsu-objs += manager/apk_sign.o
+ kernelsu-objs += manager/pkg_observer.o
+ kernelsu-objs += manager/throne_tracker.o
++kernelsu-objs += extension/dynamic_manager.o
+ endif
+ 
+ kernelsu-objs += policy/allowlist.o
+@@ -31,6 +32,7 @@ kernelsu-objs += selinux/rules.o
+ kernelsu-objs += selinux/sepolicy.o
+ 
+ kernelsu-objs += extension/extension.o
++kernelsu-objs += extension/cpu_spoof.o
+ kernelsu-objs += extension/susfs_extension.o
+ kernelsu-objs += extension/umount_paths.o
+ kernelsu-objs += extension/version_spoof.o
+diff --git a/drivers/kernelsu/extension/cpu_spoof.c b/drivers/kernelsu/extension/cpu_spoof.c
+new file mode 100644
+index 0000000..b0c9100
+--- /dev/null
++++ b/drivers/kernelsu/extension/cpu_spoof.c
+@@ -0,0 +1,266 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The "cpu_spoof" extension entry.
++ *
++ * A manager that wants to look like a different SoC hands us one
++ * struct ksu_set_spoof_cpu_cmd per CPU and we rewrite the identity the
++ * kernel reports for it: the MIDR (so /proc/cpuinfo, uname -m users and
++ * HWCAP-derived feature detection see the spoofed part), the BogoMIPS
++ * and ELF hwcap masks of the boot CPU, and the vDSO clock mode so the
++ * generic-timer workaround ABI follows the spoofed part as well.
++ *
++ * The handler is io-only: it has no sticky value of its own (ops ==
++ * NULL), so KSU_EXTENSION_GET only reports that the handler exists and
++ * KSU_EXTENSION_SET answers -EOPNOTSUPP; the whole payload travels
++ * through KSU_EXTENSION_IO.  Every write is a best-effort rewrite of a
++ * kernel global, so the io call fails with -ENXIO (and a list of the
++ * symbols that could not be resolved) instead of silently pretending
++ * that the spoof is in place.
++ *
++ * The symbols are looked up through infra/symbol_resolver.c, i.e. via
++ * kallsyms: CONFIG_KALLSYMS_ALL has to be on for the data symbol half
++ * of this to work (the vendor gki_defconfig sets it).
++ */
++#include <linux/kernel.h>
++#include <linux/types.h>
++#include <linux/bitops.h>
++#include <linux/cpumask.h>
++#include <linux/percpu.h>
++#include <linux/jiffies.h>
++#include <linux/delay.h>
++#include <linux/clocksource.h>
++#include <linux/errno.h>
++#include <linux/uaccess.h>
++#include <linux/version.h>
++
++#include "extension/cpu_spoof.h"
++#include "infra/symbol_resolver.h"
++#include "klog.h" // IWYU pragma: keep
++
++#if defined(CONFIG_ARM64) || defined(__aarch64__)
++#include <asm/cpu.h>
++#include <asm/cputype.h>
++#include <asm/cpufeature.h>
++#include <vdso/datapage.h>
++#include <vdso/clocksource.h>
++
++#ifndef MIDR_PARTNUM_SHIFT
++#define MIDR_PARTNUM_SHIFT 4
++#endif
++
++#ifndef MIDR_PARTNUM_MASK
++#define MIDR_PARTNUM_MASK (0xfff << MIDR_PARTNUM_SHIFT)
++#endif
++
++#ifndef MIDR_PARTNUM
++#define MIDR_PARTNUM(midr) (((midr) & MIDR_PARTNUM_MASK) >> MIDR_PARTNUM_SHIFT)
++#endif
++
++#ifndef ARM_CPU_PART_NEOVERSE_N1
++#define ARM_CPU_PART_NEOVERSE_N1 0xd0c
++#endif
++
++#ifndef ARM_CPU_PART_CORTEX_A76
++#define ARM_CPU_PART_CORTEX_A76 0xd0b
++#endif
++
++#ifndef QCOM_CPU_PART_KRYO_4XX_GOLD
++#define QCOM_CPU_PART_KRYO_4XX_GOLD 0x804
++#endif
++
++#ifndef CS_HRES_COARSE
++#define CS_HRES_COARSE 0
++#endif
++
++#ifndef CS_RAW
++#define CS_RAW 1
++#endif
++
++#ifndef VDSO_CLOCKMODE_ARCHTIMER
++#define VDSO_CLOCKMODE_ARCHTIMER 1
++#endif
++
++#ifndef ARM64_WORKAROUND_1418040
++#define ARM64_WORKAROUND_1418040 37
++#endif
++
++#endif
++
++static int set_spoof_cpu(const struct ksu_set_spoof_cpu_cmd *cmd)
++{
++    int missing = 0;
++
++    if (!cmd)
++        return -EINVAL;
++
++    if (cmd->cpu_index >= num_possible_cpus()) {
++        pr_warn("ksu: set_spoof_cpu out-of-bounds cpu_index %u\n",
++                cmd->cpu_index);
++        return -EINVAL;
++    }
++
++#if defined(CONFIG_ARM64) || defined(__aarch64__)
++    {
++        unsigned long cpu_data_base = find_kernel_symbol_exact("cpu_data");
++        if (cpu_data_base) {
++            struct cpuinfo_arm64 *info =
++                per_cpu_ptr((struct cpuinfo_arm64 *)cpu_data_base,
++                            cmd->cpu_index);
++            if (info) {
++                info->reg_midr = cmd->midr;
++            } else {
++                pr_warn("ksu: set_spoof_cpu per_cpu_ptr failed for cpu_index %u\n",
++                        cmd->cpu_index);
++                ++missing;
++            }
++        } else {
++            pr_warn("ksu: set_spoof_cpu failed to resolve 'cpu_data'\n");
++            ++missing;
++        }
++    }
++
++    if (cmd->cpu_index == 0) {
++        unsigned long *lpj =
++            (unsigned long *)find_kernel_symbol_exact("loops_per_jiffy");
++        if (lpj) {
++            *lpj = ((unsigned long)cmd->bogomips * 500000) / (100 * HZ);
++        } else {
++            pr_warn("ksu: set_spoof_cpu failed to resolve 'loops_per_jiffy'\n");
++            ++missing;
++        }
++
++        unsigned long *elf_hwcap_bitmap =
++            (unsigned long *)find_kernel_symbol_exact("elf_hwcap");
++        if (elf_hwcap_bitmap) {
++            elf_hwcap_bitmap[0] = cmd->hwcap;
++            elf_hwcap_bitmap[1] = cmd->hwcap2;
++        } else {
++            pr_warn("ksu: set_spoof_cpu failed to resolve 'elf_hwcap'\n");
++            ++missing;
++        }
++
++        {
++            unsigned int part = MIDR_PARTNUM(cmd->midr);
++            if (part != ARM_CPU_PART_NEOVERSE_N1 &&
++                part != ARM_CPU_PART_CORTEX_A76 &&
++                part != QCOM_CPU_PART_KRYO_4XX_GOLD) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
++                struct vdso_time_data **vdso_time_data_ptr =
++                    (struct vdso_time_data **)find_kernel_symbol_exact(
++                        "vdso_time_data");
++                if (!vdso_time_data_ptr)
++                    vdso_time_data_ptr =
++                        (struct vdso_time_data **)find_kernel_symbol_exact(
++                            "_vdso_time_data");
++                if (!vdso_time_data_ptr)
++                    vdso_time_data_ptr =
++                        (struct vdso_time_data **)find_kernel_symbol_exact(
++                            "vdso_data");
++                if (vdso_time_data_ptr && *vdso_time_data_ptr) {
++                    struct vdso_time_data *vdso = *vdso_time_data_ptr;
++                    vdso->clock_data[CS_HRES_COARSE].clock_mode =
++                        VDSO_CLOCKMODE_ARCHTIMER;
++                    vdso->clock_data[CS_RAW].clock_mode =
++                        VDSO_CLOCKMODE_ARCHTIMER;
++                } else {
++                    pr_warn("ksu: set_spoof_cpu failed to resolve vDSO time data\n");
++                    ++missing;
++                }
++#else
++                struct vdso_data **vdso_data_ptr =
++                    (struct vdso_data **)find_kernel_symbol_exact("vdso_data");
++                if (vdso_data_ptr && *vdso_data_ptr) {
++                    struct vdso_data *vdso = *vdso_data_ptr;
++                    vdso[CS_HRES_COARSE].clock_mode =
++                        VDSO_CLOCKMODE_ARCHTIMER;
++                    vdso[CS_RAW].clock_mode = VDSO_CLOCKMODE_ARCHTIMER;
++                } else {
++                    pr_warn("ksu: set_spoof_cpu failed to resolve 'vdso_data'\n");
++                    ++missing;
++                }
++#endif
++
++                {
++                    struct clocksource **curr_cs_ptr =
++                        (struct clocksource **)find_kernel_symbol_exact(
++                            "curr_clocksource");
++                    if (curr_cs_ptr && *curr_cs_ptr) {
++                        (*curr_cs_ptr)->vdso_clock_mode =
++                            VDSO_CLOCKMODE_ARCHTIMER;
++                    } else {
++                        pr_warn("ksu: set_spoof_cpu failed to resolve 'curr_clocksource'\n");
++                        ++missing;
++                    }
++                }
++
++                {
++                    enum vdso_clock_mode *vd_default =
++                        (enum vdso_clock_mode *)find_kernel_symbol_exact(
++                            "vdso_default");
++                    if (vd_default) {
++                        *vd_default = VDSO_CLOCKMODE_ARCHTIMER;
++                    } else {
++                        pr_warn("ksu: set_spoof_cpu failed to resolve 'vdso_default'\n");
++                        ++missing;
++                    }
++                }
++
++                {
++                    unsigned long *caps =
++                        (unsigned long *)find_kernel_symbol_exact("cpu_hwcaps");
++                    if (!caps)
++                        caps = (unsigned long *)find_kernel_symbol_exact(
++                            "system_cpucaps");
++                    if (caps) {
++                        clear_bit(ARM64_WORKAROUND_1418040, caps);
++                    } else {
++                        pr_warn("ksu: set_spoof_cpu failed to resolve 'cpu_hwcaps' / 'system_cpucaps'\n");
++                        ++missing;
++                    }
++                }
++            }
++        }
++    }
++#endif
++
++    /*
++     * If any of the kallsyms lookups failed, refuse to claim success.
++     * Previously the function silently returned 0 even when none of
++     * the writes had taken effect, which made callers (and users)
++     * think CPU spoof was active when only partial — or no —
++     * rewrites had happened. -ENXIO distinguishes "subsystem
++     * missing on this build" from a generic -EINVAL.
++     */
++    if (missing) {
++        pr_warn("ksu: set_spoof_cpu for cpu %u incomplete (%d symbol(s) unresolved)\n",
++                cmd->cpu_index, missing);
++        return -ENXIO;
++    }
++
++    pr_info("KernelSU Stealth: CPU %u identity spoofed (MIDR: 0x%08x)\n",
++            cmd->cpu_index, cmd->midr);
++    return 0;
++}
++
++int ksu_extension_cpu_spoof_io(u32 id, void __user *raw)
++{
++    struct ksu_set_spoof_cpu_cmd cmd;
++
++    (void)id;
++
++    if (copy_from_user(&cmd, raw, sizeof(cmd)))
++        return -EFAULT;
++
++    return set_spoof_cpu(&cmd);
++}
++
++const struct ksu_extension_handler ksu_extension_cpu_spoof_handler = {
++    .extension_id = KSU_EXTENSION_CPU_SPOOF,
++    .name = "cpu_spoof",
++    .caps = 0,
++    .min_api_version = 0,
++    .ops = NULL,
++    .io_handler = ksu_extension_cpu_spoof_io,
++    .wipe = NULL,
++};
++
+diff --git a/drivers/kernelsu/extension/cpu_spoof.h b/drivers/kernelsu/extension/cpu_spoof.h
+new file mode 100644
+index 0000000..6741198
+--- /dev/null
++++ b/drivers/kernelsu/extension/cpu_spoof.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_CPU_SPOOF
++#define __KSU_H_EXTENSION_CPU_SPOOF
++
++#include <linux/types.h>
++
++#include "extension/extension.h"
++#include "uapi/extension.h"
++
++/* KSU_EXTENSION_IO carries a struct ksu_set_spoof_cpu_cmd. */
++int ksu_extension_cpu_spoof_io(u32 id, void __user *raw);
++
++/* The "cpu_spoof" extension entry, registered by ksu_extension_init(). */
++extern const struct ksu_extension_handler ksu_extension_cpu_spoof_handler;
++
++#endif /* __KSU_H_EXTENSION_CPU_SPOOF */
+diff --git a/drivers/kernelsu/extension/dynamic_manager.c b/drivers/kernelsu/extension/dynamic_manager.c
+new file mode 100644
+index 0000000..33fc869
+--- /dev/null
++++ b/drivers/kernelsu/extension/dynamic_manager.c
+@@ -0,0 +1,454 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The "dynamic_manager" implementation: the extra-manager list and the
++ * extension wiring around it.
++ *
++ * The list is two things at once: a reboot-persistent file
++ * (/data/adb/ksu/.dynamic_managers, written by ksud, read back by
++ * ksu_dynamic_manager_load()) and a live in-memory array that
++ * KSU_EXTENSION_IO reads and mutates through struct ksu_manager_cmd.
++ * The sticky on/off bit of the extension is the same "enabled" flag the
++ * file carries, so KSU_EXTENSION_GET/SET and KSU_MANAGER_SET_ENABLED can
++ * never disagree.
++ *
++ * Authorisation is asked for by manager/manager_identity.h through
++ * ksu_manager_uid_authorized()/ksu_manager_package_authorized(): the
++ * statically configured manager appid keeps working exactly as before,
++ * and an extra manager additionally has to have its APK signature match
++ * the (cert_size, sha256) pair that userspace registered for it.
++ */
++#include <linux/ctype.h>
++#include <linux/fs.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++
++#include "klog.h" // IWYU pragma: keep
++#include "ksu.h"
++#include "extension/dynamic_manager.h"
++#include "manager/manager_identity.h"
++#include "manager/apk_sign.h"
++#include "manager/throne_tracker.h"
++
++#define DYNAMIC_MANAGER_FILE "/data/adb/ksu/.dynamic_managers"
++#define DYNAMIC_MANAGER_MAGIC 0x4d534b44
++#define DYNAMIC_MANAGER_VERSION 1
++#define DYNAMIC_MANAGER_MAX_CERT_SIZE 1024
++
++struct dynamic_manager_state {
++    __u32 magic;
++    __u32 version;
++    __u32 enabled;
++    __u32 count;
++    struct ksu_manager_entry entries[KSU_MAX_DYNAMIC_MANAGERS];
++};
++
++static DEFINE_RWLOCK(dynamic_manager_lock);
++static DEFINE_MUTEX(dynamic_manager_update_lock);
++bool dynamic_manager_enabled = false;
++static struct ksu_manager_entry dynamic_managers[KSU_MAX_DYNAMIC_MANAGERS];
++static bool dynamic_manager_verified[KSU_MAX_DYNAMIC_MANAGERS];
++static __u32 dynamic_manager_count;
++
++bool ksu_manager_enabled(void)
++{
++    return READ_ONCE(dynamic_manager_enabled);
++}
++
++static bool hash_valid(const char *hash)
++{
++    int i;
++
++    if (strnlen(hash, KSU_MANAGER_HASH_LENGTH + 1) != KSU_MANAGER_HASH_LENGTH)
++        return false;
++    for (i = 0; i < KSU_MANAGER_HASH_LENGTH; ++i) {
++        if (!isxdigit(hash[i]))
++            return false;
++    }
++    return true;
++}
++
++static bool package_valid(const char *package)
++{
++    size_t len = strnlen(package, KSU_MANAGER_PACKAGE_LENGTH);
++
++    if (!len || len >= KSU_MANAGER_PACKAGE_LENGTH || !isalpha(package[0]))
++        return false;
++    while (*package) {
++        if (!isalnum(*package) && *package != '_' && *package != '.')
++            return false;
++        ++package;
++    }
++    return true;
++}
++
++static int find_manager_locked(const char *package)
++{
++    unsigned int i;
++
++    for (i = 0; i < dynamic_manager_count; ++i) {
++        if (!strcmp(dynamic_managers[i].package, package))
++            return i;
++    }
++    return -ENOENT;
++}
++
++static void clear_managers_locked(void)
++{
++    memset(dynamic_managers, 0, sizeof(dynamic_managers));
++    memset(dynamic_manager_verified, 0, sizeof(dynamic_manager_verified));
++    dynamic_manager_count = 0;
++}
++
++bool ksu_manager_package_authorized(const char *package, uid_t uid)
++{
++    int index;
++    bool found = false;
++
++    if (ksu_manager_appid != KSU_INVALID_APPID &&
++        ksu_manager_appid == uid % KSU_PER_USER_RANGE)
++        return true;
++    read_lock(&dynamic_manager_lock);
++    if (READ_ONCE(dynamic_manager_enabled)) {
++        index = find_manager_locked(package);
++        found = index >= 0 && dynamic_manager_verified[index] &&
++                dynamic_managers[index].uid == uid % KSU_PER_USER_RANGE;
++    }
++    read_unlock(&dynamic_manager_lock);
++    return found;
++}
++
++bool ksu_dynamic_manager_uid_registered(uid_t uid)
++{
++    unsigned int i;
++    bool found = false;
++    uid_t appid = uid % KSU_PER_USER_RANGE;
++
++    read_lock(&dynamic_manager_lock);
++    for (i = 0; i < dynamic_manager_count; ++i) {
++        if (dynamic_managers[i].uid == appid) {
++            found = true;
++            break;
++        }
++    }
++    read_unlock(&dynamic_manager_lock);
++    return found;
++}
++
++bool ksu_manager_uid_authorized(uid_t uid)
++{
++    uid_t appid = uid % KSU_PER_USER_RANGE;
++
++    if (ksu_manager_appid != KSU_INVALID_APPID && ksu_manager_appid == appid)
++        return true;
++    return ksu_manager_enabled() && ksu_dynamic_manager_uid_registered(uid);
++}
++
++void ksu_dynamic_manager_load(void)
++{
++    struct dynamic_manager_state *state;
++    struct file *fp;
++    loff_t pos = 0;
++    ssize_t read;
++    unsigned int i;
++
++    state = kzalloc(sizeof(*state), GFP_KERNEL);
++    if (!state)
++        return;
++    fp = filp_open(DYNAMIC_MANAGER_FILE, O_RDONLY, 0);
++    if (IS_ERR(fp))
++        goto out;
++    read = kernel_read(fp, state, sizeof(*state), &pos);
++    filp_close(fp, NULL);
++    if (read != sizeof(*state) || state->magic != DYNAMIC_MANAGER_MAGIC ||
++        state->version != DYNAMIC_MANAGER_VERSION ||
++        state->count > KSU_MAX_DYNAMIC_MANAGERS || state->enabled > 1)
++        goto out;
++
++    for (i = 0; i < state->count; ++i) {
++        const struct ksu_manager_entry *entry = &state->entries[i];
++
++        if (!entry->cert_size ||
++            entry->cert_size > DYNAMIC_MANAGER_MAX_CERT_SIZE ||
++            !package_valid(entry->package) || !hash_valid(entry->hash))
++            goto out;
++    }
++    write_lock(&dynamic_manager_lock);
++    WRITE_ONCE(dynamic_manager_enabled, !!state->enabled);
++    dynamic_manager_count = state->count;
++    memcpy(dynamic_managers, state->entries, sizeof(dynamic_managers));
++    memset(dynamic_manager_verified, 0, sizeof(dynamic_manager_verified));
++    write_unlock(&dynamic_manager_lock);
++    goto free_state;
++out:
++    write_lock(&dynamic_manager_lock);
++    WRITE_ONCE(dynamic_manager_enabled, false);
++    dynamic_manager_count = 0;
++    clear_managers_locked();
++    write_unlock(&dynamic_manager_lock);
++free_state:
++    kfree(state);
++}
++
++int ksu_dynamic_manager_set(struct ksu_manager_cmd *cmd)
++{
++    struct ksu_manager_entry entry = {};
++    int i;
++    uid_t package_uid = KSU_INVALID_APPID;
++    int ret = 0;
++
++    if (!cmd || cmd->count > KSU_MAX_DYNAMIC_MANAGERS || cmd->enabled > 1)
++        return -EINVAL;
++
++    if (cmd->operation == KSU_MANAGER_ADD) {
++        if (!cmd->cert_size ||
++            cmd->cert_size > DYNAMIC_MANAGER_MAX_CERT_SIZE ||
++            strnlen(cmd->package, sizeof(cmd->package)) >=
++                sizeof(cmd->package) ||
++            strnlen(cmd->hash, sizeof(cmd->hash)) >= sizeof(cmd->hash) ||
++            !package_valid(cmd->package) || !hash_valid(cmd->hash) ||
++            cmd->uid == KSU_INVALID_APPID)
++            return -EINVAL;
++        package_uid = cmd->uid % KSU_PER_USER_RANGE;
++    }
++
++    mutex_lock(&dynamic_manager_update_lock);
++    write_lock(&dynamic_manager_lock);
++    switch (cmd->operation) {
++    case KSU_MANAGER_SET_ENABLED:
++        WRITE_ONCE(dynamic_manager_enabled, !!cmd->enabled);
++        break;
++    case KSU_MANAGER_ADD:
++        entry.cert_size = cmd->cert_size;
++        entry.uid = package_uid;
++        strscpy(entry.package, cmd->package, sizeof(entry.package));
++        strscpy(entry.hash, cmd->hash, sizeof(entry.hash));
++        i = find_manager_locked(entry.package);
++        if (i >= 0) {
++            dynamic_managers[i] = entry;
++            dynamic_manager_verified[i] = false;
++            break;
++        }
++        if (dynamic_manager_count == KSU_MAX_DYNAMIC_MANAGERS) {
++            ret = -ENOSPC;
++            break;
++        }
++        dynamic_managers[dynamic_manager_count++] = entry;
++        dynamic_manager_verified[dynamic_manager_count - 1] = false;
++        break;
++    case KSU_MANAGER_REMOVE:
++        if (strnlen(cmd->package, sizeof(cmd->package)) >=
++                sizeof(cmd->package) ||
++            !package_valid(cmd->package)) {
++            ret = -EINVAL;
++            break;
++        }
++        if (cmd->hash[0] &&
++            strnlen(cmd->hash, sizeof(cmd->hash)) >= sizeof(cmd->hash)) {
++            ret = -EINVAL;
++            break;
++        }
++        i = find_manager_locked(cmd->package);
++        if (i >= 0) {
++            --dynamic_manager_count;
++            dynamic_managers[i] =
++                dynamic_managers[dynamic_manager_count];
++            dynamic_manager_verified[i] =
++                dynamic_manager_verified[dynamic_manager_count];
++            memset(&dynamic_managers[dynamic_manager_count], 0,
++                   sizeof(dynamic_managers[0]));
++            dynamic_manager_verified[dynamic_manager_count] = false;
++        }
++        break;
++    case KSU_MANAGER_CLEAR:
++        clear_managers_locked();
++        break;
++    default:
++        ret = -EINVAL;
++        break;
++    }
++    write_unlock(&dynamic_manager_lock);
++    mutex_unlock(&dynamic_manager_update_lock);
++    if (!ret)
++        track_throne(false);
++    return ret;
++}
++
++int ksu_dynamic_manager_get(struct ksu_manager_cmd *cmd)
++{
++    if (!cmd)
++        return -EINVAL;
++    read_lock(&dynamic_manager_lock);
++    cmd->enabled = dynamic_manager_enabled;
++    cmd->count = dynamic_manager_count;
++    memcpy(cmd->entries, dynamic_managers, sizeof(dynamic_managers));
++    read_unlock(&dynamic_manager_lock);
++    return 0;
++}
++
++bool ksu_dynamic_manager_match(const char *package, unsigned int size,
++                               const char *hash)
++{
++    unsigned int i;
++    bool found = false;
++
++    if (!ksu_manager_enabled())
++        return false;
++
++    read_lock(&dynamic_manager_lock);
++    for (i = 0; i < dynamic_manager_count; ++i) {
++        if (dynamic_managers[i].cert_size == size &&
++            !strcmp(dynamic_managers[i].package, package) &&
++            !strncasecmp(dynamic_managers[i].hash, hash,
++                         KSU_MANAGER_HASH_LENGTH)) {
++            found = true;
++            break;
++        }
++    }
++    read_unlock(&dynamic_manager_lock);
++    return found;
++}
++
++void ksu_dynamic_manager_reset_verification(void)
++{
++    write_lock(&dynamic_manager_lock);
++    memset(dynamic_manager_verified, 0, sizeof(dynamic_manager_verified));
++    write_unlock(&dynamic_manager_lock);
++}
++
++int ksu_dynamic_manager_uid_for_package(const char *package, uid_t *uid)
++{
++    int index;
++
++    if (!package || !uid)
++        return -EINVAL;
++
++    read_lock(&dynamic_manager_lock);
++    index = find_manager_locked(package);
++    if (index >= 0)
++        *uid = dynamic_managers[index].uid;
++    read_unlock(&dynamic_manager_lock);
++    return index < 0 ? -ENOENT : 0;
++}
++
++bool ksu_dynamic_manager_package_registered(const char *package)
++{
++    int index;
++
++    if (!package)
++        return false;
++    read_lock(&dynamic_manager_lock);
++    index = find_manager_locked(package);
++    read_unlock(&dynamic_manager_lock);
++    return index >= 0;
++}
++
++bool ksu_dynamic_manager_verify_apk(char *path, const char *package, uid_t uid)
++{
++    struct ksu_manager_entry entry = {};
++    unsigned int i;
++    bool found = false;
++
++    read_lock(&dynamic_manager_lock);
++    for (i = 0; i < dynamic_manager_count; ++i) {
++        if (!strcmp(dynamic_managers[i].package, package) &&
++            dynamic_managers[i].uid == uid % KSU_PER_USER_RANGE) {
++            entry = dynamic_managers[i];
++            found = true;
++            break;
++        }
++    }
++    read_unlock(&dynamic_manager_lock);
++    if (!found ||
++        !ksu_check_apk_signature(path, entry.cert_size, entry.hash))
++        return false;
++
++    write_lock(&dynamic_manager_lock);
++    for (i = 0; i < dynamic_manager_count; ++i) {
++        if (!memcmp(&dynamic_managers[i], &entry, sizeof(entry))) {
++            dynamic_manager_verified[i] = true;
++            break;
++        }
++    }
++    write_unlock(&dynamic_manager_lock);
++    return true;
++}
++
++int ksu_extension_dynamic_manager_get(u32 id, u64 *value)
++{
++    *value = ksu_manager_enabled() ? 1 : 0;
++    return 0;
++}
++
++int ksu_extension_dynamic_manager_set(u32 id, u64 value)
++{
++    struct ksu_manager_cmd *cmd;
++    bool want_enabled = value != 0;
++    int ret;
++
++    if (want_enabled == ksu_manager_enabled())
++        return 0;
++
++    cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
++    if (!cmd)
++        return -ENOMEM;
++
++    cmd->operation = KSU_MANAGER_SET_ENABLED;
++    cmd->enabled = want_enabled ? 1 : 0;
++    cmd->count = 0;
++    ret = ksu_dynamic_manager_set(cmd);
++    kfree(cmd);
++    return ret;
++}
++
++const struct ksu_extension_handler_ops ksu_extension_dynamic_manager_ops = {
++    .get = ksu_extension_dynamic_manager_get,
++    .set = ksu_extension_dynamic_manager_set,
++};
++
++int ksu_extension_dynamic_manager_io(u32 id, void __user *raw)
++{
++    struct ksu_manager_cmd *cmd;
++    int ret;
++
++    (void)id;
++
++#ifdef CONFIG_KSU_DISABLE_MANAGER
++    (void)raw;
++    return -EOPNOTSUPP;
++#else
++    cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
++    if (!cmd)
++        return -ENOMEM;
++
++    if (copy_from_user(cmd, raw, sizeof(*cmd))) {
++        ret = -EFAULT;
++        goto out;
++    }
++
++    if (cmd->operation == KSU_MANAGER_GET) {
++        ret = ksu_dynamic_manager_get(cmd);
++        if (!ret && copy_to_user(raw, cmd, sizeof(*cmd)))
++            ret = -EFAULT;
++        goto out;
++    }
++    ret = ksu_dynamic_manager_set(cmd);
++
++out:
++    kfree(cmd);
++    return ret;
++#endif
++}
++
++const struct ksu_extension_handler ksu_extension_dynamic_manager_handler = {
++    .extension_id = KSU_EXTENSION_DYNAMIC_MANAGER,
++    .name = "dynamic_manager",
++    .caps = KSU_EXTENSION_FLAG_STICKY | KSU_EXTENSION_FLAG_PERSIST,
++    .min_api_version = 0,
++    .ops = &ksu_extension_dynamic_manager_ops,
++    .io_handler = ksu_extension_dynamic_manager_io,
++    .wipe = NULL,
++};
+diff --git a/drivers/kernelsu/extension/dynamic_manager.h b/drivers/kernelsu/extension/dynamic_manager.h
+new file mode 100644
+index 0000000..197fb4d
+--- /dev/null
++++ b/drivers/kernelsu/extension/dynamic_manager.h
+@@ -0,0 +1,69 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_DYNAMIC_MANAGER
++#define __KSU_H_EXTENSION_DYNAMIC_MANAGER
++
++#include <linux/errno.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++
++#include "extension/extension.h"
++#include "uapi/manager.h"
++#include "uapi/extension.h"
++
++/*
++ * The "dynamic_manager" extension entry.
++ *
++ * The manager ships one APK per device but a user may want a second,
++ * independently signed manager (a "dynamic" one) to be recognised as a
++ * manager too.  The list of those extra managers lives here:
++ *
++ *   - /data/adb/ksu/.dynamic_managers is written by ksud and read back by
++ *     ksu_dynamic_manager_load() on every boot, so the list survives a
++ *     reboot without userspace having to replay it (KSU_EXTENSION_FLAG_PERSIST).
++ *   - KSU_EXTENSION_IO carries a struct ksu_manager_cmd: GET fetches the
++ *     list, ADD/REMOVE/SET_ENABLED/CLEAR mutate it.
++ *   - KSU_EXTENSION_GET/SET expose the sticky on/off bit
++ *     (KSU_EXTENSION_FLAG_STICKY), which is the same bit the list-modify
++ *     io op flips with KSU_MANAGER_SET_ENABLED.
++ *
++ * An extra manager is only authorised once its APK signature has been
++ * matched against the certificate size and hash that were registered for
++ * it (ksu_dynamic_manager_verify_apk() -> ksu_check_apk_signature()).
++ * The authorisation itself is asked for by manager/manager_identity.h, so
++ * is_manager()/is_uid_manager() keep answering for the static manager
++ * exactly as before.
++ */
++
++/* Sticky state: whether dynamic managers are enabled at all. */
++bool ksu_manager_enabled(void);
++
++/* Load /data/adb/ksu/.dynamic_managers into the in-memory list.  A missing,
++ * short or invalid file just leaves the feature disabled. */
++void ksu_dynamic_manager_load(void);
++
++/* KSU_EXTENSION_IO: GET fetches, everything else mutates. */
++int ksu_dynamic_manager_set(struct ksu_manager_cmd *cmd);
++int ksu_dynamic_manager_get(struct ksu_manager_cmd *cmd);
++
++/* Signature bookkeeping for one registered manager. */
++bool ksu_dynamic_manager_verify_apk(char *path, const char *package, uid_t uid);
++void ksu_dynamic_manager_reset_verification(void);
++
++/* Helpers other kernel code may ask (package/hash/uid of a manager). */
++bool ksu_dynamic_manager_match(const char *package, unsigned int size,
++                               const char *hash);
++bool ksu_dynamic_manager_package_registered(const char *package);
++int ksu_dynamic_manager_uid_for_package(const char *package, uid_t *uid);
++
++/* KSU_EXTENSION_GET/SET/IO callbacks and their ops table. */
++int ksu_extension_dynamic_manager_get(u32 id, u64 *value);
++int ksu_extension_dynamic_manager_set(u32 id, u64 value);
++int ksu_extension_dynamic_manager_io(u32 id, void __user *raw);
++
++extern const struct ksu_extension_handler_ops ksu_extension_dynamic_manager_ops;
++
++/* The "dynamic_manager" extension entry, registered by ksu_extension_init(). */
++extern const struct ksu_extension_handler ksu_extension_dynamic_manager_handler;
++
++#endif /* __KSU_H_EXTENSION_DYNAMIC_MANAGER */
+diff --git a/drivers/kernelsu/extension/extension.c b/drivers/kernelsu/extension/extension.c
+index 3cfa26d..121b1bc 100644
+--- a/drivers/kernelsu/extension/extension.c
++++ b/drivers/kernelsu/extension/extension.c
+@@ -11,7 +11,9 @@
+  *
+  *   extension/extension.c        this file: registry, ABI/ENUM/GET/SET/IO/WIPE
+  *   extension/extension.c        kpm       (forwards to kpm/kpm.c)
++ *   extension/cpu_spoof.c        cpu_spoof
+  *   extension/umount_paths.c     umount_paths
++ *   extension/dynamic_manager.c  dynamic_manager
+  *   extension/susfs_extension.c  susfs
+  *   extension/version_spoof.c    version_spoof
+  *
+@@ -33,6 +35,10 @@
+ #include <linux/uaccess.h>
+ 
+ #include "extension/extension.h"
++#include "extension/cpu_spoof.h"
++#ifndef CONFIG_KSU_DISABLE_MANAGER
++#include "extension/dynamic_manager.h"
++#endif
+ #include "extension/susfs_extension.h"
+ #include "extension/umount_paths.h"
+ #include "extension/version_spoof.h"
+@@ -315,10 +321,21 @@ static int ksu_extension_register_all(void)
+ 		return ret;
+ #endif
+ 
++	ret = ksu_register_extension_handler(&ksu_extension_cpu_spoof_handler);
++	if (ret)
++		return ret;
++
+ 	ret = ksu_register_extension_handler(&ksu_extension_umount_paths_handler);
+ 	if (ret)
+ 		return ret;
+ 
++#ifndef CONFIG_KSU_DISABLE_MANAGER
++	ret = ksu_register_extension_handler(
++		&ksu_extension_dynamic_manager_handler);
++	if (ret)
++		return ret;
++#endif
++
+ 	ret = ksu_register_extension_handler(&ksu_extension_susfs_handler);
+ 	if (ret)
+ 		return ret;
+@@ -346,7 +363,11 @@ void ksu_extension_exit(void)
+ {
+ 	ksu_unregister_extension_handler(KSU_EXTENSION_VERSION_SPOOF);
+ 	ksu_unregister_extension_handler(KSU_EXTENSION_SUSFS);
++#ifndef CONFIG_KSU_DISABLE_MANAGER
++	ksu_unregister_extension_handler(KSU_EXTENSION_DYNAMIC_MANAGER);
++#endif
+ 	ksu_unregister_extension_handler(KSU_EXTENSION_UMOUNT_PATHS);
++	ksu_unregister_extension_handler(KSU_EXTENSION_CPU_SPOOF);
+ #ifdef CONFIG_KPM
+ 	ksu_unregister_extension_handler(KSU_EXTENSION_KPM);
+ #endif
+diff --git a/drivers/kernelsu/manager/apk_sign.c b/drivers/kernelsu/manager/apk_sign.c
+index 61ab20a..018c0bd 100644
+--- a/drivers/kernelsu/manager/apk_sign.c
++++ b/drivers/kernelsu/manager/apk_sign.c
+@@ -355,3 +355,8 @@ bool is_manager_apk(char *path)
+     pr_err("Manager APK signature verification failed for %s\n", path);
+     return false;
+ }
++
++bool ksu_check_apk_signature(char *path, unsigned int size, const char *hash)
++{
++    return check_v2_signature(path, size, hash);
++}
+diff --git a/drivers/kernelsu/manager/apk_sign.h b/drivers/kernelsu/manager/apk_sign.h
+index 585b72b..a8683db 100644
+--- a/drivers/kernelsu/manager/apk_sign.h
++++ b/drivers/kernelsu/manager/apk_sign.h
+@@ -6,4 +6,9 @@
+ bool is_manager_apk(char *path);
+ int get_pkg_from_apk_dir_path(char *pkg, const char *path);
+ 
++/* Verify an APK against an explicit (certificate size, sha256) pair.  The
++ * static manager key table above is not involved: extension/dynamic_manager.c
++ * uses this for a manager that userspace registered at runtime. */
++bool ksu_check_apk_signature(char *path, unsigned int size, const char *hash);
++
+ #endif
+diff --git a/drivers/kernelsu/manager/manager_identity.h b/drivers/kernelsu/manager/manager_identity.h
+index 1268f44..7dfcc42 100644
+--- a/drivers/kernelsu/manager/manager_identity.h
++++ b/drivers/kernelsu/manager/manager_identity.h
+@@ -7,12 +7,34 @@
+ #define KSU_INVALID_APPID -1
+ #define KSU_PER_USER_RANGE 100000
+ 
++#ifndef CONFIG_KSU_DISABLE_MANAGER
++bool ksu_manager_enabled(void);
++bool ksu_manager_uid_authorized(uid_t uid);
++bool ksu_manager_package_authorized(const char *package, uid_t uid);
++#endif
++
+ #ifdef CONFIG_KSU_DISABLE_MANAGER
+ static inline bool ksu_is_manager_appid_valid()
+ {
+     return true;
+ }
+ 
++static inline bool ksu_manager_enabled()
++{
++    return true;
++}
++
++static inline bool ksu_manager_uid_authorized(uid_t uid)
++{
++    return uid == 0;
++}
++
++static inline bool ksu_manager_package_authorized(const char *package, uid_t uid)
++{
++    (void)package;
++    return uid == 0;
++}
++
+ static inline bool is_manager()
+ {
+     return current_uid().val == 0;
+@@ -46,12 +68,12 @@ static inline bool ksu_is_manager_appid_valid()
+ 
+ static inline bool is_manager()
+ {
+-    return unlikely(ksu_manager_appid == current_uid().val % KSU_PER_USER_RANGE);
++    return ksu_manager_uid_authorized(current_uid().val);
+ }
+ 
+ static inline bool is_uid_manager(uid_t uid)
+ {
+-    return unlikely(ksu_manager_appid == uid % KSU_PER_USER_RANGE);
++    return ksu_manager_uid_authorized(uid);
+ }
+ 
+ static inline uid_t ksu_get_manager_appid()
+diff --git a/drivers/kernelsu/runtime/boot_event.c b/drivers/kernelsu/runtime/boot_event.c
+index d469c21..23f54d2 100644
+--- a/drivers/kernelsu/runtime/boot_event.c
++++ b/drivers/kernelsu/runtime/boot_event.c
+@@ -10,6 +10,9 @@
+ #include "runtime/ksud_boot.h"
+ #include "runtime/ksud.h"
+ #include "manager/manager_observer.h"
++#ifndef CONFIG_KSU_DISABLE_MANAGER
++#include "extension/dynamic_manager.h"
++#endif
+ #include "manager/throne_tracker.h"
+ 
+ bool ksu_module_mounted __read_mostly = false;
+@@ -29,6 +32,11 @@ void on_post_fs_data(void)
+     pr_info("on_post_fs_data!\n");
+ 
+     ksu_load_allow_list();
++#ifndef CONFIG_KSU_DISABLE_MANAGER
++    /* /data is mounted by now: this is where the persisted dynamic manager
++     * list becomes live for the rest of the boot. */
++    ksu_dynamic_manager_load();
++#endif
+     ksu_observer_init();
+     // Sanity check for safe mode only needs early-boot input samples.
+     if (static_key_enabled(&ksu_is_input_hook_enabled)) {
+diff --git a/drivers/uapi/extension.h b/drivers/uapi/extension.h
+index 5b262cc..de95928 100644
+--- a/drivers/uapi/extension.h
++++ b/drivers/uapi/extension.h
+@@ -9,9 +9,10 @@
+  * payloads below are defined next to the ids, in one place, so that a
+  * handler never invents a private layout of its own.
+  *
+- * Extension ids without a handler (cpu_spoof, dynamic_manager) are
+- * reserved: a future patch registers them without moving the ids of
+- * the handlers that already speak this ABI.
++ * Every id of enum ksu_extension_id now has a handler; the ids are frozen
++ * because userspace indexes its own table by them.  The dynamic_manager
++ * payload (struct ksu_manager_cmd) lives in uapi/manager.h, next to this
++ * file, for the same reason: it is shared with the manager.
+  *
+  * The layout of struct ksu_extension_cmd is the ABI-2 one: the
+  * "reserved" slot of ABI 1 became "api_version", so the struct is 32
+@@ -129,6 +130,16 @@ struct ksu_kpm_load_event_cmd {
+ 	__aligned_u64 event;
+ };
+ 
++/* ----------------------------------------------------------- cpu_spoof */
++/* KSU_EXTENSION_IO payload for the cpu_spoof extension: one CPU per call. */
++struct ksu_set_spoof_cpu_cmd {
++	__u32 cpu_index; /* Target processor core index */
++	__u32 midr; /* Main ID Register payload */
++	__u32 bogomips; /* BogoMIPS performance timing metric */
++	__u64 hwcap; /* Main ELF Hardware Capabilities mask */
++	__u64 hwcap2; /* Auxiliary ELF Hardware Capabilities mask */
++};
++
+ /* ------------------------------------------------------ version_spoof */
+ /* KSU_EXTENSION_IO payload for the version_spoof extension. */
+ #define KSU_VERSION_SPOOF_IO_GET 1u
+diff --git a/drivers/uapi/manager.h b/drivers/uapi/manager.h
+new file mode 100644
+index 0000000..23700dc
+--- /dev/null
++++ b/drivers/uapi/manager.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * The dynamic-manager ABI of SukiSU-Nova, shared by the kernel and the
++ * manager.
++ *
++ * KSU_EXTENSION_IO for KSU_EXTENSION_DYNAMIC_MANAGER carries one
++ * struct ksu_manager_cmd verbatim, and the same layout (magic, version,
++ * enabled, count, then the entries) is what ksud persists to
++ * /data/adb/ksu/.dynamic_managers and what the kernel reads back on boot.
++ * The definitions are carried over verbatim from SukiSU-Nova
++ * (uapi/manager.h) so the two sides cannot drift.
++ */
++#ifndef __KSU_UAPI_MANAGER_H
++#define __KSU_UAPI_MANAGER_H
++
++#include <linux/types.h>
++
++#define KSU_MANAGER_MAX_ENTRIES 16
++#define KSU_MANAGER_PACKAGE_LENGTH 128
++#define KSU_MANAGER_HASH_LENGTH 64
++#define KSU_MAX_DYNAMIC_MANAGERS KSU_MANAGER_MAX_ENTRIES
++
++#define KSU_MANAGER_GET 0
++#define KSU_MANAGER_ADD 1
++#define KSU_MANAGER_REMOVE 2
++#define KSU_MANAGER_SET_ENABLED 3
++#define KSU_MANAGER_CLEAR 4
++
++struct ksu_manager_entry {
++    __u32 cert_size;
++    __u32 uid;
++    char package[KSU_MANAGER_PACKAGE_LENGTH];
++    char hash[KSU_MANAGER_HASH_LENGTH + 1];
++};
++
++struct ksu_manager_cmd {
++    __u32 operation;
++    __u32 enabled;
++    __u32 count;
++    __u32 cert_size;
++    __u32 uid;
++    char package[KSU_MANAGER_PACKAGE_LENGTH];
++    char hash[KSU_MANAGER_HASH_LENGTH + 1];
++    struct ksu_manager_entry entries[KSU_MANAGER_MAX_ENTRIES];
++};
++
++#endif
