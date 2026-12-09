@@ -29,6 +29,10 @@ WSF_PATH="/proc/sys/vm/watermark_scale_factor"
 SWP_PATH="/proc/sys/vm/swappiness"
 WSF_SINK="/dev/wsf_sink"
 SWP_SINK="/dev/swappiness_sink"
+# Values "unlock" and "zram-reset" restore. 100 is the Android default for
+# swappiness; 3 is the default zstd level of the module.
+SWAPPINESS_DEFAULT=100
+ZSTD_DEFAULT_LEVEL=3
 
 # Kernel side lock (upstreamed later).  The interface is:
 #   /sys/kernel/wsf_lock/control   write "lock <knob> <value>" | "unlock <knob>" | "unlock all"
@@ -899,10 +903,11 @@ unlock_lock() {
 
 	if klock_available; then
 		klock_write unlock all || true
-		# The kernel side lock only stops intercepting writes, the value
-		# itself stays where it was: put it back on our own.
+		# The kernel side lock only stops intercepting writes, the values
+		# themselves stay where they were: put them back on our own.
 		printf '%s\n' "$_restore" >"$WSF_PATH" 2>/dev/null || true
-		log "unlock: kernel side lock released"
+		printf '%s\n' "$SWAPPINESS_DEFAULT" >"$SWP_PATH" 2>/dev/null || true
+		log "unlock: kernel side lock released, wsf=$_restore swappiness=$SWAPPINESS_DEFAULT"
 		return 0
 	fi
 
@@ -912,8 +917,11 @@ unlock_lock() {
 
 	umount_all_g "$SWP_PATH"
 	rm -f "$SWP_SINK" 2>/dev/null || true
+	# "取消固定" means "hand the knob back to the system", so swappiness goes
+	# back to its default instead of staying at the value we raised it to.
+	printf '%s\n' "$SWAPPINESS_DEFAULT" >"$SWP_PATH" 2>/dev/null || true
 
-	log "unlock: bind mount lock removed"
+	log "unlock: bind mount lock removed, wsf=$_restore swappiness=$SWAPPINESS_DEFAULT"
 	return 0
 }
 
@@ -955,11 +963,26 @@ cmd_apply() {
 cmd_zram_reset() {
 	load_cfg
 	stop_daemon
+	_disk=$(zram_read_disksize)
+	is_uint "$_disk" || _disk=0
+	# Put the live device back to the kernel defaults as well: no explicit
+	# primary compressor (the kernel then uses its built-in default) and no
+	# secondary compressor.  This uses the same rebuild path as a compressor
+	# switch, so it drops the current swap content - which is the only way the
+	# kernel accepts a compressor change on an initialised device.
+	if [ "$_disk" != "0" ]; then
+		zram_rebuild "" "" 1 || fail "$LAST_ERROR"
+	fi
+	# The zstd level belongs to the compressor setup as well: leaving it at
+	# the value the user picked made "cleared" look half-done in the UI.
+	if zstd_present; then
+		printf '%s\n' "$ZSTD_DEFAULT_LEVEL" >"$ZSTD_PARAM" 2>/dev/null || true
+	fi
 	ZRAM_ALGO_SEL=""
 	ZRAM_ALGO2_SEL=""
 	ZSTD_LEVEL=""
 	save_cfg
-	log "zram-reset ok: cleared the saved compressors and the zstd level"
+	log "zram-reset ok: device back on the kernel default compressor, secondary compressor and saved settings cleared"
 	cmd_status
 }
 
@@ -976,10 +999,11 @@ cmd_unlock() {
 	# its keys and the cold-page daemon are deliberately left alone: only an
 	# explicit "zram-reset" clears those.
 	WSF=$_restore
+	SWAPPINESS=$SWAPPINESS_DEFAULT
 	SWAPPINESS_LOCK=0
 	ENABLED=0
 	save_cfg
-	log "unlock ok: restored wsf=$_restore, released the WSF/swappiness lock"
+	log "unlock ok: restored wsf=$_restore and swappiness=$SWAPPINESS_DEFAULT, released the WSF/swappiness lock"
 
 	cmd_status
 }
