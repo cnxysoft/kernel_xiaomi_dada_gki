@@ -192,7 +192,7 @@ WORK=/home/runner/gki-work bash scripts/65_build_kp_lkm.sh
 | **M1** | 构建级：CI 编出 `kernelpatch.ko` 并静态验收 | vermagic == `$KOUT/include/config/kernel.release`（含 `aarch64`）；`nm` 有 `hook_wrap`/`hook_install`/`kp_kpm_load_sc`/`kp_bypass_kcfi`/`kernelpatch_init`/`kp_resolve_symbol`/`kp_patch_text`；无 `.altinstructions`；`modinfo` 描述是 `KernelPatch LKM`；无未解析符号（modpost 通过） | 本分支 |
 | **M2** | 让 SukiSU KPM 前端真的能调 KP | `patches/vendor/0008-*` 的 `sukisu_kpm_bridge` 改走 KP 的 inline hook（而不是现在的 `find_kernel_symbol_exact("__arm64_sys_truncate")` 探测）；`hook_wrap1` 是 `kernel/include/hook.h` 里的 `static inline`，M2 的 shim 必须用真实链式 hook API | 已完成（`patches/kernelpatch-lkm/sukisu_shim.*`，已合 main `17e4dad`） |
 | **M3** | 真机加载 | 设备上 `insmod kernelpatch.ko` 成功，`dmesg` 出现 `kernelpatch-lkm: KernelPatch LKM ready`；`/proc/kallsyms` 里有 `hook_wrap`；`lsmod` 可见；卸载干净（`rmmod` 后无残留 hook） | 已完成（2026-12-09 main 内核实测，见 §11） |
-| **M4** | KPM 端到端 | SukiSU 管理器安装并加载一个 `.kpm`（如 `kpm` 的 hello 包），KPM 的 `kpatch` 回调被调用；`ioctl` 返回成功而非 `-EOPNOTSUPP` | 未开始 |
+| **M4** | KPM 端到端 | SukiSU 管理器安装并加载一个 `.kpm`（如 `kpm` 的 hello 包），KPM 的 `kpatch` 回调被调用；`ioctl` 返回成功而非 `-EOPNOTSUPP` | 进行中：首次真实 `.kpm`（4008 B）装载时内核冻住约 30 s 后看门狗重启、无日志，已加 stage panic 调试补丁定位（§12） |
 
 ## 7. 风险清单
 
@@ -385,3 +385,115 @@ shim、还原 ini hook 链，然后返回，不会去动别人的表项，所以
 要用时把与本内核配套的 `kernelpatch.ko` 放到
 `/data/adb/modules/<任意模块>/system/etc/kernelpatch.ko`，用模块的 `service.sh`
 在开机后 `insmod`（vermagic 不匹配会直接失败，所以必须跟内核同一次构建的 ko）。
+
+
+## 12. M4 调试：stage panic（`0002-stage-panic.patch`）
+
+**为什么有这一节**：M4 第一次在真机上装一个真实 `.kpm`（`kpm_hello.kpm`，4008 B，
+ABI v2）时，`ksud kpm load` 之后内核**冻住约 30 s，看门狗重启**，什么都没有留下。
+这台 dada 是 `console=ttynull`，pstore/ramoops 为空，重启后 ring buffer 也丢了，
+所以「卡在哪一段」完全没有证据。但 cmdline 里有
+`printk.always_kmsg_dump=1` + `mtdoops`/`block2mtd`，`/dev/block/by-name/oops`
+（`sda24`）里能读到历史 oops 记录 —— 也就是说：**只要真的 panic，dump 就一定会落盘**。
+这个补丁就是把「不可见的挂起」变成「带阶段号的 panic」。
+
+**补丁内容**（`patches/kernelpatch/0002-stage-panic.patch`，只改
+`lkm/kpm/module.c`，+38 行，不碰 `lkm/Kbuild`，所以和
+`patches/kernelpatch/0001-vendor-symbol-compat.patch` 不冲突、也不依赖它）：
+
+- 模块参数（默认 0 = 关闭，**生产用法就是默认值**）：
+
+  ```c
+  static int kp_abort_stage;
+  module_param_named(kp_abort_stage, kp_abort_stage, int, 0644);
+  MODULE_PARM_DESC(kp_abort_stage, "panic() at KPM load stage N (...); 0 = disabled");
+  ```
+
+- 统一打点函数：`kp_abort_stage == N` 且 `N > 0` 时 `panic()`，否则只打一行
+  `pr_info`：
+
+  ```c
+  static void kp_stage_mark(int n, const char *what)
+  {
+          if (n > 0 && READ_ONCE(kp_abort_stage) == n)
+                  panic("KPLKM_STAGE_%d_%s", n, what);
+          pr_info(KPLKM_TAG ": stage %d %s ok\n", n, what);
+  }
+  ```
+
+  0 号阶段是「刚进 loader」，永远不做 panic 点，否则 `kp_abort_stage=0` 这个
+  「关闭」值就没法表示关闭了。
+
+**阶段表**（`kp_load_module()` 里的 9 个插桩点；`kp_stage_mark(` 一共 10 处 =
+1 个定义 + 9 个调用，构建脚本按这个数断言）：
+
+| N | 插桩位置 | panic 消息 | 卡住时的含义（最后一条 `stage N ... ok` 之后没动静，说明问题在 N→N+1 之间） |
+|---|---|---|---|
+| 0 | `kp_load_module()` 入口 | —（永不 panic） | 只用来在 dmesg 里确认 loader 真的被调到（shim/supercall 到 loader 的链路是通的） |
+| 1 | `elf_header_check()` 通过 | `KPLKM_STAGE_1_elf_header_check` | 0→1 = ELF 头校验（`kp_module_alloc`/`execmem` 缺失是干净返回 `-ENOSYS`，不会卡） |
+| 2 | `setup_load_info()` 通过 | `KPLKM_STAGE_2_setup_load_info` | 1→2 = section 头/函数表解析 |
+| 3 | `move_module()` 通过 | `KPLKM_STAGE_3_move_module` | 2→3 = 段布局、`layout_symtab`、分配并复制可执行内存 |
+| 4 | `set_memory_x()` 之后 | `KPLKM_STAGE_4_set_memory_x` | 3→4 = `simplify_symbols()`（kallsyms 解析）/ `apply_relocations()`（重定位，最可疑） |
+| 5 | `kp_clear_bti_gp()` 之后 | `KPLKM_STAGE_5_clear_bti_gp` | 4→5 = `set_memory_x()` 改写 PTE |
+| 6 | `kp_flush_kpm_icache()` 之后 | `KPLKM_STAGE_6_icache_flush` | 5→6 = BTI/GP 清零（改 PTE 后再 icache 同步） |
+| 7 | **调用 KPM `init` 之前** | `KPLKM_STAGE_7_before_init` | 6→7 = 只剩两条 `pr_emerg`/`WRITE_ONCE`，几乎不可能卡；**panic 7 的语义是「KPM 代码一行都没跑」** |
+| 8 | KPM `init` 返回之后 | `KPLKM_STAGE_8_init_returned` | **panic 8 的语义是「进了 KPM，`init` 正常返回了」**；7→8 之间冻住/重启 = 问题在 `.kpm` 自己的代码里 |
+
+**用法（设备侧）**：
+
+```sh
+# 1) 装调试版 ko，指定要在哪个阶段 panic（例：7 = 还没进 KPM 代码）
+insmod /data/local/tmp/kernelpatch.ko kp_abort_stage=7
+
+# 2) 触发一次同一份 .kpm 的装载：会 panic，设备随即重启
+ksud kpm load /data/local/tmp/kpm_hello.kpm
+```
+
+重启后把 oops 分区读出来找阶段号：
+
+```sh
+su -c 'dd if=/dev/block/by-name/oops bs=1M 2>/dev/null | strings | grep -n "KPLKM_STAGE_"'
+```
+
+会看到类似 `Kernel panic - not syncing: KPLKM_STAGE_7_before_init`（block2mtd 的
+oops 区里也可能混着历史记录，只认 `KPLKM_STAGE_` 前缀；`_7_before_init` 这种后缀
+就是阶段名）。改 `kp_abort_stage=N` 重装一次 ko 再试，就是一次「设备重启换一个
+二分点」的阶段二分。
+
+**不 panic 的读法**（`kp_abort_stage` 默认 0，行为和 M2.1 完全一致，只多 9 行
+`pr_info`）：正常装载时 `dmesg` 里是一串连续的
+
+```text
+kernelpatch-lkm: stage 0 enter_load ok
+kernelpatch-lkm: stage 1 elf_header_check ok
+kernelpatch-lkm: stage 2 setup_load_info ok
+kernelpatch-lkm: stage 3 move_module ok
+kernelpatch-lkm: stage 4 set_memory_x ok
+kernelpatch-lkm: stage 5 clear_bti_gp ok
+kernelpatch-lkm: stage 6 icache_flush ok
+kernelpatch-lkm: stage 7 before_init ok
+kernelpatch-lkm: stage 8 init_returned ok
+```
+
+最后一条 `stage N ... ok` 就是已完成到的点。但注意：**整机冻住时 ring buffer 不会
+被写出去**，所以「挂起」场景只能靠上面 panic 版拿证据；`stage ... ok` 这串用于
+确认「根本没走到 loader」或者「装载其实是成功的、卡在别处」。
+
+**构建侧断言**（`scripts/65_build_kp_lkm.sh`，应用补丁后立刻检查、失败即 `die`）：
+
+- `module_param_named(kp_abort_stage` 与 `KPLKM_STAGE_%d_%s` 都在
+  `lkm/kpm/module.c`；
+- `kp_stage_mark(` 恰好 10 处，且 9 个 `kp_stage_mark(N, "name")` 逐个匹配（防止
+  阶段表被改名/漏插）；
+- 编出来的 `kernelpatch.ko` 的字符串表里必须有 `parm=kp_abort_stage`（即
+  `.modinfo` 里有这个参数，`modinfo kernelpatch.ko | grep kp_abort_stage` 能直接
+  看到）；
+- `kernelpatch.txt` 记一行 `stage probe: ...`，Step Summary 多一行
+  `| M4 stage probe | ... |`；
+- 可用 `KP_STAGE_PATCH=<path>` 换补丁文件（默认
+  `patches/kernelpatch/0002-stage-panic.patch`）。
+
+**风险**：`kp_abort_stage=N>0` 是**故意 panic**，会重启设备（只用于调试）；
+默认 0 时唯一的副作用是 9 行 `pr_info`。`panic()` 在上游是 `EXPORT_SYMBOL`
+（`kernel/panic.c`，6.6 里第 456 行），所以模块可以调，modpost 不会报
+`undefined!`。

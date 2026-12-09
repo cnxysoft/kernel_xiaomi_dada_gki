@@ -19,15 +19,24 @@
 # copy_to_kernel_nofault, find_get_task_by_vpid), and this vendor tree does
 # not.  See patches/kernelpatch/0001-vendor-symbol-compat.patch.
 #
-# Two patches are always applied to that clone, in this order:
+# Three patches are always applied to that clone, in this order:
 #   patches/kernelpatch-lkm/sukisu_shim.patch      the SukiSU supercall bridge
 #   patches/kernelpatch-lkm/0002-kpm-only-init.patch
+#   patches/kernelpatch/0002-stage-panic.patch     the M4 stage panic probe
 # The second one is not optional on a device with a built-in root manager: the
 # upstream LKM entry also takes over su (sys_call_table[45] -> APatch
 # supercall, sys_call_table[__NR_execve] -> sucompat, /data manager scan,
 # security_inode_rename hook).  On a device that already has SukiSU built in,
 # those hooks replace the working su channel instead of composing with it, so
 # this .ko ships the KPM loader and hook engine only.
+#
+# The third one is the M4 debugging aid: it adds the kp_abort_stage module
+# parameter and a numbered mark per step of kp_load_module(), so a hang inside
+# the KPM loader can be attributed to one stage.  The device boots with
+# console=ttynull and has no pstore/ramoops, so a freeze leaves nothing in the
+# ring buffer - but a panic is recorded: printk.always_kmsg_dump plus
+# mtdoops/block2mtd write it to /dev/block/by-name/oops.  Default 0 keeps the
+# probe off, N in 1..8 panics right after stage N of a load.
 #
 # Inputs (environment):
 #   WORK        build root                  (default: /home/runner/gki-work)
@@ -38,6 +47,7 @@
 #   KP_REF      commit to pin               (default: 48c21d793958...)
 #   KP_LKM_OUT  output directory            (default: <workspace>/artifacts/kernelpatch/<tag>)
 #   KP_TAG      build tag used in the path  (default: <kernel release>-kp<sha8>)
+#   KP_STAGE_PATCH  the M4 stage panic patch (default: patches/kernelpatch/0002-stage-panic.patch)
 #
 # Outputs:
 #   <KP_LKM_OUT>/kernelpatch.ko
@@ -210,6 +220,35 @@ for sym in kp_sucompat_hook_init hook_rename_lsm kp_manager_init kp_su_load_conf
 done
 log "  KPM-only init: supercall/su/manager/rename stages compiled out"
 
+# ---------------------------------------------------- M4 stage panic probe
+# The device boots with console=ttynull and has no pstore/ramoops, so a hang
+# inside kp_load_module() is invisible: the watchdog reboots after ~30 s and
+# nothing is left behind.  A panic is different - printk.always_kmsg_dump plus
+# mtdoops/block2mtd put the oops record on /dev/block/by-name/oops, so a
+# deliberate panic at a numbered load stage turns the invisible hang into
+# evidence.  The patch adds the kp_abort_stage module parameter (default 0 =
+# off, N in 1..8 panics right after stage N) and one "stage N <what> ok" log line
+# per stage.  It only touches lkm/kpm/module.c, so it is independent of the
+# optional vendor symbol patch further down.
+KP_STAGE_PATCH="${KP_STAGE_PATCH:-${REPO_ROOT}/patches/kernelpatch/0002-stage-panic.patch}"
+require_file "${KP_STAGE_PATCH}" "the M4 stage panic patch"
+log "applying ${KP_STAGE_PATCH##*/}"
+git -C "${KP_SRC}" apply "${KP_STAGE_PATCH}" \
+	|| die "cannot apply ${KP_STAGE_PATCH} to ${KP_SRC}"
+grep -q 'module_param_named(kp_abort_stage' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage panic patch did not add the kp_abort_stage module parameter"
+grep -q 'KPLKM_STAGE_%d_%s' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage panic patch did not add the panic() formatter"
+# One definition plus the nine call sites (stage 0..8) below.
+[ "$(grep -c 'kp_stage_mark(' "${KP_SRC}/lkm/kpm/module.c")" = "10" ] \
+	|| die "unexpected number of kp_stage_mark() sites in lkm/kpm/module.c"
+for st in 0:enter_load 1:elf_header_check 2:setup_load_info 3:move_module \
+	4:set_memory_x 5:clear_bti_gp 6:icache_flush 7:before_init 8:init_returned; do
+	grep -q "kp_stage_mark(${st%%:*}, \"${st#*:}\")" "${KP_SRC}/lkm/kpm/module.c" \
+		|| die "stage ${st%%:*} mark is missing or renamed in lkm/kpm/module.c"
+done
+log "  M4 stage probe: kp_abort_stage 0=off, 1..8=panic after that load stage"
+
 # --------------------------------------------------- kernel module support
 # modpost needs the kernel's Module.symvers to link an external module.  It is
 # produced by `make modules`, which the CI does for the vendor tree; build it
@@ -363,6 +402,12 @@ grep -q 'kpm-only: su hooks skipped' "${STRINGS_OUT}" \
 	|| die "${KO} is missing the KPM-only init marker (0002-kpm-only-init.patch not applied?)"
 log "  KernelPatch strings/module description present"
 log "  KPM-only init marker present (su/supercall/manager hooks compiled out)"
+# The stage probe has to be loadable on the device, i.e. its parameter has to be
+# in .modinfo (that is what `modinfo kernelpatch.ko` prints), not just in the
+# source tree.  MODULE_PARM_DESC emits the "parm=<name>:<desc>" string.
+grep -q 'parm=kp_abort_stage' "${STRINGS_OUT}" \
+	|| die "${KO} has no kp_abort_stage module parameter (0002-stage-panic.patch not applied?)"
+log "  M4 stage probe parameter present (kp_abort_stage)"
 
 # ------------------------------------------------------------ collect it
 if [ -z "${KP_TAG:-}" ]; then
@@ -394,6 +439,7 @@ fi
 	echo "altinstructions: none"
 	echo "symbol compat:   ${COMPAT_NOTE}"
 	echo "kpm only:        yes (supercall/su/manager/rename init skipped; KP_LKM_KPM_ONLY=1)"
+	echo "stage probe:     kp_abort_stage (module param; 0=off, 1..8=panic after that load stage)"
 } >"${KP_LKM_OUT}/kernelpatch.txt"
 
 log "kernelpatch.ko: ${KP_LKM_OUT}/kernelpatch.ko"
@@ -414,6 +460,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo "| sha256 | \`${SHA256}\` |"
 		echo "| symbol compat | ${COMPAT_NOTE} |"
 		echo "| KPM-only init | yes (no supercall/su/manager/rename hooks) |"
+		echo "| M4 stage probe | \`kp_abort_stage\` (0=off, 1..8=panic after that load stage) |"
 	} >>"${GITHUB_STEP_SUMMARY}"
 fi
 
