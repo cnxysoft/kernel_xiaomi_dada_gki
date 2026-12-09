@@ -12,15 +12,18 @@ v2.1.0 起模块**独占 zram 管理**：主压缩器（`comp_algorithm`）和�
 不再需要单独的 `zram-multicomp` 模块。
 
 - 模块 id：`mem_control`
-- 版本：`v2.1.4`（versionCode 214）
-- 安装包：`artifacts/mem_control-v2.1.4.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 版本：`v2.1.5`（versionCode 215）
+- 安装包：`artifacts/mem_control-v2.1.5.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
 - 持久化语义：**应用即持久化**，开机自动恢复当前配置，没有单独的「开机自动应用」开关。
   两类设置互相独立：WSF/swappiness 的锁由 `ENABLED` 控制，「取消固定」只解除它们；
   压缩器、冷页参数与 zstd 等级只要存过就在开机时恢复，清掉要用 zram 卡的
   「清除压缩器设置」（`zram-reset`）。
-- 配置文件：`/data/adb/mem_control/config.env`（在模块目录之外，升级模块不会丢用户选择）
+- 配置文件：`/data/adb/mem_control/config.env`（在模块目录之外，升级模块不会丢用户选择；
+  v2.1.5 起先写 `config.env.tmp.<pid>` 再 `mv`，不会留下半份配置）
 - 日志：`/data/adb/mem_control/mem_control.log`（每行带开机秒数前缀，如 `[24s] ...`）
-- daemon pid：`/data/adb/mem_control/daemon.pid`
+- daemon pid：`/data/adb/mem_control/daemon.pid`（同样是临时文件 + `mv` 原子写）
+- 互斥锁：`/data/adb/mem_control/lock/`（v2.1.5 起所有会动 zram 或写配置的命令都要先拿到它，
+  见 2.6）
 
 **内核能力要求**（都按节点存在与否运行时探测，缺了就明确降级，不会静默失败）：
 
@@ -63,7 +66,7 @@ v2.1.0 没有新增文件：二级压缩器、冷页 daemon、内核变动重置
 | `post-fs-data.sh` | 早期开机执行，同步调用 `bin/memctl.sh early-boot`。这是 zram 还没被系统初始化的时间窗，只有此时内核才接受新的主压缩器；压缩器与配置不一致时在这一阶段重建 zram（受 uptime ≤240s 限制，见第 5 节）。 |
 | `service.sh` | 开机执行。**只**在后台调用 `bin/memctl.sh boot`，自身不写任何系统参数。 |
 | `customize.sh` | 安装时写一份默认 `config.env`（13 个键，已存在则保留），并设置脚本可执行权限。 |
-| `uninstall.sh` | 卸载时调用 `memctl.sh unlock 70` 解除锁定；若脚本不在则直接 umount 兜底。 |
+| `uninstall.sh` | 卸载时先 `memctl.sh stop` 停掉冷页 daemon，再调用 `memctl.sh unlock 70` 解除锁定；若脚本不在则直接 umount 兜底。 |
 | `bin/memctl.sh` | 控制脚本，子命令见下表。每个子命令在 stdout 打印一段 JSON。 |
 | `webroot/index.html` | WebUI。通过 `window.ksu.exec("sh /data/adb/modules/mem_control/bin/memctl.sh <cmd>")` 调用脚本，`JSON.parse` 解析结果。 |
 | `META-INF/…` | 标准 Magisk 模块安装器，让这个 zip 也能被 Magisk / recovery 侧识别。 |
@@ -75,6 +78,7 @@ v2.1.0 没有新增文件：二级压缩器、冷页 daemon、内核变动重置
 | `status` | — | 采集全部状态并输出 JSON（WebUI 每次刷新都调它）。 |
 | `apply` | `<wsf> <swp_en> <swp> <swp_lock>` | 保存 WSF/swappiness 配置并立即锁定（保存即持久化）。 |
 | `unlock` | `[restore]` | 只解除 WSF/swappiness 固定（`restore` 默认 70），`ENABLED=0`；**不动**压缩器/等级配置，也不停 daemon。 |
+| `stop` | — | 只停冷页 daemon，不改任何配置（`uninstall.sh` 用）。 |
 | `zram-reset` | — | 清除已保存的主/二级压缩器与 zstd 等级，并停止冷页 daemon；不影响 WSF/swappiness 固定。 |
 | `zram-config` | `<primary\|-> <secondary\|-> <prio> <reset:0\|1>` | 一次配置主压缩器、二级压缩器与优先级；`reset=1` 重建 zram（丢弃当前 swap 内容）。v2.1.0 的 WebUI 走这条。 |
 | `zram-apply` | `<algo> <reset:0\|1>` | v2.0.x 的单压缩器兼容命令，只处理主压缩器；WebUI 不再使用。 |
@@ -190,11 +194,15 @@ nohup sh /data/adb/modules/mem_control/bin/memctl.sh daemon >/dev/null 2>&1 &
 [24s] daemon: started (pid 9417, idle=3600s threshold=2048B interval=1800s)
 ```
 
-**启动条件**（`boot` 里判断）：
+**启动条件**（`boot` / `zram-config` 都走 `start_daemon`）：
 
 1. `ZRAM_ALGO2` 非空（没有二级压缩器就没有重压缩的意义；与 `ENABLED` 无关）；
 2. 内核有 `/sys/block/zram0/idle`（`CONFIG_ZRAM_TRACK_ENTRY_ACTIME`）；
-3. 拉起前先 `stop_daemon`，避免旧进程残留。
+3. 先 `stop_daemon` 停掉旧进程、删掉旧 pid 文件，再 spawn；
+4. spawn 后轮询 `daemon.pid`（最多 10 秒），等 daemon 自己把 pid 文件写好才算启动成功；
+   超时就停掉这次尝试并记 `daemon: ERROR the daemon did not come up within 10s`，
+   不会出现「进程在跑但 pid 文件没有」的孤儿；
+5. daemon 启动时发现 `daemon.pid` 已经指向另一个活着的 daemon，会直接退出，拒绝起第二个。
 
 **每一轮的循环**：
 
@@ -203,7 +211,9 @@ nohup sh /data/adb/modules/mem_control/bin/memctl.sh daemon >/dev/null 2>&1 &
 3. `ZRAM_ALGO2` 为空 → 记日志 `daemon: the configuration changed, stopping` 后退出；
 4. `echo "$RECOMP_IDLE" > /sys/block/zram0/idle`（默认 3600s，最小 60s）；
 5. `echo "type=idle threshold=$RECOMP_THRESH" > /sys/block/zram0/recompress`（默认 2048）；
-6. 记日志 `daemon: recompression pass done`；写失败则记日志并等下一轮。
+6. 记日志 `daemon: recompression pass done`；写失败则记日志并等下一轮；
+7. 成功一轮后再读一次 `config.env`：二级被清空或 `idle` 节点消失就立即退出，
+   不必再睡满一个周期才响应配置变化。
 
 **语义**：超过 `RECOMP_IDLE` 秒没有被访问的页被标记为 idle，交给二级压缩器重压；
 重压后仍然大于 `RECOMP_THRESH` 字节的页保留在二级压缩器里。阈值判定由内核的
@@ -213,9 +223,10 @@ nohup sh /data/adb/modules/mem_control/bin/memctl.sh daemon >/dev/null 2>&1 &
 
 - 「清除压缩器设置」（`zram-reset`）或改动二级配置时会 `stop_daemon`：先 SIGTERM，
   最多等 5 秒，仍在就 SIGKILL；「取消固定」（`unlock`）**不会**停 daemon；
-- `zram-config` 改动二级配置时会先 `stop_daemon`，下次 `boot` 再按新配置拉起；
-- daemon 自己发现 `ENABLED != 1` 或二级被清空时也会退出；
-- 进程退出时删掉 `daemon.pid`。
+- `zram-config` 先 `stop_daemon`，改完配置后立即按新配置重新拉起 daemon，
+  **不需要**等到下次开机（v2.1.2 起；v2.1.5 起拉起前还会等新 pid 文件出现）；
+- daemon **只**看二级压缩器配置：`ZRAM_ALGO2` 被清空时下一轮退出；与 `ENABLED` 无关；
+- 进程退出时**只删属于自己的** `daemon.pid`（pid 对不上就不动，避免删掉接替自己的新 daemon 的 pid 文件）。
 
 **改参数不会立刻作用在正在跑的这一轮**：daemon 每轮开头重新读配置，新的 idle/threshold
 从下一轮开始生效；周期本身也是下一轮 `sleep` 时才用新值。这些都只写配置、不重置设备。
@@ -263,6 +274,25 @@ zram 卡片从 v2.0.3 的“一个算法”扩成“主 + 二级 + 优先级 + �
 swapon）；`secondary_supported=0` 或 `idle_supported=0` 时卡片显示明确提示并禁用对应控件，
 不会静默失败。
 
+### 2.6 并发保护（v2.1.5）
+
+两个 WebUI 标签页、或 WebUI 与开机路径同时操作时，`swapoff → reset → 写压缩器 → 恢复 disksize
+→ mkswap → swapon` 交错会留下「swap 关着、disksize=0、压缩器和配置对不上」的设备状态。
+v2.1.5 起所有会动 zram 或写配置的命令都要先通过同一把锁：
+
+- 锁目录 `/data/adb/mem_control/lock/`，用 `mkdir` 做原子抢占（拿不到就失败退出），
+  里面写 `owner`（pid + boot_id）；`trap` 保证正常退出、失败、被信号打断都会释放；
+- 抢不到锁时判断是否过期：`boot_id` 变了、owner pid 不在了、或 `/proc/<pid>/cmdline`
+  不再是 `memctl.sh` → 视为死锁残留，`rm -rf` 后重试（最多 3 次），否则报
+  `another memctl is running, try again later`；
+- 走锁的命令：`apply`、`unlock`、`zram-apply`、`zram-config`、`zram-reset`、`zstd-apply`、
+  `cfg-set`、`stop`、`early-boot`；`boot` 在自己的内核变动段和 zram 段内部加锁；
+- `status` 和 `daemon` 循环**不**持锁：daemon 只在每轮前后重新读配置并检查二级是否被清空；
+- 锁是同一进程可重入的（`LOCK_HELD=1` 时直接返回），`boot` 里再调 `cfg-set`/`start_daemon`
+  不会自锁死。
+
+`config.env` 本身也改为临时文件 + `mv` 的原子写，写失败会返回错误而不是静默成功。
+
 ---
 
 ## 3. 状态面板
@@ -287,6 +317,7 @@ WebUI 顶部「内核状态总览」卡显示：
 | `zram` | `secondary_supported` | 有 `recomp_algorithm` + `recompress`（`CONFIG_ZRAM_MULTI_COMP`） |
 | | `secondary_raw` | `recomp_algorithm` 原文，如 `#1: lzo lz4hc [zstd]` |
 | | `secondary_active` | 二级槽当前生效的算法（方括号里的名字；没有则为空串） |
+| | `secondary_active_prio` | 二级槽当前生效的优先级（0=没有二级槽） |
 | | `idle_supported` | 有 `/sys/block/zram0/idle`（`CONFIG_ZRAM_TRACK_ENTRY_ACTIME`） |
 | | `daemon_running` | `daemon.pid` 里的进程还活着 |
 | `config` | `zram_algo2` / `zram_algo2_prio` | 已保存的二级算法 / 优先级 |
@@ -375,8 +406,14 @@ KERNEL_ID=''
 
 手工改这个文件同样有效（`early-boot`、`boot`、daemon 每轮都会重新读取），
 但**不要手改 `KERNEL_ID`**：它和当前内核不一致会被当成“换了内核”，
-下次开机会把整份配置重置为默认（见第 5 节）。`cfg-set` 写 zram/zstd 类键时也会把
-`ENABLED` 置 `1`（写配置即持久化）。
+下次开机会把整份配置重置为默认（见第 5 节）。`cfg-set` 只写配置、把值持久化，
+**不会**动 `ENABLED`（只有 `apply` 会把 `ENABLED` 置 `1`）。写入前会做范围校验：
+`recomp_idle` / `recomp_interval` 必须 60..86400、`recomp_thresh` 0..1073741824、
+`zram_algo2_prio` 1..3、`zstd_level` 只能 -2/-1/1..19、算法名只能是内核列出的名字，
+越界或非法直接报错、不落盘。
+
+反过来，手改出的坏值也不会让脚本崩：`load_cfg` 逐键校验，非法值会记
+`config: invalid <KEY>=... keeping <默认值>` 并回落到默认值（v2.1.5 起）。
 
 ---
 
@@ -397,9 +434,12 @@ KERNEL_ID=''
 2. **内核变动检查**（见下面「内核变动重置」）；
 3. `/sys/block/zram0` 不存在 → 退出；
 4. `ZRAM_ALGO`、`ZRAM_ALGO2` 都为空 → `early-boot: no zram compressor configured`，退出；
-5. 配了二级但内核没有 `CONFIG_ZRAM_MULTI_COMP` → 记日志后退出；
+5. 配了二级但内核没有 `CONFIG_ZRAM_MULTI_COMP` → 记日志
+   `early-boot: ... has no CONFIG_ZRAM_MULTI_COMP, applying the primary only`，
+   只应用主压缩器（不再整体退出：主压缩器仍然可以生效）；
 6. 比较 `comp_algorithm` 的 active 与 `ZRAM_ALGO`、`recomp_algorithm` 的 active 与
-   `ZRAM_ALGO2`：都一致 → `early-boot: zram already matches the configuration`，退出；
+   `ZRAM_ALGO2`（有二级时还要比二级优先级与 `ZRAM_ALGO2_PRIO`）；
+7. 都一致 → `early-boot: zram already matches the configuration`，退出；
 8. 不一致时看 `uptime`：超过 **240 秒** → 记
    `early-boot: too late to rebuild zram (uptime Ns), keeping the current compressors`，
    退出（不冒丢 swap 的风险）；
@@ -419,7 +459,9 @@ KERNEL_ID=''
 3. `ZSTD_LEVEL` 非空、内核有该参数 → 恢复 zstd 等级；
 4. 再试一次主压缩器（`boot_zram_algo`）：设备已初始化就放弃，
    只记 `boot: zram is already initialized with <当前算法>, keeping it`；
-5. `ZRAM_ALGO2` 非空、内核有 `idle` 节点 → `stop_daemon`，再后台启动 daemon；
+5. `ZRAM_ALGO2` 非空、内核有 `idle` 节点 → `start_daemon`：先停旧 daemon、删旧 pid 文件、
+   spawn，再轮询新 `daemon.pid` 最多 10 秒；超时停掉这次尝试并记
+   `boot: the daemon did not start`；
 6. 记 `boot: done`，退出 0。
 
 阶段 2 不会 reset zram，也不会 swapoff —— 它只在设备还空着时补写主压缩器。
@@ -499,6 +541,23 @@ KERNEL_ID=''
 | 点过「取消固定」后冷页 daemon 变成未运行 | `unlock` 清空 `ZRAM_ALGO`/`ZRAM_ALGO2`/`ZSTD_LEVEL` 并 `stop_daemon`，而 daemon 又依赖 `ENABLED=1` | 两类设置解耦：`unlock` 只解除 WSF/swappiness 锁；压缩器/等级由新的 `zram-reset` 清除；daemon 只看二级压缩器是否配置 |
 | 装好模块什么都没做，开机 WSF 就被固定成 150 | 默认配置 `ENABLED=1` | 默认 `ENABLED=0`，用户点「应用并固定」才置 1 |
 
+### v2.1.5（2026-12-09，小米 15 / 6.6.144-android15-8-4k）
+
+本轮按 `artifacts/recon/memctl-logic-audit.md` 的审计结果修 `bin/memctl.sh` 的逻辑缺陷
+（1×P0 + 4×P1 + 关键 P2），不改任何语义：`ENABLED` 仍只表示「开机是否加 WSF/swappiness 锁」，
+`unlock` 仍只解 WSF/swp、保留 zram 与 daemon，`zram-reset` 仍是破坏性的。
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 「切换并重置」失败后 swap 一直关着、disksize 停在 0，只能重启 | `cmd_zram_apply` 自己复制了一遍 reset 流程，写新压缩器失败或回读不符时直接 `exit`，不恢复 disksize、不 `mkswap`/`swapon`、不调用 `zram_recover` | 改为一律复用 `zram_rebuild`（它自带完整失败恢复：恢复旧主/二级压缩器与优先级、disksize、`mkswap`+`swapon`），失败时保留用户 wish 并提示「必要时重启」，不再静默丢 swap |
+| `start_daemon` 的 stop+spawn 非原子：连点两次或 boot 与 WebUI 同时触发时会出现两个 daemon，或进程在跑却没有 pid 文件 | 父进程 `stop_daemon` 后直接 spawn、立刻写 pid，谁赢谁写 | spawn 后由 daemon 自己原子写 `daemon.pid`，父进程只轮询等新 pid 文件（≤10s，超时停掉这次尝试）；daemon 启动时发现别的活 daemon 就拒绝起第二个；退出时只删属于自己的 pid 文件 |
+| 两个 WebUI 操作（或 WebUI 与开机路径）交错，把 zram 弄成「swap 关着、压缩器和配置对不上」 | 没有任何互斥，`swapoff → reset → 写压缩器 → swapon` 序列可被穿插 | 新增 `/data/adb/mem_control/lock` 目录锁：`mkdir` 原子抢占、owner 写 pid+boot_id、`trap` 释放、过期判断 + 最多 3 次重试防死锁；所有会动 zram 或写配置的命令都走它，`status`/daemon 循环不持锁（可重入，`boot` 内部再调 `cfg-set` 不会自锁） |
+| 切压缩器成功后 `ENABLED` 被写成 1，用户没点「应用并固定」却开始锁 WSF/swappiness | `cmd_zram_apply` 顺手写了 `ENABLED=1` | 切压缩器不再动 `ENABLED`（全脚本只剩 `cmd_apply` 会置 1） |
+| `config.env` 写到一半断电/被杀会留下半份配置；手改出的坏值（如 `RECOMP_INTERVAL=abc`）让 daemon 行为异常 | `save_cfg` 直接逐行覆盖原文件；`load_cfg` 不校验 | `save_cfg` 先写 `config.env.tmp.$$` 再 `mv`，失败返回非 0 并让调用方报错；`load_cfg` 逐键校验（bool、范围、算法名、zstd 等级），坏值记 `config: invalid ...` 并回落默认值，旧配置缺新键也能正常启动 |
+| 「清除压缩器设置」不清二级优先级，daemon 与配置不一致；`early-boot` 在二级不支持时整体放弃，主压缩器也没应用 | `cmd_zram_reset` 漏清 `ZRAM_ALGO2_PRIO`；`cmd_early_boot` 判断到二级不支持就退出 | 重置同时把 `ZRAM_ALGO2_PRIO` 归 1 并确保 daemon 停掉；`early-boot` 二级不支持时只应用主压缩器并记日志 |
+| WebUI 里 swappiness 设成 0 会被当成 150；「取消固定」后滑块不回位；二级优先级改了却没提示「待应用」 | `Number(x) \|\| 150` 把合法的 0 当假值；`doUnlock` 用 `render(data,false)`；pending 判断用 `cfgPrimary` 短路且不比优先级 | 新增 `finiteOr()` 只把非有限值当缺省；解锁后 `render(data,true)` 同步滑块；pending 比较二级优先级且不再被空 `cfgPrimary` 短路 |
+| 卸载模块后冷页 daemon 还在跑 | `uninstall.sh` 只 `unlock` 不停 daemon | 卸载时先 `memctl.sh stop` |
+
 ### v2.1.4（2026-12-09，小米 15 / 6.6.144-android15-8-4k）
 
 | 现象 | 根因 | 修法 |
@@ -520,11 +579,13 @@ KERNEL_ID=''
 | 检查项 | 方法 | 结果 |
 |---|---|---|
 | Shell 语法 | `sh -n`：`bin/memctl.sh`、`post-fs-data.sh`、`service.sh`、`customize.sh`、`uninstall.sh` | ✅ 全部通过（退出码 0，2026-12-09 复核） |
-| 构建脚本语法 | `bash -n scripts/90_build_mem_control_module.sh` | ✅ 通过；脚本内 `out=` 已指向 `artifacts/mem_control-v2.1.0.zip` |
+| 构建脚本语法 | `bash -n scripts/90_build_mem_control_module.sh` | ✅ 通过；脚本内 `out=` 已指向 `artifacts/mem_control-v2.1.5.zip` |
 | 配置键闭环 | `save_cfg` 写出的 13 个键、`load_cfg` 读取的 13 个键、`customize.sh` 的默认配置三处逐键比对 | ✅ 完全一致（`ENABLED`/`WSF`/`SWAPPINESS*`/`ZRAM_ALGO*`/`ZSTD_LEVEL`/`RECOMP_*`/`KERNEL_ID`） |
 | POSIX 兼容性 | 人工审查：只用 `sh` 内建 + toybox/busybox（`sed/awk/grep/tr/cut/cat/mkdir/mv/cp/chmod/nsenter/mount/umount/swapoff/swapon/mkswap/nohup`），无 `local`/`[[ ]]`/数组/进程替换 | ✅ |
 | JSON 输出 | 逐条检查 `status` 模板里的每个变量在 heredoc 之前都有兜底默认值；v2.1.0 新增字段沿用同一模式 | ✅ 手工核对（本次未在真机上重跑 `JSON.parse`） |
-| 打包 | `scripts/90_build_mem_control_module.sh` | ✅ v2.1.2 已重新打包（`artifacts/mem_control-v2.1.2.zip`，LF 换行、条目数校验通过） |
+| 打包 | `scripts/90_build_mem_control_module.sh` | ✅ v2.1.5 已重新打包（`artifacts/mem_control-v2.1.5.zip`，LF 换行、条目数校验通过） |
+| 离线自测 | `sh scripts/mem_control_selftest.sh`（临时 `MEMCTL_STATE_DIR`，不连设备、不用 adb） | ✅ `selftest: 24 passed, 0 failed`：status 合法 JSON、坏配置回落默认、`cfg-set` 范围夹取、非法算法/优先级/zstd 等级拒绝、死锁残留接管、活锁拒绝、`zram-apply` 参数校验、无 `config.env.tmp.*` 残留 |
+| 锁与原子写 | 人工审查 + 自测里并发占锁用例 | ✅ 所有写 zram/写配置的命令先在 dispatch 层 `lock_acquire`；`save_cfg`/`daemon.pid` 都是临时文件 + `mv`，失败返回非 0 |
 
 ---
 
