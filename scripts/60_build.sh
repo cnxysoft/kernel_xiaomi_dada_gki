@@ -92,6 +92,14 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 		assert_config CONFIG_CRYPTO_LZ4KD y
 		assert_config CONFIG_ZRAM_DEF_COMP_LZ4KD y
 		assert_config CONFIG_ZRAM y
+		# The zram double compression setup needs the multi-comp plumbing,
+		# the per-slot access time (idle pages by age) and zstd as the
+		# secondary compressor.  A fragment line that kconfig silently
+		# drops would otherwise only show up on the phone, as "zstd is
+		# not in comp_algorithm".
+		assert_config CONFIG_ZRAM_MULTI_COMP y
+		assert_config CONFIG_ZRAM_TRACK_ENTRY_ACTIME y
+		assert_config CONFIG_CRYPTO_ZSTD y
 	fi
 	if [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
 		assert_config CONFIG_ZRAM y
@@ -110,6 +118,9 @@ else
 	assert_config CONFIG_MODULE_SIG_PROTECT n
 	assert_config CONFIG_ZRAM y
 	assert_config CONFIG_CRYPTO_ZSTD y
+	# The double compression plumbing, same reasoning as the vendor branch.
+	assert_config CONFIG_ZRAM_MULTI_COMP y
+	assert_config CONFIG_ZRAM_TRACK_ENTRY_ACTIME y
 	if [ "${USE_SUKISU:-true}" = "true" ]; then
 		assert_config CONFIG_KSU y
 	fi
