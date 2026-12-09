@@ -56,7 +56,7 @@ on:
         type: boolean
         default: false
       use_kpm_sample:
-        description: "Also build a loadable KPM sample (kpm_hello.kpm) for the end-to-end `ksud kpm load` test. Type 'true' to enable; requires use_kpm=true. See docs/KPM-LKM.md"
+        description: "Also build the loadable KPM sample family (kpm_hello plus the kpm_meta_only/kpm_init_err/kpm_noop load-hang bisect probes) for the end-to-end `ksud kpm load` test. Type 'true' to enable; requires use_kpm=true. See docs/KPM-LKM.md"
         type: string
         default: "false"
       use_lz4kd:
@@ -211,12 +211,13 @@ jobs:
         if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_lkm }}
         run: bash ./scripts/65_build_kp_lkm.sh
 
-      # A minimal loadable KPM for the end-to-end `ksud kpm load` test.  It is
-      # built from the same pinned KernelPatch revision as the module above, but
-      # with the host kptools instead of the kernel toolchain, so it does not
-      # depend on the kernel build.  Opt-in and its own step: a failure here
-      # cannot break a plain kernel build, and the default run does not pay for
-      # the cross gcc/cmake install.
+      # The loadable KPM samples: the hello module for the end-to-end
+      # `ksud kpm load` test, plus the probe variants used to bisect where the
+      # on-device load hangs.  They are built from the same pinned KernelPatch
+      # revision as the module above, but with the host kptools instead of the
+      # kernel toolchain, so they do not depend on the kernel build.  Opt-in
+      # and its own step: a failure here cannot break a plain kernel build, and
+      # the default run does not pay for the cross gcc/cmake install.
       - name: Install the KPM sample build dependencies
         if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_sample == 'true' }}
         run: |
@@ -224,7 +225,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake zlib1g-dev gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
 
-      - name: Build the KPM sample
+      - name: Build the KPM samples
         if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_sample == 'true' }}
         run: bash ./scripts/66_build_kpm_sample.sh
 
@@ -262,8 +263,8 @@ jobs:
           retention-days: 30
 
       # Separate artifact on purpose, like the module above: the boot.img
-      # artifacts stay exactly as they were, and the sample is easy to find on
-      # its own for the M3 on-device `ksud kpm load` test.
+      # artifacts stay exactly as they were, and the sample family is easy to
+      # find on its own for the on-device `ksud kpm load` tests.
       - name: Upload the KPM sample
         if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_sample == 'true' }}
         uses: actions/upload-artifact@v4
