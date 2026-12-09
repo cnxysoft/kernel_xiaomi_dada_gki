@@ -1,0 +1,6 @@
+id=kpm_host
+name=KPM Host
+version=v1.0.0
+versionCode=100
+author=kernel_xiaomi_dada_gki
+description=Loads the KernelPatch KPM host module at boot so ksud and the manager can use KPM without loading it themselves. The host module itself is taken from the SukiSU-Nova manager APK (assets/kpm/modules) by the build script; it is not part of this zip's source.
