@@ -757,6 +757,26 @@ daemon_pid() {
 	return 1
 }
 
+# Remove the pid file only when it still names $1: a process that stops a
+# daemon must never delete the pid file of its replacement.
+daemon_pid_remove() {
+	[ -f "$DAEMON_PID" ] || return 0
+	_pid=$(sed -n '1p' "$DAEMON_PID" 2>/dev/null)
+	[ "$_pid" = "$1" ] && rm -f "$DAEMON_PID" 2>/dev/null
+	return 0
+}
+
+# Write the pid file atomically so a reader never sees a half written file and
+# therefore never believes the daemon is gone while it is starting.
+daemon_pid_write() {
+	_tmp="$DAEMON_PID.tmp.$$"
+	if printf '%s\n%s\n' "$1" "$(boot_id)" >"$_tmp" 2>/dev/null; then
+		mv -f "$_tmp" "$DAEMON_PID" 2>/dev/null && return 0
+	fi
+	rm -f "$_tmp" 2>/dev/null
+	return 1
+}
+
 # Stop the recompression daemon, if this boot started one.
 stop_daemon() {
 	_pid=$(daemon_pid)
@@ -773,13 +793,16 @@ stop_daemon() {
 		_i=$((_i + 1))
 	done
 	kill -0 "$_pid" 2>/dev/null && kill -9 "$_pid" 2>/dev/null
-	rm -f "$DAEMON_PID" 2>/dev/null
+	daemon_pid_remove "$_pid"
 	return 0
 }
 
 # (Re)start the daemon when a secondary compressor is configured and the
 # kernel has the idle node.  Both "boot" and "zram-config" use this: a runtime
 # change has to bring the daemon back without waiting for a reboot.
+# The old pid file is removed before the spawn and the new one is waited for,
+# so a fork that dies before writing its pid cannot leave a daemon that the
+# next start does not know about.
 start_daemon() {
 	stop_daemon
 	if [ -z "$ZRAM_ALGO2_SEL" ]; then
@@ -790,9 +813,21 @@ start_daemon() {
 		log "daemon: this kernel has no idle node (CONFIG_ZRAM_TRACK_ENTRY_ACTIME)"
 		return 0
 	fi
+	rm -f "$DAEMON_PID" 2>/dev/null
 	( nohup sh "$0" daemon >/dev/null 2>&1 & ) 2>/dev/null || true
-	log "daemon: requested (secondary=$ZRAM_ALGO2_SEL)"
-	return 0
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		_pid=$(daemon_pid)
+		if [ -n "$_pid" ]; then
+			log "daemon: started (pid $_pid, secondary=$ZRAM_ALGO2_SEL)"
+			return 0
+		fi
+		sleep 1
+		_i=$((_i + 1))
+	done
+	log "daemon: ERROR the daemon did not come up within 10s, stopping the attempt"
+	stop_daemon
+	return 1
 }
 
 daemon_running() {
@@ -1402,8 +1437,21 @@ cmd_daemon() {
 		log "daemon: this kernel has no idle node (CONFIG_ZRAM_TRACK_ENTRY_ACTIME)"
 		return 0
 	fi
+	# A second daemon must never run: when the pid file already names a live
+	# daemon, this process is a duplicate and has to disappear.
+	_other=$(daemon_pid)
+	if [ -n "$_other" ] && [ "$_other" != "$$" ]; then
+		log "daemon: pid $_other is already running, refusing to start a second one"
+		return 0
+	fi
 	mkdir -p "$STATE_DIR" 2>/dev/null
-	printf '%s\n%s\n' "$$" "$(boot_id)" >"$DAEMON_PID" 2>/dev/null || :
+	if ! daemon_pid_write "$$"; then
+		log "daemon: cannot write the pid file $DAEMON_PID"
+		return 1
+	fi
+	# The pid file belongs to this process from now on; an exit through a
+	# signal must not delete somebody else's file either.
+	trap 'daemon_pid_remove "$$"' EXIT INT TERM
 	log "daemon: started (pid $$, idle=${RECOMP_IDLE}s threshold=${RECOMP_THRESH}B interval=${RECOMP_INTERVAL}s)"
 	while :; do
 		sleep "$RECOMP_INTERVAL"
@@ -1421,8 +1469,19 @@ cmd_daemon() {
 			continue
 		fi
 		log "daemon: recompression pass done"
+		# Pick a configuration change up before the next long sleep: a
+		# zram-reset has to stop this daemon, not wait one interval.
+		load_cfg
+		if [ -z "$ZRAM_ALGO2_SEL" ]; then
+			log "daemon: the configuration changed, stopping"
+			break
+		fi
+		if ! zram_idle_supported; then
+			log "daemon: the kernel lost the idle node, stopping"
+			break
+		fi
 	done
-	rm -f "$DAEMON_PID" 2>/dev/null
+	daemon_pid_remove "$$"
 	return 0
 }
 
