@@ -8,7 +8,7 @@ writeback counters and their sysfs file now, all zero until S1 enables them.
 
 --- a/mm/memcomp.c
 +++ b/mm/memcomp.c
-@@ -429,6 +429,31 @@
+@@ -429,6 +429,33 @@
  static atomic64_t memcomp_user_refault_pages = ATOMIC64_INIT(0);
  /* Compressed bytes represented by live memcomp entries. */
  static atomic64_t memcomp_compressed_bytes = ATOMIC64_INIT(0);
@@ -21,6 +21,8 @@ writeback counters and their sysfs file now, all zero until S1 enables them.
 + * covers [2^i s, 2^(i+1) s) and the last bucket holds everything older.
 + */
 +#define MEMCOMP_AGE_BUCKETS 8
++/* Bucket i covers [2^i, 2^(i+1)) seconds of payload age. */
++#define MEMCOMP_AGE_UNIT_MS 1000U
 +
 +/* Compressed payloads decompressed back into a page, by payload age. */
 +static atomic64_t memcomp_user_payload_reads = ATOMIC64_INIT(0);
@@ -40,7 +42,7 @@ writeback counters and their sysfs file now, all zero until S1 enables them.
  #ifdef CONFIG_MEMCOMP_DEBUG_STATS
  /* Keep debug-only selection diagnostics off a globally contended cacheline. */
  enum memcomp_placement_stat {
-@@ -795,6 +820,37 @@
+@@ -795,6 +822,37 @@
  #else /* !CONFIG_SWAP */
  
  #endif /* CONFIG_SWAP */
@@ -78,7 +80,7 @@ writeback counters and their sysfs file now, all zero until S1 enables them.
  
  #include "memcomp/access.h"
  #include "memcomp/fifo.h"
-@@ -4001,21 +4057,69 @@
+@@ -4001,21 +4059,69 @@
  }
  #endif
  
@@ -159,7 +161,7 @@ writeback counters and their sysfs file now, all zero until S1 enables them.
  static struct kobj_attribute stat_attr = __ATTR_RO(stat);
  static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);
  #ifdef CONFIG_MEMCOMP_DEBUG_STATS
-@@ -4034,6 +4138,7 @@
+@@ -4034,6 +4140,7 @@
  	&stat_attr.attr,
  	&compressor_attr.attr,
  	&user_events_attr.attr,
