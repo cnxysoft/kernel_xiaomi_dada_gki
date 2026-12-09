@@ -408,6 +408,7 @@ docs/EXTENSIONS.md                   扩展功能框架与六个 handler（含 c
 docs/FLASHING.md                     刷机、备份、回退与验证清单
 docs/BOOT_FROM_PARTITION_ROOTCAUSE.md  boot 分区 AVB footer 根因、对照矩阵与刷入配方
 docs/WSF.md                          WSF 防降级锁说明
+docs/zram-multicomp.md               zram 双重压缩：原理、配置、守护进程与回滚
 ```
 
 ---
