@@ -615,6 +615,29 @@ fastboot reboot
   ③ 若仍无日志，考虑 `earlycon`/UART 或 ramoops 显式注册后再试。每次真机试验都有变砖窗口，
   需要用户在场。
 
+### 对照实验内核（`use_memcomp_control`，2026-12-09）
+
+为了区分「挂起来自 memcomp 代码」还是「挂起来自周边配置（`ZRAM=n`+`ZSWAP=n`、`LRU_GEN=y`、
+`ZSMALLOC_CHAIN_SIZE=16`）」，CI 增加了一个诊断输入：
+
+```
+gh workflow run Build_Kernel.yml --ref feat/memcomp-6.6 \
+  -f use_memcomp=true -f use_memcomp_control=true \
+  -f use_lz4kd=false -f kernel_name=Mi15-Dada-Memcomp-Control
+```
+
+`use_memcomp_control=true` 时：
+
+- `scripts/35_apply_memcomp.sh` 故意不应用 `patches/memcomp/*`（日志
+  `memcomp control build: the code series is skipped on purpose`）；
+- `scripts/50_config.sh` 仍然追加 memcomp 的配置片段，但把 `CONFIG_MEMCOMP*` 全部剔除并写
+  `# CONFIG_MEMCOMP is not set`，其余（`SWAP=y`、`ZRAM=n`、`ZSWAP=n`、`LRU_GEN`、
+  `ZSMALLOC_CHAIN_SIZE=16`）照旧；
+- `scripts/60_build.sh` 断言 `MEMCOMP=n` 且 `ZRAM/ZSWAP=n`，所以产出的镜像**没有任何匿名页
+  交换后端**——它能启动就说明配置本身没问题，挂起在 memcomp 代码里；它同样挂起则说明范围在
+  配置/平台交互。
+- 这个模式只用于定位，不要当发行版；对照镜像即便能启动也会因为完全没有 swap 而大量杀后台。
+
 ### 已知必须在真机观察的点
 
 - **P1-2 同步压缩在 direct reclaim 里执行**：0003 把压缩插进 `shrink_folio_list`

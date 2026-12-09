@@ -85,7 +85,16 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	# on.  Do not force the ACK settings here.
 	assert_config CONFIG_KSU y
 	assert_config CONFIG_APEX_RELAX_GKI_MODULE_KMI y
-	if [ "${MEMCOMP:-false}" = "true" ]; then
+	if [ "${MEMCOMP:-false}" = "true" ] && [ "${MEMCOMP_CONTROL:-false}" = "true" ]; then
+		# Diagnostic build: there is deliberately no anonymous-swap backend,
+		# so only the prerequisites may be in and memcomp must stay out.
+		assert_config CONFIG_MEMCOMP n
+		assert_config CONFIG_SWAP y
+		assert_config CONFIG_ZSMALLOC y
+		assert_config CONFIG_CRYPTO_ZSTD y
+		assert_config CONFIG_ZRAM n
+		assert_config CONFIG_ZSWAP n
+	elif [ "${MEMCOMP:-false}" = "true" ]; then
 		# memcomp is the only compression path in this build: zram and zswap
 		# have to be off (its Kconfig says ZRAM=n and !ZSWAP) and the
 		# synchronous zstd backend plus zsmalloc have to be really in.

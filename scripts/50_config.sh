@@ -67,6 +67,9 @@ if [ "${MEMCOMP}" = "true" ]; then
 	MEMCOMP_FRAGMENT="${REPO_ROOT}/config/vendor-memcomp.config"
 	require_file "${MEMCOMP_FRAGMENT}" "the vendor memcomp configuration"
 	FRAGMENTS+=("${MEMCOMP_FRAGMENT}")
+	if [ "${MEMCOMP_CONTROL:-false}" = "true" ]; then
+		log "memcomp control build: the memcomp code is not applied, CONFIG_MEMCOMP will stay off"
+	fi
 fi
 if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_WSF:-false}" = "true" ]; then
 	WSF_FRAGMENT="${REPO_ROOT}/config/vendor-wsf.config"
@@ -136,8 +139,16 @@ fi
 
 # The memcomp stack (zram disabled, compressed anon pages in zsmalloc).
 if [ "${KSU_IN_TREE}" = "true" ] && [ "${MEMCOMP:-false}" = "true" ]; then
-	printf '\n# --- memcomp (in-memory compression) ---\n' >>"${DEFCONFIG}"
-	cat "${MEMCOMP_FRAGMENT}" >>"${DEFCONFIG}"
+	if [ "${MEMCOMP_CONTROL:-false}" = "true" ]; then
+		# Diagnostic build: same neighbourhood as memcomp (no zram, no zswap,
+		# LRU_GEN, wide zsmalloc chain) but without the memcomp code itself.
+		printf '\n# --- memcomp control (no anonymous-swap backend) ---\n' >>"${DEFCONFIG}"
+		grep -v -E '^CONFIG_MEMCOMP' "${MEMCOMP_FRAGMENT}" >>"${DEFCONFIG}" || true
+		printf '# CONFIG_MEMCOMP is not set\n' >>"${DEFCONFIG}"
+	else
+		printf '\n# --- memcomp (in-memory compression) ---\n' >>"${DEFCONFIG}"
+		cat "${MEMCOMP_FRAGMENT}" >>"${DEFCONFIG}"
+	fi
 fi
 
 # The WSF anti-downgrade lock on the vendor base.

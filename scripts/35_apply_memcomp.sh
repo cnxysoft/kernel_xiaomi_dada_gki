@@ -44,6 +44,16 @@ if grep -q '^CONFIG_ZRAM=y' "${KDIR}/arch/arm64/configs/gki_defconfig"; then
 	log "note: gki_defconfig still enables ZRAM, config/vendor-memcomp.config turns it off"
 fi
 
+if [ "${MEMCOMP_CONTROL:-false}" = "true" ]; then
+	# Diagnostic build: the configuration fragment is applied by 50_config.sh,
+	# but the code series is deliberately left out, so the image has neither
+	# memcomp nor zram/zswap as an anonymous-swap backend.  It only exists to
+	# find out whether a boot hang comes from the memcomp code or from the
+	# surrounding configuration (LRU_GEN, zsmalloc chain size, ...).
+	log "memcomp control build: the code series is skipped on purpose"
+	exit 0
+fi
+
 [ -d "${PATCH_DIR}" ] || die "the memcomp patch series not found: ${PATCH_DIR}"
 
 PATCHES=()
