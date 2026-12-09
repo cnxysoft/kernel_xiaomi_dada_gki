@@ -98,6 +98,16 @@ if [ "${USE_KPM:-true}" = "true" ]; then
 		check_symbol 'search_manager_by_signature' 'the manager signature fallback'
 	fi
 fi
+if [ "${KERNEL_SOURCE}" = "vendor" ] && [ "${ROOT_BUILT}" = "true" ]; then
+	# The extension registry (0010) and the two handlers 0011 adds.  The
+	# manager paints an extension as supported only when its handler is
+	# registered, so all six ids have to be in the image.
+	check_symbol 'ksu_extension_ioctl' 'the extension ioctl'
+	check_symbol 'ksu_extension_cpu_spoof_io' 'the cpu_spoof handler'
+	check_symbol 'ksu_extension_dynamic_manager_io' 'the dynamic_manager handler'
+	check_symbol 'ksu_dynamic_manager_load' 'the dynamic manager list loader'
+	check_symbol 'ksu_check_apk_signature' 'the per-package signature check'
+fi
 if [ "${USE_LZ4KD:-true}" = "true" ]; then
 	check_symbol 'lz4kd' 'lz4kd compressor'
 fi

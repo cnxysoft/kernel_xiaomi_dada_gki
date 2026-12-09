@@ -3,6 +3,12 @@
 > 结论先行：**厂商底座不能整目录换成上游 SukiSU-Nova**，因为厂商树的内核代码
 > 依赖树自带的 KernelSU 里的 SELinux 函数。KPM 是**移植进**树自带的实现里的，
 > 同时补上 SukiSU-Nova 的统一 extension ioctl 和 UAPI 6。
+>
+> **KPM 的内核侧有两条路线**：本文件描述的是**静态 patch**（把 KP 打进 `Image`，
+> 见文末「用 KernelPatch 静态 patch」一节，保留为 fallback）；工程上主推的是
+> **LKM 路线** —— 把 KernelPatch 编成 `kernelpatch.ko`，不刷 `Image`、失败只
+> 影响 `insmod`。构建方式、M1–M4 里程碑、验收项与风险见
+> [docs/KPM-LKM.md](KPM-LKM.md)（CI 输入 `use_kpm_lkm`）。
 
 ## 为什么不能整目录替换
 
@@ -233,10 +239,27 @@ manager_appid=10136     # com.sukisu.nova 的 uid
 （多一个 `KSU_FEATURE_MOUNT_HIDE = 16`）。这个差值只影响管理器里多出来的
 一个开关，与 KPM 无关（KPM 是 extension，不是 feature），所以没有动它。
 
-另外，设备上 `/data/adb/ksu/dynamic_manager` 这个文件（内容是 `SKUM` 开头）
-**不是这棵树读的**：整棵树里没有任何 `SKUM` 或 `dynamic_manager` 的字样。
-上游的 dynamic manager 用的是另一个文件 `/data/adb/ksu/.dynamic_managers`
-（二进制格式：`magic=0x4d534b44`、`version=1`、`enabled`、`count`，
-后面跟 `KSU_MAX_DYNAMIC_MANAGERS` 条 `{package, hash, cert_size, uid}`），
-而且那也属于「动态管理器」扩展，本仓库没有移植。
-**要认自签/改包名的管理器，用 `0009` 的签名兜底就行，不需要动 `/data/adb`。**
+### 动态管理器（dynamic_manager，id 3）
+
+`0011` 之后这棵树**认** `/data/adb/ksu/.dynamic_managers`：二进制格式为
+`magic=0x4d534b44`、`version=1`、`enabled`、`count`，后面跟最多 16 条
+`{cert_size, uid, package[128], hash[65]}`，由 ksud 的
+`ksud dynamic-manager ...` 子命令写入，内核在 `on_post_fs_data()` 读回
+（详见 `docs/EXTENSIONS.md` 的 dynamic_manager 一节）。
+
+注意两件事：
+
+1. 设备上原来的 `/data/adb/ksu/dynamic_manager`（单数、`SKUM` 开头）**不是
+   这条路径**读的 —— 那是别的 build 的管理器写的文件，本仓库不解析它；
+   本仓库只认 `.dynamic_managers`（复数、`DMKS`/0x4d534b44 开头）。
+2. 静态加冕（`0009` 的签名兜底）与动态管理器是两条独立的路：`0009` 让
+   **签名表里已有的**管理器（改包名也行）被加冕；dynamic_manager 让管理器把
+   **新的**（包名、证书长度、sha256、uid）记到内核里。前者不写 `/data`，
+   后者写 `/data/adb/ksu/.dynamic_managers`，重启后由内核读回。
+
+### KPM 真可用的路径
+
+结论：**没有 KernelPatch（KP）就加载不了 `.kpm`**，这不是移植缺陷，详见
+`docs/EXTENSIONS.md` 的「KPM 真可用的路径」一节（三条路线的工程量与风险都在
+那里）。本仓库对 KPM 的能力边界是「通道全通、语义诚实」：管理器能看见 KPM、
+能发命令、内核收到后如实返回 `-EOPNOTSUPP`。

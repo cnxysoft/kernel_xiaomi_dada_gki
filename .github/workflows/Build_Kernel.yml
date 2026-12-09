@@ -51,6 +51,10 @@ on:
         description: "KPM (KernelPatch module support)"
         type: boolean
         default: true
+      use_kpm_lkm:
+        description: "Also build KernelPatch as a loadable module (kernelpatch.ko) against the kernel of this run. Requires use_kpm=true; the .ko is an extra artifact for the on-device load test, see docs/KPM-LKM.md"
+        type: boolean
+        default: false
       use_lz4kd:
         description: "lz4kd zram compressor"
         type: boolean
@@ -111,7 +115,7 @@ jobs:
           set -eux
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves zstd \
+            bc bison flex libssl-dev libelf-dev dwarves zstd kmod \
             build-essential python3 python3-pip python-is-python3 \
             cpio rsync curl ca-certificates unzip zip git
           # avbtool is vendored in the repository (scripts/vendor/avbtool.py,
@@ -211,6 +215,14 @@ jobs:
       - name: Check the vendor symbols
         run: bash ./scripts/72_check_vendor_symbols.sh
 
+      # The kernelpatch.ko of the LKM route (docs/KPM-LKM.md).  It is compiled
+      # from the same tree, .config and toolchain as the Image above, so its
+      # vermagic matches by construction.  Opt-in and separate from the
+      # boot.img artifacts: an insmod failure stays an insmod failure.
+      - name: Build the KernelPatch module
+        if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_lkm }}
+        run: bash ./scripts/65_build_kp_lkm.sh
+
       - name: Package the artifacts
         env:
           IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
@@ -229,6 +241,18 @@ jobs:
         with:
           name: Mi15-Dada-${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.plain && 'plain' || inputs.use_susfs && 'susfs' || 'nosusfs' }}
           path: /home/runner/gki-work/artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      # Separate artifact on purpose: the boot.img artifacts above stay exactly
+      # as they were, and the module is easy to find on its own for the M3
+      # on-device load test (docs/KPM-LKM.md).
+      - name: Upload the KernelPatch module
+        if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kpm_lkm }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: KernelPatch-ko-${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}
+          path: ${{ github.workspace }}/artifacts/kernelpatch/
           if-no-files-found: error
           retention-days: 30
 

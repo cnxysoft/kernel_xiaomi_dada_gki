@@ -99,6 +99,22 @@ clone_sukisu() {
 	KSU_SHA="$(git -C "${KSU_DIR}" rev-parse HEAD)"
 	log "SukiSU revision: ${KSU_SHA}"
 
+	# The driver is wired into the kernel tree as a symlink, so the version
+	# lookups in the SukiSU Makefile (git rev-parse inside the driver dir)
+	# cannot find .git and the image reports "SukiSU-Ultra-unknown@unknown".
+	# Feed the values in: the manager shows them on the home screen, and
+	# "unknown@unknown" reads like a broken build.
+	export KSU_GIT_SHA="${KSU_GIT_SHA:-$(git -C "$(dirname "${HERE}")" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
+	export KSU_GIT_BRANCH="${KSU_GIT_BRANCH:-${GITHUB_REF_NAME:-dada-6.6}}"
+	log "  version metadata: v${KSU_BUILD_SHA}@${KSU_BUILD_BRANCH} (the Kbuild puts the numeric version in front)"
+	KSU_MK="${KSU_DIR}/kernel/Makefile"
+	[ -f "${KSU_MK}" ] || die "the SukiSU tree has no kernel/Makefile"
+	sed -i \
+		-e 's|^\(git_short_sha *\)= .*|\1= $(or $(KSU_GIT_SHA),$(shell cd $(KSU_SRC) \&\& $(GIT_BIN) rev-parse --short=8 HEAD 2>/dev/null))|' \
+		-e 's|^\(git_branch *\)= .*|\1= $(or $(KSU_GIT_BRANCH),$(shell cd $(KSU_SRC) \&\& $(GIT_BIN) rev-parse --abbrev-ref HEAD 2>/dev/null))|' \
+		"${KSU_MK}"
+	grep -q '$(or $(KSU_GIT_SHA)' "${KSU_MK}" || die "could not inject the version metadata into the SukiSU Makefile"
+
 	[ -f "${KSU_DIR}/kernel/Kconfig" ] || die "SukiSU tree is broken: no kernel/Kconfig"
 
 	# Wire the driver into the kernel build system.
@@ -226,6 +242,74 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	grep -q 'search_manager_by_signature' "${KDIR}/drivers/kernelsu/manager/throne_tracker.c" \
 		|| die "the manager crown patch did not add the signature fallback"
 	log "  the manager is crowned by package name or by signature"
+
+	# The manager drives every optional feature through the unified
+	# extension ioctl, so the tree's static one-entry table is replaced with
+	# the registry SukiSU-Nova uses and the handlers the tree can back are
+	# registered: KPM (from 0008), susfs, umount_paths (list only, the
+	# legacy ioctl keeps adding and removing) and version_spoof (including
+	# the KSU_IOCTL_GET_FULL_VERSION answer).  cpu_spoof and
+	# dynamic_manager stay unregistered in this patch; 0011 adds them.
+	EXT_PATCH="${HERE}/../patches/vendor/0010-kernelsu-extension-handlers.patch"
+	require_file "${EXT_PATCH}" "the extension handlers patch"
+	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${EXT_PATCH}" >/dev/null \
+		|| die "the extension handlers patch does not apply to the vendor tree"
+	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${EXT_PATCH}" >/dev/null \
+		|| die "the extension handlers patch failed to apply"
+	grep -q 'ksu_extension_susfs_handler' \
+		"${KDIR}/drivers/kernelsu/extension/extension.c" \
+		|| die "the extension handlers patch did not register the susfs handler"
+	grep -q 'ksu_version_spoof_apply_info' \
+		"${KDIR}/drivers/kernelsu/supercall/dispatch.c" \
+		|| die "the extension handlers patch did not wire version_spoof into get_info"
+	log "  the extension registry, susfs, umount_paths and version_spoof are in"
+
+	# The two ids 0010 left out.  cpu_spoof rewrites the CPU identity the
+	# kernel reports (MIDR, BogoMIPS, ELF hwcap, vDSO clock mode) through
+	# kallsyms - the vendor gki_defconfig sets CONFIG_KALLSYMS_ALL, which the
+	# data symbol half needs.  dynamic_manager persists the extra manager
+	# list to /data/adb/ksu/.dynamic_managers and lets manager_identity.h
+	# accept a manager whose APK signature userspace registered there.
+	FULL_EXT_PATCH="${HERE}/../patches/vendor/0011-kernelsu-cpu-spoof-and-dynamic-manager.patch"
+	require_file "${FULL_EXT_PATCH}" "the cpu_spoof/dynamic_manager patch"
+	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${FULL_EXT_PATCH}" >/dev/null \
+		|| die "the cpu_spoof/dynamic_manager patch does not apply to the vendor tree"
+	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${FULL_EXT_PATCH}" >/dev/null \
+		|| die "the cpu_spoof/dynamic_manager patch failed to apply"
+	grep -q 'ksu_extension_cpu_spoof_handler' \
+		"${KDIR}/drivers/kernelsu/extension/extension.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not register cpu_spoof"
+	grep -q 'ksu_extension_dynamic_manager_handler' \
+		"${KDIR}/drivers/kernelsu/extension/extension.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not register dynamic_manager"
+	grep -q 'ksu_dynamic_manager_load' \
+		"${KDIR}/drivers/kernelsu/runtime/boot_event.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not load the manager list"
+	grep -q 'ksu_check_apk_signature' \
+		"${KDIR}/drivers/kernelsu/manager/apk_sign.c" \
+		|| die "the cpu_spoof/dynamic_manager patch did not add the signature helper"
+	log "  cpu_spoof and dynamic_manager are in"
+	# The manager prints KSU_VERSION_FULL on its home screen.  The extension
+	# patch derives it inside the vendor Kbuild, which has no access to this
+	# repository, so every build fell back to "v32680-unknown@unknown".  Hand
+	# the Kbuild the identity of the commit that produced the image instead.
+	KSU_BUILD_SHA="${KSU_BUILD_SHA:-$(git -C "$(dirname "${HERE}")" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
+	KSU_BUILD_BRANCH="${KSU_BUILD_BRANCH:-${GITHUB_REF_NAME:-dada-6.6}}"
+	export KSU_BUILD_SHA KSU_BUILD_BRANCH
+	# The build runs in a later CI step, so the values also have to go through
+	# GITHUB_ENV or the Kbuild sees nothing and prints "v32680-@".
+	{
+		echo "KSU_BUILD_SHA=${KSU_BUILD_SHA}"
+		echo "KSU_BUILD_BRANCH=${KSU_BUILD_BRANCH}"
+	} >>"${GITHUB_ENV:-/dev/null}"
+	KSU_KB="${KDIR}/drivers/kernelsu/Kbuild"
+	if grep -q '^KSU_VERSION_FULL ?=' "${KSU_KB}" 2>/dev/null; then
+		sed -i 's|^KSU_VERSION_FULL ?= .*|KSU_VERSION_FULL ?= v$(KSU_VERSION)-$(KSU_BUILD_SHA)@$(KSU_BUILD_BRANCH)|' "${KSU_KB}"
+		grep -q 'KSU_BUILD_SHA' "${KSU_KB}" || die "could not inject the version metadata into the vendor Kbuild"
+	else
+		warn "the vendor Kbuild has no KSU_VERSION_FULL line; the manager will show unknown@unknown"
+	fi
+	log "  version metadata: v${KSU_BUILD_SHA}@${KSU_BUILD_BRANCH} (the Kbuild puts the numeric version in front)"
 
 	# The tree brings its own SUSFS; there is nothing to fetch for it.
 	SUSFS_VER="$(sed -n -E 's/^#define SUSFS_VERSION[[:space:]]+"(.*)"/\1/p' \

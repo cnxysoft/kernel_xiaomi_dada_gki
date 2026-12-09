@@ -1,0 +1,1358 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no" />
+<title>Mem Control · 内核控制模块</title>
+<style>
+  :root {
+    --bg: #0b1017;
+    --card: #121a25;
+    --card-2: #172231;
+    --border: rgba(148, 179, 214, 0.14);
+    --text: #e8f0f9;
+    --muted: #8a9bb0;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.14);
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+    line-height: 1.45;
+  }
+  .wrap {
+    max-width: 560px;
+    margin: 0 auto;
+    padding: calc(16px + env(safe-area-inset-top, 0px)) 14px calc(28px + env(safe-area-inset-bottom, 0px));
+  }
+  .header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 11px;
+    background: linear-gradient(135deg, #1d4ed8, #0284c7);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 16px; letter-spacing: -0.5px;
+    box-shadow: 0 6px 18px rgba(2, 132, 199, 0.35);
+  }
+  .title { font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }
+  .subtitle { font-size: 11px; color: var(--muted); letter-spacing: 0.8px; text-transform: uppercase; }
+  .btn-icon {
+    background: var(--card); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 13px; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .btn-icon:active { opacity: 0.75; transform: scale(0.98); }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px;
+    margin-bottom: 12px;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .card-title { font-size: 14px; font-weight: 700; color: var(--text); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+  }
+  .badge.locked { background: var(--green-soft); color: var(--green); border: 1px solid rgba(52, 211, 153, 0.28); }
+  .badge.dynamic { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.28); }
+  .badge.info { background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3); }
+  .badge.off { background: rgba(148, 179, 214, 0.12); color: var(--muted); border: 1px solid var(--border); }
+
+  .hero-row {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: 10px; margin-bottom: 10px;
+  }
+  .hero-num { font-size: 40px; font-weight: 800; line-height: 1; letter-spacing: -1px; color: var(--accent); }
+  .hero-unit { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .intercept-pill {
+    display: inline-block;
+    padding: 5px 10px; border-radius: 10px;
+    font-size: 12px; font-weight: 600;
+    background: var(--card-2); color: var(--muted);
+    border: 1px solid var(--border);
+    text-align: right;
+  }
+  .intercept-pill.caught {
+    background: var(--amber-soft); color: var(--amber);
+    border-color: rgba(251, 191, 36, 0.32);
+  }
+
+  .grid3 {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+    margin-top: 10px;
+  }
+  .grid2 {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
+    margin-top: 10px;
+  }
+  .metric {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px;
+  }
+  .metric .k { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .metric .v { font-size: 16px; font-weight: 700; }
+  .metric .s { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .bar-wrap { margin-top: 12px; }
+  .bar-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+  .bar-track {
+    height: 8px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07); overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%; border-radius: 999px;
+    background: linear-gradient(90deg, #38bdf8, #34d399);
+    transition: width 0.25s ease;
+  }
+  .bar-fill.warn { background: linear-gradient(90deg, #fbbf24, #f97316); }
+  .bar-fill.danger { background: linear-gradient(90deg, #f97316, #ef4444); }
+
+  .presets {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px;
+    margin-bottom: 14px;
+  }
+  .preset {
+    background: var(--card-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 6px; font-size: 12px; font-weight: 600;
+    cursor: pointer; text-align: center;
+  }
+  .preset .sub { display: block; font-size: 10px; color: var(--muted); font-weight: 400; margin-top: 1px; }
+  .preset.active {
+    background: var(--accent-soft); color: var(--accent);
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+  .preset.active .sub { color: var(--accent); opacity: 0.85; }
+
+  .slider-row { margin-bottom: 12px; }
+  .slider-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 13px; }
+  .slider-val { font-weight: 700; color: var(--accent); font-size: 15px; }
+  input[type="range"] {
+    width: 100%; height: 6px; border-radius: 999px;
+    accent-color: var(--accent); cursor: pointer;
+  }
+  .preview-box {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 12px; color: #cde8fb;
+    margin-bottom: 12px;
+  }
+  .warn-box {
+    display: none;
+    background: var(--amber-soft);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    border-radius: 10px;
+    padding: 8px 11px;
+    font-size: 12px; color: var(--amber);
+    margin-bottom: 12px;
+  }
+  .warn-box.show { display: block; }
+  .warn-box.danger {
+    background: var(--red-soft);
+    border-color: rgba(248, 113, 113, 0.4);
+    color: var(--red);
+  }
+  .info-box {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 12px; color: var(--muted);
+    margin-bottom: 12px;
+  }
+  .info-box b { color: var(--text); font-weight: 600; }
+
+  .switch-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 9px 0; border-top: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .switch-row .desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .toggle {
+    position: relative; width: 44px; height: 24px; flex-shrink: 0;
+  }
+  .toggle input { opacity: 0; width: 0; height: 0; }
+  .toggle span {
+    position: absolute; inset: 0; cursor: pointer;
+    background: #2a3748; border-radius: 999px; transition: 0.2s;
+  }
+  .toggle span::before {
+    content: ""; position: absolute; width: 18px; height: 18px;
+    left: 3px; top: 3px; border-radius: 50%; background: #fff; transition: 0.2s;
+  }
+  .toggle input:checked + span { background: var(--accent); }
+  .toggle input:checked + span::before { transform: translateX(20px); }
+
+  .actions {
+    display: grid; grid-template-columns: 1.45fr 1fr; gap: 10px;
+    margin-top: 14px;
+  }
+  .actions.equal { grid-template-columns: 1fr 1fr; }
+  .btn {
+    border: none; border-radius: 12px;
+    padding: 12px 14px; font-size: 14px; font-weight: 700;
+    cursor: pointer; transition: opacity 0.15s, transform 0.1s;
+  }
+  .btn:active { transform: scale(0.98); opacity: 0.85; }
+  .btn:disabled {
+    opacity: 1; cursor: not-allowed; box-shadow: none;
+    background: transparent; color: var(--muted);
+    border: 1px dashed var(--border);
+  }
+  .btn:disabled:active { transform: none; }
+  .btn-primary {
+    background: linear-gradient(135deg, #0ea5e9, #2563eb);
+    color: #fff;
+    box-shadow: 0 6px 16px rgba(14, 165, 233, 0.28);
+  }
+  .btn-danger {
+    background: var(--red-soft);
+    color: var(--red);
+    border: 1px solid rgba(248, 113, 113, 0.3);
+  }
+  .btn-secondary {
+    background: var(--card-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+
+  .algo-list { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+  .algo {
+    background: var(--card-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 12px; font-size: 13px; font-weight: 600;
+    cursor: pointer;
+  }
+  .algo .tag { display: block; font-size: 10px; color: var(--muted); font-weight: 400; margin-top: 1px; }
+  .algo.current {
+    background: var(--green-soft); color: var(--green);
+    border-color: rgba(52, 211, 153, 0.45);
+  }
+  .algo.current .tag { color: var(--green); opacity: 0.9; }
+  .algo.selected:not(.current) {
+    background: var(--accent-soft); color: var(--accent);
+    border-color: rgba(56, 189, 248, 0.5);
+  }
+  .algo.selected:not(.current) .tag { color: var(--accent); opacity: 0.9; }
+  .algo.disabled {
+    opacity: 0.42; cursor: not-allowed;
+    border-style: dashed; background: transparent;
+  }
+  .algo.disabled:active { transform: none; }
+  .algo.disabled .tag { color: var(--muted); }
+
+  .subhead { font-size: 13px; font-weight: 700; margin: 2px 0 8px; }
+  .subhead .hint { font-size: 11px; font-weight: 400; color: var(--muted); margin-left: 6px; }
+  .sect { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 12px; }
+  .field-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 8px 0; font-size: 13px;
+  }
+  .field-row + .field-row { border-top: 1px solid var(--border); }
+  .field-row .desc { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .num-input, select.sel {
+    background: var(--card-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 7px 9px; font-size: 13px; font-weight: 600;
+    font-family: inherit; width: 104px; text-align: right;
+  }
+  select.sel { width: auto; min-width: 84px; text-align: left; }
+  .num-input:disabled, select.sel:disabled { opacity: 0.45; }
+  .stat-line {
+    display: flex; flex-wrap: wrap; gap: 6px 14px;
+    background: var(--card-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 11px;
+    font-size: 12px; color: var(--muted); margin-bottom: 12px;
+  }
+  .stat-line b { color: var(--text); font-weight: 600; }
+
+  .level-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    margin-bottom: 12px;
+  }
+  .level {
+    background: var(--card-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px;
+    padding: 8px 4px; font-size: 12px; font-weight: 600;
+    cursor: pointer; text-align: center;
+  }
+  .level.active {
+    background: var(--accent-soft); color: var(--accent);
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+  .level.fast { border-color: rgba(251, 191, 36, 0.4); color: var(--amber); }
+  .level.fast.active { background: var(--amber-soft); color: var(--amber); }
+
+  .toast {
+    position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%) translateY(20px);
+    background: #1e293b; color: #f8fafc;
+    border: 1px solid rgba(148, 179, 214, 0.25);
+    padding: 10px 16px; border-radius: 12px;
+    font-size: 13px; font-weight: 600;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s;
+    z-index: 99; max-width: 90vw; text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast.err { border-color: rgba(248, 113, 113, 0.45); color: #fecaca; }
+
+  .foot {
+    text-align: center; font-size: 11px; color: var(--muted);
+    margin-top: 8px; line-height: 1.6;
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="brand">
+      <div class="logo">M</div>
+      <div>
+        <div class="title">Mem Control</div>
+        <div class="subtitle">WSF · zram · zstd</div>
+      </div>
+    </div>
+    <button class="btn-icon" id="btnRefresh">刷新</button>
+  </div>
+
+  <!-- 状态总览 -->
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">内核状态总览</div>
+      <span class="badge info" id="backendBadge">检测中...</span>
+    </div>
+
+    <div class="grid2">
+      <div class="metric">
+        <div class="k">zram 容量</div>
+        <div class="v" id="zramSize">--</div>
+        <div class="s" id="zramSizeSub">--</div>
+      </div>
+      <div class="metric">
+        <div class="k">zram 压缩器组合</div>
+        <div class="v" id="zramAlgo">--</div>
+        <div class="s" id="zramAlgoSub">--</div>
+      </div>
+      <div class="metric">
+        <div class="k">zstd 压缩等级</div>
+        <div class="v" id="zstdLevel">--</div>
+        <div class="s" id="zstdSub">--</div>
+      </div>
+      <div class="metric">
+        <div class="k">Swappiness</div>
+        <div class="v" id="swpCur">--</div>
+        <div class="s" id="swpSub"></div>
+      </div>
+    </div>
+
+    <div class="stat-line" style="margin-top:8px;margin-bottom:0;">
+      <span>冷页重压缩 daemon：<b id="daemonStatusText">--</b></span>
+      <span id="daemonSubText"></span>
+    </div>
+
+    <div class="warn-box danger" id="pendingBox">
+      ⚠️ 已保存的压缩器组合与内核当前生效值不一致：zram 里已有的页面仍用旧算法压缩，重置后才会全部生效（重置会丢弃现有 swap 内容）。
+    </div>
+
+    <div class="info-box hidden" id="zstdMissingBox">
+      <b>当前内核没有 zstd 压缩等级参数。</b><br />
+      <span id="zstdMissingDetail">/sys/module/zstd/parameters/comp_level 不存在：这个内核没有打开 zstd 负压缩等级补丁（patches/0002-crypto-zstd-negative-compression-level.patch），或者 zstd 以内建方式编译、不是可加载模块，因此没有 module 参数。</span>
+    </div>
+  </div>
+
+  <!-- WSF 锁定 -->
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">水线固定设置</div>
+      <span class="badge dynamic" id="lockBadge">检测中...</span>
+    </div>
+
+    <div class="hero-row">
+      <div>
+        <div class="hero-num" id="effWsf">--</div>
+        <div class="hero-unit">内核真实生效 WSF（由 /proc/zoneinfo 反推）</div>
+      </div>
+      <div class="intercept-pill" id="sinkPill">假墙抓包: --</div>
+    </div>
+
+    <div class="grid3">
+      <div class="metric">
+        <div class="k">min (撞墙线)</div>
+        <div class="v" id="zMin">--</div>
+        <div class="s">紧急保留区</div>
+      </div>
+      <div class="metric">
+        <div class="k">low (唤醒)</div>
+        <div class="v" id="zLow" style="color:var(--accent)">--</div>
+        <div class="s">叫醒 kswapd</div>
+      </div>
+      <div class="metric">
+        <div class="k">high (收工)</div>
+        <div class="v" id="zHigh" style="color:var(--green)">--</div>
+        <div class="s">兼扣 MemAvail</div>
+      </div>
+    </div>
+
+    <div class="bar-wrap">
+      <div class="bar-meta">
+        <span id="memAvailText">MemAvailable: --</span>
+        <span id="memPctText">--%</span>
+      </div>
+      <div class="bar-track"><div class="bar-fill" id="memBar" style="width:0%"></div></div>
+    </div>
+
+    <div class="s" id="memFreeCached">free / cached: --</div>
+
+    <div class="info-box hidden" id="bindNote">
+      <b>当前使用 mount --bind 盖帽方案。</b><br />
+      局限：只在 PID 1 的 mount namespace 生效；读回来是 sink 文件内容而不是内核真值；只在 boot_completed 之后应用一次；挂载被破坏没有守护进程补回来。内核侧锁（/sys/kernel/wsf_lock）存在时会自动优先使用内核侧。
+    </div>
+
+    <div class="presets" id="presetList">
+      <button class="preset" data-wsf="70">70<span class="sub">原厂默认</span></button>
+      <button class="preset" data-wsf="120">120<span class="sub">保守轻抬</span></button>
+      <button class="preset" data-wsf="150">150<span class="sub">推荐甜点</span></button>
+      <button class="preset" data-wsf="180">180<span class="sub">均衡积极</span></button>
+      <button class="preset" data-wsf="220">220<span class="sub">偏高缓冲</span></button>
+      <button class="preset" data-wsf="300">300<span class="sub">高压(慎用)</span></button>
+    </div>
+
+    <div class="slider-row">
+      <div class="slider-head">
+        <span>目标 watermark_scale_factor</span>
+        <span class="slider-val" id="wsfSliderVal">150</span>
+      </div>
+      <input type="range" id="wsfSlider" min="10" max="400" step="5" value="150" />
+    </div>
+
+    <div class="preview-box" id="previewBox">
+      预计水线：low -- MiB / high -- MiB（占总内存约 --%）
+    </div>
+    <div class="warn-box" id="wsfWarn">
+      ⚠️ WSF 超过 220 会让内核从 MemAvailable 多扣掉超过 4% 的 high 水线，可能让 Cella 90% 斩杀线提前爆红。建议优先用 120–180。
+    </div>
+
+    <div class="switch-row">
+      <div>
+        <div>同时调节 swappiness</div>
+        <div class="desc">适当提高（如 150）让 kswapd 优先压冷匿名页、保住文件缓存</div>
+      </div>
+      <label class="toggle"><input type="checkbox" id="swpEnable" checked /><span></span></label>
+    </div>
+
+    <div class="slider-row" id="swpSliderWrap" style="margin-top:8px;">
+      <div class="slider-head">
+        <span>目标 swappiness</span>
+        <span class="slider-val" id="swpSliderVal">150</span>
+      </div>
+      <input type="range" id="swpSlider" min="0" max="200" step="5" value="150" />
+    </div>
+
+    <div class="switch-row" id="swpLockWrap">
+      <div>
+        <div>同时 bind-mount 锁定 swappiness</div>
+        <div class="desc">一般无需开启；若发现系统会重置 swappiness 再打开</div>
+      </div>
+      <label class="toggle"><input type="checkbox" id="swpLock" /><span></span></label>
+    </div>
+
+    <div class="info-box">
+      <b>应用即持久化</b>：点「应用并固定」后开关机会自动恢复同样的 WSF / swappiness，不需要额外的开机开关；
+      点「取消固定」会立刻解除锁定并交还系统，开机也不再自动应用。
+    </div>
+
+    <div class="actions">
+      <button class="btn btn-primary" id="btnApply">应用并固定</button>
+      <button class="btn btn-danger" id="btnUnlock">取消固定</button>
+    </div>
+  </div>
+
+  <!-- zram 多级压缩 / 冷页重压缩 -->
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">zram 多级压缩</div>
+      <span class="badge info" id="zramBadge">--</span>
+    </div>
+
+    <div class="stat-line">
+      <span>主 <b id="zramPrimaryName">--</b></span>
+      <span>二级 <b id="zramSecondaryName">--</b></span>
+      <span>daemon <b id="zramDaemonName">--</b></span>
+    </div>
+
+    <div class="info-box" id="zramInfo">
+      算法列表直接读自 <b>/sys/block/zram0/comp_algorithm</b>，只列出当前内核真正编译进去的算法，不写死算法名。
+    </div>
+
+    <div class="subhead">主压缩器</div>
+    <div class="algo-list" id="algoList">
+      <span class="info-box" style="width:100%">读取中…</span>
+    </div>
+
+    <div class="sect">
+      <div class="subhead">二级压缩器<span class="hint">超时未访问的冷页交给它重压</span></div>
+      <div class="algo-list" id="algo2List">
+        <span class="info-box" style="width:100%">读取中…</span>
+      </div>
+      <div class="info-box hidden" id="algo2UnsupportedNote">
+        <b>本内核不支持（缺 CONFIG_ZRAM_MULTI_COMP）。</b>只能使用主压缩器，二级压缩器与冷页重压缩均不可用。
+      </div>
+      <div class="field-row">
+        <div>二级优先级<div class="desc">内核重压冷页时优先选优先级小的压缩器</div></div>
+        <select class="sel" id="algo2Prio">
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="sect">
+      <div class="subhead">冷页重压缩<span class="hint">只写配置，不重置设备</span></div>
+      <div class="info-box">
+        超过 idle 未访问的页会被二级压缩器重压；threshold 是重压后仍大于该值的页才保留在二级压缩器中。
+      </div>
+      <div class="field-row">
+        <div>idle 超时（秒）<div class="desc">≥ 60，默认 3600</div></div>
+        <input class="num-input" id="recompIdle" type="number" min="60" step="60" value="3600" />
+      </div>
+      <div class="field-row">
+        <div>保留阈值（字节）<div class="desc">默认 2048，重压后仍超过它才留在二级</div></div>
+        <input class="num-input" id="recompThresh" type="number" min="0" step="1" value="2048" />
+      </div>
+      <div class="field-row">
+        <div>daemon 周期（秒）<div class="desc">≥ 60，默认 1800</div></div>
+        <input class="num-input" id="recompInterval" type="number" min="60" step="60" value="1800" />
+      </div>
+      <div class="actions" style="grid-template-columns:1fr;margin-top:10px;">
+        <button class="btn btn-secondary" id="btnRecompSave" disabled>保存冷页参数</button>
+      </div>
+      <div class="info-box" style="margin-top:10px;margin-bottom:0;">
+        保存不会立刻重置设备，也不会立即改写正在运行的 daemon；daemon 每轮都会重新读配置，下次开机按新参数生效。
+      </div>
+    </div>
+
+    <div class="warn-box" id="zramPendingNote">
+      ⚠️ 已保存的压缩器组合与内核当前生效值不一致：zram 里已有的页面仍用旧算法，需要「切换并重置」才会全部生效（会丢弃现有 swap 内容）。
+    </div>
+
+    <div class="warn-box" id="zramNoIdleNote">
+      ⚠️ 本内核缺少 CONFIG_ZRAM_TRACK_ENTRY_ACTIME，冷页重压缩 daemon 无法运行，二级压缩器只会保留配置。
+    </div>
+
+    <div class="info-box" id="zramBootNote">
+      应用即持久化：压缩器组合与冷页参数会存盘并在下次开机自动恢复；开机路径<b>绝不重置</b> zram（重置会丢 swap 内容）。
+    </div>
+
+    <div class="actions" style="grid-template-columns:1fr;">
+      <button class="btn btn-primary" id="btnZramApply" disabled>应用</button>
+    </div>
+
+    <div class="sect" style="margin-top:14px;">
+      <button class="btn btn-danger" id="btnZramReset" disabled style="width:100%;">清除压缩器设置（恢复内核默认）</button>
+      <div class="info-box" style="margin-top:10px;margin-bottom:0;">
+        这是压缩设置层面的「全部还原」：主压缩器回到内核默认、二级压缩器清空、冷页 daemon 停止、zstd 等级回到 3。
+        在线设备会被重建，<b>swap 内容会被丢弃</b>；WSF / swappiness 的固定不受影响。
+      </div>
+    </div>
+  </div>
+
+  <!-- zstd 压缩等级 -->
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">zstd 压缩等级</div>
+      <span class="badge info" id="zstdBadge">--</span>
+    </div>
+
+    <div class="info-box" id="zstdInfo">
+      二级压缩器为 zstd 时用于冷页重压缩的等级，读自 <b>/sys/module/zstd/parameters/comp_level</b>。负数是快速模式（更省 CPU、压缩率低），正数 1–19 是常规等级，默认 3。写入后会回读确认。
+    </div>
+
+    <div class="info-box hidden" id="zstdInactiveNote">
+      二级压缩器不是 zstd，此等级暂不生效：先把 zram 卡的二级压缩器设为 zstd，这个等级才会用于冷页重压缩。
+    </div>
+
+    <div class="level-grid" id="levelGrid"></div>
+
+    <div class="info-box">
+      应用即持久化：所选等级会在下次开机自动恢复，不会丢任何数据。
+    </div>
+
+    <div class="actions">
+      <button class="btn btn-primary" id="btnZstdApply" disabled>应用等级</button>
+      <button class="btn btn-secondary" id="btnZstdReset" disabled>恢复默认</button>
+    </div>
+  </div>
+
+  <!-- MemComp -->
+  <div class="card" id="memcompCard">
+    <div class="card-head">
+      <div class="card-title">MemComp 压缩内存</div>
+      <span class="badge info" id="memcompBadge">--</span>
+    </div>
+
+    <div class="grid2">
+      <div class="metric">
+        <div class="k">压缩器</div>
+        <div class="v" id="mcComp">--</div>
+        <div class="s">匿名页压缩后端</div>
+      </div>
+      <div class="metric">
+        <div class="k">换出条目</div>
+        <div class="v" id="mcSwapEnt">--</div>
+        <div class="s">swapped_entries</div>
+      </div>
+      <div class="metric">
+        <div class="k">压缩前</div>
+        <div class="v" id="mcOrig">--</div>
+        <div class="s">原始数据大小</div>
+      </div>
+      <div class="metric">
+        <div class="k">压缩后</div>
+        <div class="v" id="mcCompr">--</div>
+        <div class="s">压缩池占用</div>
+      </div>
+    </div>
+
+    <div class="info-box" id="memcompMissing">
+      <b>当前内核没有 memcomp。</b>memcomp 是整页压缩方案（替代 zram / zswap），只有 memcomp 内核才会出现
+      /sys/kernel/mm/memcomp；普通内核这一栏不显示数据。
+    </div>
+  </div>
+
+  <div class="foot">
+    Mem Control v2.1.4 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
+    WSF 锁：写入静默成功、内核值保持锁定、随时可解锁 · 应用即持久化，取消即还原
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const CTL = "/data/adb/modules/mem_control/bin/memctl.sh";
+  let seq = 0;
+  let execChain = Promise.resolve();
+  let lastState = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  // The zstd levels the UI offers: the two documented fast modes, then the
+  // regular 1..19 range.  The kernel clamps whatever does not fit.
+  const FAST_LEVELS = [-1, -2];
+  const NORMAL_LEVELS = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+
+  function toast(msg, isErr) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.toggle("err", !!isErr);
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), isErr ? 4200 : 2600);
+  }
+
+  function hasBridge() {
+    return typeof window !== "undefined" && window.ksu && typeof window.ksu.exec === "function";
+  }
+
+  function ksuExec(cmd) {
+    const run = () => new Promise((resolve, reject) => {
+      if (!hasBridge()) {
+        reject(new Error("未检测到 KernelSU / SukiSU WebUI Bridge"));
+        return;
+      }
+      seq += 1;
+      const cb = `__memctl_cb_${Date.now()}_${seq}`;
+      let timer = setTimeout(() => {
+        delete window[cb];
+        reject(new Error("命令执行超时"));
+      }, 20000);
+      window[cb] = (errno, stdout, stderr) => {
+        clearTimeout(timer);
+        delete window[cb];
+        resolve({ errno: Number(errno) || 0, stdout: String(stdout || ""), stderr: String(stderr || "") });
+      };
+      try {
+        window.ksu.exec(cmd, "{}", cb);
+      } catch (e) {
+        clearTimeout(timer);
+        delete window[cb];
+        reject(e);
+      }
+    });
+    const res = execChain.then(run, run);
+    execChain = res.then(() => undefined, () => undefined);
+    return res;
+  }
+
+  function runCtl(args) {
+    return ksuExec(`sh ${CTL} ${args}`).then((r) => {
+      const text = (r.stdout || "").trim();
+      if (!text) throw new Error(r.stderr || "没有输出");
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch (e) {
+        throw new Error("输出不是合法 JSON: " + text.slice(0, 120));
+      }
+      if (!data.ok) throw new Error(data.error || "操作失败");
+      return data;
+    });
+  }
+
+  function pagesToMiB(p) {
+    return ((Number(p) || 0) * 4 / 1024).toFixed(1) + " MiB";
+  }
+  function kbToGiB(kb) {
+    const m = (Number(kb) || 0) / 1024;
+    return m >= 1024 ? (m / 1024).toFixed(2) + " GiB" : m.toFixed(0) + " MiB";
+  }
+  function bytesToGiB(b) {
+    const g = (Number(b) || 0) / 1073741824;
+    return g >= 1 ? g.toFixed(2) + " GiB" : ((Number(b) || 0) / 1048576).toFixed(0) + " MiB";
+  }
+
+  // The algorithm the user picked in the UI, and the level they picked.
+  let pickedAlgo = "";
+  let pickedLevel = "";
+  // Secondary compressor pick. null means "follow the saved configuration",
+  // "" means "explicitly no secondary compressor".
+  let pickedAlgo2 = null;
+  let pickedPrio = "";
+  // True while the user edits the cold-page fields, so a background refresh
+  // does not overwrite what is being typed.
+  let recompDirty = false;
+
+  function updatePreview() {
+    const wsf = Number($("wsfSlider").value) || 150;
+    $("wsfSliderVal").textContent = wsf;
+    $("wsfWarn").classList.toggle("show", wsf > 220);
+
+    document.querySelectorAll(".preset").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.wsf) === wsf);
+    });
+
+    const managed = lastState && lastState.zone ? Number(lastState.zone.managed_pages) : 3868095;
+    const minPages = lastState && lastState.zone ? Number(lastState.zone.min_pages) : 2896;
+    const step = Math.max(Math.floor(minPages / 4), Math.floor(managed * wsf / 10000));
+    const lowMiB = ((minPages + step) * 4 / 1024).toFixed(0);
+    const highMiB = ((minPages + 2 * step) * 4 / 1024).toFixed(0);
+    const totalMiB = managed * 4 / 1024;
+    const highPct = totalMiB > 0 ? (((minPages + 2 * step) * 4 / 1024) / totalMiB * 100).toFixed(1) : "0.0";
+    $("previewBox").textContent = `预计水线：low ≈ ${lowMiB} MiB / high ≈ ${highMiB} MiB（high 约扣 MemAvailable ${highPct}%）`;
+
+    const swpEn = $("swpEnable").checked;
+    $("swpSliderWrap").style.opacity = swpEn ? "1" : "0.4";
+    $("swpLockWrap").style.opacity = swpEn ? "1" : "0.4";
+    $("swpSlider").disabled = !swpEn;
+    $("swpLock").disabled = !swpEn;
+    $("swpSliderVal").textContent = $("swpSlider").value;
+  }
+
+  // Renders the whole zram card: primary/secondary compilers, priority and
+  // the cold-page recompression knobs.  Every field is read defensively: the
+  // status JSON may come from an older script, and a missing field must only
+  // degrade the UI, never crash render().
+  function renderZram(st) {
+    const zr = (st && st.zram) || {};
+    const cfg = (st && st.config) || {};
+    const present = Number(zr.present) === 1;
+    const list = Array.isArray(zr.algorithms) ? zr.algorithms : [];
+    const active = zr.active || "";
+    const initialized = Number(zr.initialized) === 1;
+    const secSupported = Number(zr.secondary_supported) === 1;
+    const secActive = zr.secondary_active || "";
+    const idleSupported = Number(zr.idle_supported) === 1;
+    const daemon = Number(zr.daemon_running) === 1;
+
+    const cfgPrimary = cfg.zram_algo || "";
+    const cfgSecondary = cfg.zram_algo2 || "";
+    const cfgPrio = String(cfg.zram_algo2_prio || 1);
+
+    if (!pickedAlgo && (cfgPrimary || active)) pickedAlgo = cfgPrimary || active;
+    if (pickedPrio === "") pickedPrio = cfgPrio;
+    // "" is a valid pick (no secondary), so null is the "follow config" flag.
+    const secChoice = pickedAlgo2 === null ? (cfgSecondary || secActive) : pickedAlgo2;
+
+    const primEl = $("zramPrimaryName");
+    const secEl = $("zramSecondaryName");
+    const daemonEl = $("zramDaemonName");
+    if (primEl) primEl.textContent = present ? (active || "未知") : "--";
+    if (secEl) secEl.textContent = present ? (secActive || "未注册") : "--";
+    if (daemonEl) {
+      daemonEl.textContent = daemon ? "运行中" : "未运行";
+      daemonEl.style.color = daemon ? "var(--green)" : "var(--muted)";
+    }
+
+    const numOr = (v, d) => (Number(v) > 0 ? String(Number(v)) : String(d));
+    const idleEl = $("recompIdle");
+    const threshEl = $("recompThresh");
+    const intEl = $("recompInterval");
+    [idleEl, threshEl, intEl].forEach((el) => { if (el) el.disabled = !present; });
+    if (!recompDirty) {
+      if (idleEl) idleEl.value = numOr(cfg.recomp_idle, 3600);
+      if (threshEl) threshEl.value = numOr(cfg.recomp_thresh, 2048);
+      if (intEl) intEl.value = numOr(cfg.recomp_interval, 1800);
+    }
+
+    const box = $("algoList");
+    const box2 = $("algo2List");
+    const prioEl = $("algo2Prio");
+    if (box) box.innerHTML = "";
+    if (box2) box2.innerHTML = "";
+    const note2 = $("algo2UnsupportedNote");
+    if (note2) note2.classList.toggle("hidden", !(present && !secSupported));
+    if (box2) box2.classList.toggle("hidden", !present || !secSupported);
+
+    if (box && present && !list.length) {
+      box.innerHTML = '<span class="info-box" style="width:100%">读不到 /sys/block/zram0/comp_algorithm 的内容。</span>';
+    }
+
+    if (box && present && list.length) {
+      list.forEach((name) => {
+        const b = document.createElement("button");
+        b.className = "algo";
+        if (name === active) b.classList.add("current");
+        if (name === pickedAlgo && name !== active) b.classList.add("selected");
+        const tag = name === active ? "当前生效" : initialized ? "需重置" : name === pickedAlgo ? "已选择" : "可切换";
+        b.innerHTML = `${name}<span class="tag">${tag}</span>`;
+        b.addEventListener("click", () => {
+          pickedAlgo = name;
+          // The kernel refuses a secondary compressor equal to the primary,
+          // so drop a now-invalid secondary pick instead of letting it fail.
+          const curSec = pickedAlgo2 === null ? (cfgSecondary || secActive) : pickedAlgo2;
+          if (curSec === name) pickedAlgo2 = "";
+          renderZram(lastState || {});
+        });
+        box.appendChild(b);
+      });
+    }
+
+    if (box2 && present && secSupported) {
+      const addChip = (label, value, isActive, tag, disabled) => {
+        const b = document.createElement("button");
+        b.className = "algo";
+        if (isActive) b.classList.add("current");
+        else if (value === secChoice) b.classList.add("selected");
+        if (disabled) {
+          b.classList.add("disabled");
+          b.disabled = true;
+        }
+        b.innerHTML = `${label}<span class="tag">${tag}</span>`;
+        if (!disabled) {
+          b.addEventListener("click", () => {
+            pickedAlgo2 = value;
+            renderZram(lastState || {});
+          });
+        }
+        box2.appendChild(b);
+      };
+      addChip("无", "", secActive === "", secActive === "" ? "当前生效" : secChoice === "" ? "已选择" : "关闭二级", false);
+      list.forEach((name) => {
+        const sameAsPrimary = name === pickedAlgo;
+        const tag = sameAsPrimary ? "与主相同"
+          : name === secActive ? "当前生效"
+            : name === secChoice ? "已选择" : "可选";
+        addChip(name, name, name === secActive, tag, sameAsPrimary);
+      });
+    }
+
+    if (prioEl) {
+      prioEl.disabled = !present || !secSupported || !secChoice;
+      if (!prioEl.disabled) prioEl.value = String(pickedPrio);
+      if (!prioEl.dataset.wired) {
+        prioEl.dataset.wired = "1";
+        prioEl.addEventListener("change", () => {
+          pickedPrio = prioEl.value;
+          renderZram(lastState || {});
+        });
+      }
+    }
+
+    const badge = $("zramBadge");
+    if (badge) {
+      if (!present) {
+        badge.textContent = "无 zram";
+        badge.className = "badge off";
+      } else {
+        badge.textContent = `主 ${active || "未知"}${secActive ? " · 二级 " + secActive : ""}`;
+        badge.className = "badge locked";
+      }
+    }
+
+    const pendingPrimary = !!(cfgPrimary && active && cfgPrimary !== active);
+    // Only a saved secondary can be "pending": an empty value means "no
+    // secondary was ever asked for", which is not a mismatch with the kernel.
+    const pendingSecondary = !!(cfgPrimary && secSupported) && ((cfgSecondary || "") !== secActive);
+    const pending = present && (pendingPrimary || pendingSecondary);
+    const pendNote = $("zramPendingNote");
+    if (pendNote) pendNote.classList.toggle("show", pending);
+    const idleNote = $("zramNoIdleNote");
+    if (idleNote) idleNote.classList.toggle("show", present && !idleSupported);
+
+    // On an initialized device the only working path is "switch and reset",
+    // so the single button changes its label and warns before wiping swap.
+    const changed = !!pickedAlgo && (
+      pickedAlgo !== active ||
+      (secChoice || "") !== secActive ||
+      String(pickedPrio) !== cfgPrio
+    );
+    const applyBtn = $("btnZramApply");
+    if (applyBtn) applyBtn.textContent = initialized ? "切换并重置" : "应用";
+    lockBtn("btnZramApply", !present || !list.length || !pickedAlgo || (initialized && !changed));
+    lockBtn("btnRecompSave", !present);
+    lockBtn("btnZramReset", !present);
+    return pending;
+  }
+
+  function renderLevels(st) {
+    const present = !!(st.zstd && st.zstd.present);
+    const cur = (st.zstd && st.zstd.level) || "";
+    const chosen = (st.config && st.config.zstd_level) || "";
+    const secActive = (st.zram && st.zram.secondary_active) || "";
+    const grid = $("levelGrid");
+    grid.innerHTML = "";
+
+    $("zstdMissingBox").classList.toggle("hidden", present);
+    $("zstdInactiveNote").classList.toggle("hidden", !(present && secActive !== "zstd"));
+    lockBtn("btnZstdApply", !present);
+    lockBtn("btnZstdReset", !present);
+
+    if (!present) {
+      $("zstdBadge").textContent = "内核无此参数";
+      $("zstdBadge").className = "badge dynamic";
+      $("zstdLevel").textContent = "不可用";
+      $("zstdSub").textContent = "当前内核没有这个参数";
+      $("zstdSub").style.color = "var(--amber)";
+      return;
+    }
+
+    if (!pickedLevel) pickedLevel = chosen || cur;
+
+    FAST_LEVELS.concat(NORMAL_LEVELS).forEach((lv) => {
+      const b = document.createElement("button");
+      b.className = "level" + (FAST_LEVELS.indexOf(lv) >= 0 ? " fast" : "");
+      b.textContent = lv;
+      if (String(lv) === String(pickedLevel)) b.classList.add("active");
+      b.addEventListener("click", () => {
+        pickedLevel = String(lv);
+        renderLevels(lastState);
+      });
+      grid.appendChild(b);
+    });
+
+    $("zstdBadge").textContent = `当前 ${cur}`;
+    $("zstdBadge").className = "badge locked";
+    $("zstdLevel").textContent = cur || "--";
+    $("zstdSub").textContent = "负数为快速模式";
+    $("zstdSub").style.color = "var(--muted)";
+  }
+
+  function render(st, syncControls) {
+    lastState = st;
+
+    // backend badge
+    const backend = st.backend || "none";
+    const backendBadge = $("backendBadge");
+    if (backend === "kernel") {
+      backendBadge.textContent = "内核侧锁";
+      backendBadge.className = "badge locked";
+    } else if (backend === "bindmount") {
+      backendBadge.textContent = "bind-mount 兜底";
+      backendBadge.className = "badge dynamic";
+    } else {
+      backendBadge.textContent = "未锁定";
+      backendBadge.className = "badge off";
+    }
+    $("bindNote").classList.toggle("hidden", backend === "kernel");
+
+    // WSF
+    const locked = Number(st.wsf_locked) === 1;
+    const badge = $("lockBadge");
+    badge.textContent = locked ? "已全局固定" : "系统动态控制";
+    badge.className = "badge " + (locked ? "locked" : "dynamic");
+    $("effWsf").textContent = st.effective_wsf !== undefined && st.effective_wsf !== null ? st.effective_wsf : "--";
+
+    const pill = $("sinkPill");
+    if (locked && backend === "bindmount") {
+      const sink = st.sink_captured;
+      if (sink && Number(sink) !== Number(st.effective_wsf)) {
+        pill.textContent = `已拦截系统偷写: ${sink}`;
+        pill.className = "intercept-pill caught";
+      } else {
+        pill.textContent = `假墙值: ${sink || st.effective_wsf} (暂无偷写)`;
+        pill.className = "intercept-pill";
+      }
+    } else if (locked) {
+      pill.textContent = `内核锁定值: ${st.wsf_effective !== undefined ? st.wsf_effective : "--"}`;
+      pill.className = "intercept-pill";
+    } else {
+      pill.textContent = `节点当前值: ${st.wsf_node_read !== undefined ? st.wsf_node_read : "--"}`;
+      pill.className = "intercept-pill";
+    }
+
+    const zone = st.zone || {};
+    $("zMin").textContent = pagesToMiB(zone.min_pages);
+    $("zLow").textContent = pagesToMiB(zone.low_pages);
+    $("zHigh").textContent = pagesToMiB(zone.high_pages);
+
+    const mi = st.meminfo_kb || {};
+    const mt = Number(mi.total) || 1;
+    const ma = Number(mi.available) || 0;
+    const usedPct = Math.max(0, Math.min(100, (1 - ma / mt) * 100));
+    $("memAvailText").textContent = `MemAvailable: ${kbToGiB(ma)} / ${kbToGiB(mt)}`;
+    $("memPctText").textContent = `已用 ${usedPct.toFixed(1)}%`;
+    const bar = $("memBar");
+    bar.style.width = usedPct.toFixed(1) + "%";
+    bar.className = "bar-fill" + (usedPct >= 90 ? " danger" : usedPct >= 85 ? " warn" : "");
+
+    const freeCached = $("memFreeCached");
+    if (freeCached) freeCached.textContent = `free / cached: ${kbToGiB(mi.free)} / ${kbToGiB(mi.cached)}`;
+    // Swappiness: always show the value the kernel actually reads (it may be
+    // the sink value while the lock is active).
+    const swpRead = st.swappiness_read !== undefined && st.swappiness_read !== null
+      ? st.swappiness_read : "--";
+    $("swpCur").textContent = String(swpRead);
+    if (Number(st.swappiness_locked) === 1) {
+      const swpSink = st.swappiness_sink;
+      $("swpSub").textContent = (swpSink && Number(swpSink) !== Number(swpRead))
+        ? `已固定 · 已拦截写入: ${swpSink}`
+        : "已固定 · 假墙生效";
+      $("swpSub").style.color = (swpSink && Number(swpSink) !== Number(swpRead)) ? "var(--amber)" : "var(--muted)";
+    } else {
+      $("swpSub").textContent = "未锁定 · 系统动态";
+      $("swpSub").style.color = "var(--muted)";
+    }
+
+    // zram + cold-page daemon overview
+    const zr = st.zram || {};
+    if (Number(zr.present) === 1) {
+      $("zramSize").textContent = bytesToGiB(zr.disksize);
+      $("zramSizeSub").textContent = `已存 ${bytesToGiB(zr.orig_data_size)} → 压到 ${bytesToGiB(zr.compr_data_size)}`;
+      $("zramAlgo").textContent = `主 ${zr.active || "未知"} · 二级 ${zr.secondary_active || "无"}`;
+      $("zramAlgoSub").textContent = `可用 ${(zr.algorithms || []).length} 种 · ${Number(zr.swap_active) === 1 ? "swap 已启用" : "swap 未启用"}${Number(zr.initialized) === 1 ? " · 已初始化" : ""}`;
+    } else {
+      $("zramSize").textContent = "无";
+      $("zramSizeSub").textContent = "内核没有 zram";
+      $("zramAlgo").textContent = "无";
+      $("zramAlgoSub").textContent = "";
+    }
+    const cfgAll = st.config || {};
+    const daemonOn = Number(zr.daemon_running) === 1;
+    const daemonState = $("daemonStatusText");
+    if (daemonState) {
+      daemonState.textContent = daemonOn ? "运行中" : "未运行";
+      daemonState.style.color = daemonOn ? "var(--green)" : "var(--muted)";
+    }
+    const daemonSub = $("daemonSubText");
+    if (daemonSub) {
+      const secName = zr.secondary_active || "";
+      daemonSub.textContent = secName
+        ? `二级 ${secName} · 每 ${Number(cfgAll.recomp_interval) || 1800}s 一轮`
+        : "未配置二级压缩器，daemon 不常驻";
+    }
+
+    let zramPending = false;
+    try { zramPending = renderZram(st); } catch (e) { console.error("renderZram", e); }
+    $("pendingBox").classList.toggle("show", !!zramPending);
+
+    try { renderLevels(st); } catch (e) { console.error("renderLevels", e); }
+    try { renderMemcomp(st); } catch (e) { console.error("renderMemcomp", e); }
+
+    if (syncControls && st.config) {
+      $("wsfSlider").value = Math.min(400, Math.max(10, Number(st.config.wsf) || 150));
+      $("swpEnable").checked = Number(st.config.swappiness_enabled) === 1;
+      $("swpSlider").value = Math.min(200, Math.max(0, Number(st.config.swappiness) || 150));
+      $("swpLock").checked = Number(st.config.swappiness_lock) === 1;
+    }
+    updatePreview();
+  }
+
+  function renderMemcomp(st) {
+    const mc = st.memcomp || {};
+    const present = Number(mc.present) === 1;
+    $("memcompBadge").textContent = present ? "已启用" : "未启用";
+    $("memcompBadge").className = present ? "badge locked" : "badge off";
+    $("mcComp").textContent = present ? mc.compressor || "未知" : "--";
+    $("mcSwapEnt").textContent = present && mc.swapped_entries !== undefined ? mc.swapped_entries : "--";
+    $("mcOrig").textContent = present ? bytesToGiB(mc.orig_bytes) : "--";
+    $("mcCompr").textContent = present ? bytesToGiB(mc.compr_bytes) : "--";
+    $("memcompMissing").classList.toggle("hidden", present);
+  }
+
+  // The busy flag must not clobber the per-control state render() computes:
+  // when a command finished, setBusy(false) used to re-enable every button,
+  // including the ones that must stay disabled.  lockBtn() records the
+  // logical state and setBusy() only overrides it while a command runs.
+  let busy = false;
+
+  function lockBtn(id, locked) {
+    const el = $(id);
+    if (!el) return;
+    el._locked = !!locked;
+    el.disabled = busy || !!locked;
+  }
+
+  function setBusy(b) {
+    busy = !!b;
+    ["btnApply", "btnUnlock", "btnRefresh", "btnZramApply", "btnZramReset", "btnZstdApply", "btnZstdReset", "btnRecompSave"]
+      .forEach((id) => {
+        const el = $(id);
+        if (el) el.disabled = busy || !!el._locked;
+      });
+  }
+
+  async function refresh(syncControls) {
+    setBusy(true);
+    try {
+      const data = await runCtl("status");
+      render(data, syncControls);
+    } catch (e) {
+      toast("读取失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doApply() {
+    setBusy(true);
+    try {
+      const wsf = Number($("wsfSlider").value) || 150;
+      const swpEn = $("swpEnable").checked ? 1 : 0;
+      const swp = Number($("swpSlider").value) || 150;
+      const swpLock = $("swpLock").checked ? 1 : 0;
+      // The WSF part is applied first; the zram and zstd parts have their own
+      // buttons because they can fail for reasons of their own.
+      const data = await runCtl(`apply ${wsf} ${swpEn} ${swp} ${swpLock}`);
+      render(data, false);
+      const lockedValue = data.wsf_effective || data.effective_wsf;
+      toast(`已固定 WSF=${lockedValue}（开机会自动恢复）`);
+    } catch (e) {
+      toast("应用失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doUnlock() {
+    const ok = window.confirm(
+      "取消 WSF / swappiness 固定？\n\n" +
+      "这只会解除 WSF 与 swappiness 的固定，重启后不再重新固定。\n\n" +
+      "压缩器、冷页参数与 zstd 等级会原样保留，冷页 daemon 继续运行；要清除它们请用 zram 卡里的「清除压缩器设置」。\n\n" +
+      "确定继续？"
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const data = await runCtl("unlock 70");
+      // The compressor setup survives "unlock": resync the local picks with
+      // the configuration that is still saved.
+      pickedAlgo = (data.config && data.config.zram_algo) || "";
+      pickedAlgo2 = null;
+      pickedPrio = "";
+      recompDirty = false;
+      render(data, false);
+      toast("已取消固定：WSF/swappiness 已解锁，压缩器设置与冷页 daemon 保留");
+    } catch (e) {
+      toast("取消失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doZramReset() {
+    const st0 = lastState || {};
+    const zr = st0.zram || {};
+    const usedMiB = (Number(zr.orig_data_size) || 0) / 1048576;
+    const initialized = Number(zr.initialized) === 1;
+    const ok = window.confirm(
+      "清除压缩器设置并回到内核默认？\n\n" +
+      "主压缩器回到内核默认、二级压缩器清空，冷页重压缩 daemon 停止，zstd 等级回到 3，保存的设置一并删除。\n\n" +
+      (initialized
+        ? `这需要重建 zram，会丢弃当前 swap 内容（当前已存 ${usedMiB.toFixed(0)} MiB）。\n\n`
+        : "") +
+      "WSF / swappiness 的固定不受影响。\n\n确定继续？"
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const data = await runCtl("zram-reset");
+      pickedAlgo = "";
+      pickedAlgo2 = null;
+      pickedPrio = "";
+      pickedLevel = "";
+      recompDirty = false;
+      render(data, false);
+      const got = data.zram || {};
+      toast(`${initialized ? "已回到内核默认压缩器 " + (got.active || "?") + "（swap 内容已丢弃）" : "已清除压缩器设置"} · 二级已清空 · daemon 已停止 · zstd 等级已回到 3`);
+    } catch (e) {
+      toast("清除失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+      refresh(false);
+    }
+  }
+
+  async function doZramApply() {
+    const st0 = lastState || {};
+    const zr = st0.zram || {};
+    const cfgZ = st0.config || {};
+    const initialized = Number(zr.initialized) === 1;
+    if (!pickedAlgo) {
+      toast("先选一个主压缩器", true);
+      return;
+    }
+    const sec = pickedAlgo2 === null ? (cfgZ.zram_algo2 || "") : pickedAlgo2;
+    if (sec && sec === pickedAlgo) {
+      toast("二级压缩器不能和主压缩器相同", true);
+      return;
+    }
+    const prio = String(pickedPrio || cfgZ.zram_algo2_prio || 1);
+    if (initialized) {
+      const usedMiB = (Number(zr.orig_data_size) || 0) / 1048576;
+      const ok = window.confirm(
+        "切换压缩器并重置 zram？\n\n" +
+        `这会重建 zram 并丢弃当前 swap 内容（当前已存 ${usedMiB.toFixed(0)} MiB）。\n\n` +
+        `将应用：主 ${pickedAlgo} · 二级 ${sec || "无"} · 优先级 ${prio}\n\n` +
+        "内核只允许在 zram 为空时更换压缩器，所以会先 swapoff、重置 zram、恢复容量再重新 swapon。\n\n" +
+        "确定继续？"
+      );
+      if (!ok) return;
+    }
+    setBusy(true);
+    try {
+      const data = await runCtl(`zram-config ${pickedAlgo} ${sec || "-"} ${prio} ${initialized ? 1 : 0}`);
+      pickedAlgo = "";
+      pickedAlgo2 = null;
+      pickedPrio = "";
+      render(data, false);
+      const got = data.zram || {};
+      toast(initialized
+        ? `已切换：主 ${got.active || "?"} · 二级 ${got.secondary_active || "无"}（swap 内容已丢弃）`
+        : "已应用压缩器配置（开机会自动恢复）");
+    } catch (e) {
+      toast("应用失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+      refresh(false);
+    }
+  }
+
+  // The cold-page knobs only touch the config file: no reset, no device
+  // write.  The daemon re-reads the config on every pass.
+  async function doRecompSave() {
+    const idle = Math.max(60, Math.floor(Number($("recompIdle").value) || 0) || 3600);
+    const threshRaw = String($("recompThresh").value || "").trim();
+    const thresh = threshRaw === "" ? 2048 : Math.max(0, Math.floor(Number(threshRaw) || 0));
+    const interval = Math.max(60, Math.floor(Number($("recompInterval").value) || 0) || 1800);
+    setBusy(true);
+    try {
+      await runCtl(`cfg-set recomp_idle ${idle}`);
+      await runCtl(`cfg-set recomp_thresh ${thresh}`);
+      const data = await runCtl(`cfg-set recomp_interval ${interval}`);
+      recompDirty = false;
+      $("recompIdle").value = String(idle);
+      $("recompThresh").value = String(thresh);
+      $("recompInterval").value = String(interval);
+      render(data, false);
+      toast(`冷页参数已保存：idle ${idle}s · 阈值 ${thresh}B · 周期 ${interval}s（daemon 下一轮生效）`);
+    } catch (e) {
+      toast("保存失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doZstdApply() {
+    if (!pickedLevel) {
+      toast("先选一个等级", true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const data = await runCtl(`zstd-apply ${pickedLevel}`);
+      pickedLevel = "";
+      render(data, false);
+      toast(`zstd 等级已设为 ${data.zstd.level}`);
+    } catch (e) {
+      toast("设置失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doZstdReset() {
+    setBusy(true);
+    try {
+      const data = await runCtl("zstd-apply 3");
+      pickedLevel = "";
+      render(data, false);
+      toast("zstd 等级已恢复为默认 3");
+    } catch (e) {
+      toast("恢复失败: " + e.message, true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  $("btnRefresh").addEventListener("click", () => refresh(false));
+  $("btnApply").addEventListener("click", doApply);
+  $("btnUnlock").addEventListener("click", doUnlock);
+  $("btnZramApply").addEventListener("click", doZramApply);
+  $("btnRecompSave").addEventListener("click", doRecompSave);
+  $("btnZramReset").addEventListener("click", doZramReset);
+  $("btnZstdApply").addEventListener("click", doZstdApply);
+  $("btnZstdReset").addEventListener("click", doZstdReset);
+  ["recompIdle", "recompThresh", "recompInterval"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("input", () => { recompDirty = true; });
+  });
+  $("wsfSlider").addEventListener("input", updatePreview);
+  $("swpSlider").addEventListener("input", updatePreview);
+  $("swpEnable").addEventListener("change", updatePreview);
+  document.querySelectorAll(".preset").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("wsfSlider").value = btn.dataset.wsf;
+      updatePreview();
+    });
+  });
+
+  updatePreview();
+  if (hasBridge()) {
+    refresh(true);
+  } else {
+    $("backendBadge").textContent = "预览模式";
+    $("backendBadge").className = "badge off";
+    toast("请在 KernelSU / SukiSU 模块 WebUI 中打开", true);
+  }
+})();
+</script>
+</body>
+</html>

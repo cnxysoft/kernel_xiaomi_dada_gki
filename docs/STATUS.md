@@ -1,123 +1,125 @@
-# 仓库现状（2026-12-09 09:4x 快照）
+# 仓库状态快照（2026-12-09 16:20，交接点）
 
-这是一份时点快照，不是长期文档：记录 2026-12-09 上午这一轮工作结束时的
-仓库、分支、CI、真机与待办状态。上一版（08:0x 接管点）的问题——AVB
-footer 未入库、`main` 未推送、bootfix 未合并——在本轮全部闭环，结论见 §2。
+> 本文件记录「此刻」的事实，供下一次接手（人或 AI）直接续上。历史细节见
+> `docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、`docs/KPM.md`、`docs/KPM-LKM.md`、
+> `docs/EXTENSIONS.md`、`docs/MEMCOMP.md`、`docs/OTA-KEEP-KERNEL.md`、
+> `docs/mem-control-module.md`。
 
-## 1. 一句话结论
+## 一句话
 
-`main` 已带上 AVB footer 打包流水线（`34c5d61`）并推送；四个分支
-（zram 双压缩、memcomp 6.6、SukiSU 扩展、LZ4 调研）都在 CI 上编译通过；
-bootfix 遗留的 6.25 GiB 证据与临时目录已清理，唯一证据已归档到
-`artifacts/evidence/bootfix/`。设备（`82481a60`）当前未连 adb，因此
-「扩展整页不支持」和「Mem Control WebUI 空面板」这两个运行期修复只完成了
-静态验证，**还需要一次真机复验**。
+`main`（`9263f6f`）是**能刷、能开机、带 AVB footer、header v4、六项扩展里五项可用、
+已接入 KPM 的 LKM 通路、并自带 Mem Control 模块 v2.1.4** 的内核；zram 双重压缩
+（主 + 二级 + 冷页 daemon）不再需要独立分支，由模块在新内核上直接管理；
+memcomp 仍只到编译与离机审查。
 
-## 2. 本轮闭环的事
+## 主线（origin/main = `9263f6f`）
 
-- **AVB footer 入库**：`scripts/add_avb_footer.sh`（138 行）、
-  `scripts/check_avb_footer.py`（438 行）、`scripts/selftest_avb_footer.sh`
-  （188 行）、`scripts/vendor/avbtool.py`（pin 上游 `0cf9e8f7`，sha256
-  `e5a664a3…`）、`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、以及
-  `80_package.sh` / `mkbootimg.py` / `selftest_bootimg.sh` / workflow /
-  `FLASHING.md` / `README.md` 的接入，共 15 文件 +6461/−207。旧的
-  `vbmeta_disabled.img` 路线已删。
-- **自检**：`scripts/selftest_bootimg.sh` 与 `scripts/selftest_avb_footer.sh`
-  本机全过（含 8 组正反例）；对 `artifacts/final-48169829979/boot-stockheader.img`
-  现场打包得到 **100663296 B / sha256 `888320a5…`**，与真机验证过的镜像逐字节一致。
-- **CI 产物复核**：run `48202132336` 的 `boot.img` 是 100663296 B，
-  footer 版本 1.0、`Algorithm: NONE`、`Salt: ce29c2b6…`、
-  `Rollback Index: 1790812800`，三个 build prop（`os_version=15`、
-  `fingerprint=Xiaomi/dada/dada:15/AQ3A.250226.002/OS4.0.4.0.XOCCN`、
-  `security_patch=2026-10-01`）齐全。
-- **bootfix 清理**：`git worktree remove --force` + 删已合并分支
-  `fix/boot-image-and-module-load`，释放 **6.25 GiB**；真机证据
-  `evidence-v2-device.txt`、93 份调试日志、原版根因文档与脚本归档到
-  `artifacts/evidence/bootfix/`；`docs/KMI.md` 中指向已删目录的两处已改写。
-- **清理审计 A 阶段**：另外释放 1.05 GiB（`.tmp_modules`、四份过期 CI 产物、
-  旧 Image/boot.img 等），`artifacts/final-48169829979/avb-footer/` 完好保留。
-- **`.gitignore`**：补 `.work/` 与 `.agents/`。
+| 提交 | 内容 |
+|---|---|
+| `34c5d61` | AVB footer 进打包流水线（`scripts/add_avb_footer.sh`、`vendor/avbtool.py`、`check_avb_footer.py`、文档） |
+| `ddd6366` | boot header 必须是 **v4**（dada 引导器拒绝 v3，v3 会回 fastboot） |
+| `a1d3776` | 合并 `feat/sukisu-ext-full`：六项 extension handler、真实版本串 `v32680-<sha8>@<branch>` |
+| `24e28b3` | KPM 线启动时的状态文档 |
+| `17e4dad` | 合并 `feat/kpm-lkm`：KernelPatch 以 LKM 形式构建、KPM-only 初始化、SukiSU 魔数桥 shim |
+| `c081f0f` | `CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y`（冷页重压缩需要的 idle 节点） |
+| `4151cec` | 状态快照刷新（KPM + 模块） |
+| `dbcdc27` | 合并 `feat/mem-control-module`：Mem Control v2.1.2 |
+| `9263f6f` | 合并 v2.1.4：重置真正回内核默认、解锁恢复 swappiness=100、运行时改压缩器即重启 daemon、破坏性按钮移到卡片底部红色 |
 
-## 3. 提交与分支
+- 内核侧的 zram 能力（都在 main 的 `config/dada.config`）：`CONFIG_ZRAM_MULTI_COMP=y`、
+  `CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y`、`CONFIG_ZRAM_DEF_COMP_LZ4KD=y`；
+  zstd 负等级来自 `patches/0002-crypto-zstd-negative-compression-level.patch`。
+- 设备侧验证过的 `boot.img`（均为 100663296 B、header v4、AVB footer 通过）：
+  - main `48246274442`（`c081f0f`）：`38da6f8b…`，带 ACTIME；
+  - ext 分支 `48215339000`：`e57ba4c8…`（扩展 5 项可用）；
+  - ext-full `48220294055`：`1d30c328…`（六项扩展全注册，KPM 仍 NOT_SUPPORTED）；
+  - zram 分支 `48235138166`：`bbe054bd…`（设备当前内核即它）。
+- 真机：`6.6.144-android15-8-4k`、`boot_completed=1`、609 个模块加载。
 
-| 引用 | 内容 | 状态 |
-| --- | --- | --- |
-| `main` @ `c1008a2`（本文提交后更新） | AVB 流水线、config 修复、清理文档 | 本地，未推 |
-| `origin/main` @ `34c5d61` | 同上减去 `c1008a2` | 已推 |
-| `feat/zram-multicomp` @ `5b7fac5` | zram 双压缩（zstd 二级 + 空闲重压守护） | 已推，CI 绿 |
-| `feat/memcomp-6.6` @ `ff8c47b` | memcomp 6.6 回移（阶段一，含 CI 开关） | 已推，CI 绿 |
-| `feat/sukisu-ext` @ `fea0138` | 0008 extension 静态表换成注册表 + 三个 handler | 已推，CI 绿 |
-| `feat/lz4-analysis` @ `07ad5f5` | `docs/LZ4-STACK.md` 与候选配置/基准脚本 | 已推，纯文档 |
-| `feat/mem-control-module` @ `c7d3e01` | Mem Control WebUI 空面板修复（v2.0.1） | 本地，未推 |
+## 分支与 worktree
 
-仍存在的旧 worktree：`exp`、`fix`、`fix2`、`mainmerge`、`memcomp`、`wsf`
-（共约 25 MiB，分支均已合并或已废弃），以及四个活跃分支和本 worktree。
+| 分支 | 状态 | 说明 |
+|---|---|---|
+| `feat/kpm-lkm` | **已合 main** `17e4dad` | CI 输入 `use_kpm=true use_kpm_lkm=true`；产物 `kernelpatch.ko` |
+| `feat/mem-control-module` | **已合 main**（v2.1.4，`9263f6f`） | 模块源码 + WebUI + 文档；`artifacts/mem_control-v2.1.4.zip` |
+| `feat/zram-multicomp` | **退役**（功能被模块接管） | 独立的 `scripts/zram-multicomp.sh` 不再部署；内核配置已进 main |
+| `feat/memcomp-6.6` | 仅编译验证 | 构建期断言 + 上机验证清单已进 `docs/MEMCOMP-6.6-BACKPORT.md` |
+| `feat/ota-keep-kernel` | 真机往返验证 | `scripts/ota-keep-kernel.sh`（status/stage/restore），未合 main |
+| `feat/version-meta` / `feat/version-ext` | 已合入 | 版本串注入 |
+| `feat/wsf-silent-lock` / `feat/memcomp-experiment` | 待取舍 | 旧实验分支 |
 
-## 4. CI（workflow_dispatch，托管 runner）
+## 设备现状（USB `82481a60`，小米 15 / dada）
 
-| run | 分支 | 结果 | 备注 |
-| --- | --- | --- | --- |
-| `48202132336` | `main` | ✅ 14m41s | 产物带 AVB footer，见 §2 |
-| `48202434807` | `feat/zram-multicomp` | ✅ 13m35s | `config` 里 `ZRAM_MULTI_COMP=y`、`ZRAM_TRACK_ENTRY_ACTIME=y`、`ZRAM_DEF_COMP="lz4kd"` |
-| `48203430774` | `feat/sukisu-ext` | ✅ 20m15s | 构建日志出现 `the extension registry … are in`；镜像里有 `ksu_extension_*`/`ksu_version_spoof*` 字符串 |
-| `48203725303` | `feat/memcomp-6.6` | ✅ 12m24s | `use_memcomp=true`；`MEMCOMP=y`、`ZRAM` 不带（`ZSWAP` 也不带） |
-| `48202377383` | `feat/memcomp-6.6` | ❌ 4m57s | 0006 补丁遗留 6.12 的 `struct page *page`，`-Werror` 报 unused variable；已删并重跑 |
-| `48169829979` | `main` | ✅ 13m3s | 设备当前内核的来源（`93d4958` + 本地 AVB footer） |
+- slot `_a`；`/proc/version` = `6.6.144-android15-8-4k ... #1 SMP PREEMPT Wed Dec 9
+  05:20:59 UTC 2026`（zram 分支内核，配置与 main 等价）；boot_b 原厂 `7935a651…`。
+- zram：当前为**全默认**状态 —— `comp_algorithm` 主 `[lz4kd]`、`recomp_algorithm` 空、
+  disksize 17179869184、swap 已启用、daemon 未运行。
+- Mem Control **v2.1.4**（live 文件已覆盖，免重启）：`ENABLED=0`、WSF 70 /
+  swappiness 100；压缩器设置已清空。语义：应用即持久化，取消固定只还原 WSF/swappiness，
+  「清除压缩器设置」才是压缩层面的全还原（会重建 zram、丢 swap 内容）。
+- SuSFS uname spoof 生效（`uname -r` 6.6.118…）；扩展五项由 `ksud extension list` 查。
 
-`Build_Kernel.yml` 只有 `workflow_dispatch` 触发，push 不会自动构建。
+## KPM 线（LKM 方案，已通）
 
-## 5. 真机现状（最后一次采样）
+- 不再静态 patch Image（kpimg 方案需要 NDK，已放弃）；改为 CI 里对 vendor 树外编
+  `kernelpatch.ko`（`scripts/65_build_kp_lkm.sh`，基于 bmax121 upstream `lkm/`
+  @`48c21d793958`），同次构建保证 vermagic 一致。
+- SukiSU 魔数桥：`patches/kernelpatch-lkm/sukisu_shim.c`（ABI v2，probe 返回 **2**）。
+- **KPM-only**：`patches/kernelpatch-lkm/0002-kpm-only-init.patch` 把 supercall /
+  sucompat / manager / rename 钩子全部编译掉（`KP_LKM_KPM_ONLY=1`），只保留 hook
+  引擎 + kallsyms + `kp_kpm_*` + shim 符号，所以**不会再抢 su 通道**、`rmmod` 可回退。
+- 真机实测（ko sha256 `9ad6b7cf…`、1571240 B、vermagic 匹配）：
+  `insmod` rc=0、dmesg `kpm-only: su hooks skipped`、`sukisu_kpm_supercall_install
+  done: 0`、`KernelPatch LKM ready`；`su -c id` 仍是 `uid=0 u:r:ksu:s0`；
+  `ksud kpm list` **返回空列表（不再 -95）**；`rmmod kernelpatch` rc=0，之后
+  `ksud kpm list` 回到 -95（说明桥已卸）。
+- 仍需：真正的 `.kpm` 模块加载验证（需要 KP SDK 编一个 demo），以及是否把
+  KPM 作为默认构建项的决策。
 
-机型 24129PN74C（dada），Android 15/AQ3A.250226.002，adb `82481a60`。
-内核 `6.6.144-android15-8-4k`，`boot_completed=1`，slot `_a`，green；
-`su -c id` = `uid=0 u:r=ksu:s0`；`/proc/modules` 609 项；`zram0` `[lz4kd]`；
-`boot_a` 尾部有 `AVBf`；管理器加冕 `uid=10136`。
+## CI
 
-A/B 事实：`boot_a` 是我们打了 footer 的镜像（sha256 `888320a5…`），
-`boot_b` 与 `vbmeta_a` 保持原厂未动；`init_boot a` 是 SukiSU 修补版、
-`init_boot b` 是原版——**回退到 b slot 会失去 KSU**。
+所有已派发的 run 均成功：main `48246274442`、ext `48215339000` / `48220294055` /
+`48222962422` / `48228426012`、KPM `48235100714` / `48238504404`、zram
+`48219130415` / `48235138166`、memcomp `48219147735` / `48232203738`。
+`Build_Kernel.yml` 仅 `workflow_dispatch` 触发，push 不会自动构建。
 
-`kptr_restrict=2`、`dmesg_restrict=1`，手工 kallsyms 探针不可用（内核态不受影响）。
+## 进行中
 
-**当前设备离线**（`adb devices` 为空），以下两项待复验：
-1. `feat/sukisu-ext` 的 CI 产物刷入后，管理器扩展页应不再是整页「不支持」；
-2. Mem Control v2.0.1（`artifacts/mem_control-v2.0.1.zip`，sha256
-   `332255bd…`）刷入后 zram/swappiness/zstd 面板应有数值。
+- `memctl-logic-audit`：Mem Control 操作逻辑独立审计（只读），报告将落
+  `artifacts/recon/memctl-logic-audit.md`；P0/P1 修完后出 v2.1.5。
 
-## 6. LZ4 调研结论（`docs/LZ4-STACK.md`）
+## 待用户决定 / 下一步
 
-- 默认 swap 路径完全不经过 `lib/lz4`：`crypto/lz4kd.c` 走华为自有
-  `lib/lz4kd/lz4kd_decode.c`，与 LZ4 block 格式不兼容，NEON 拿不到 bitstream。
-  参考补丁只加速 `crypto/lz4.c`、`crypto/lz4hc.c`、`fs/incfs/`，其中 incfs
-  本内核没开。
-- `LZ4 1.10` 的 +60% 是 CLI 多线程重叠 I/O，库级只有 HC 压缩 +5%，没有
-  「块级解压更快」的声明。**所以「升 1.10 提速 zram 解压」不成立。**
-- KMI 唯一缺口：`LZ4_resetStreamHC` 未导出，且 `LZ4_streamHC_t` +8 B；
-  因 `config/oem-module-symbols.txt` 不含 LZ4 符号、两底座都跳过 CRC 比对，
-  属合规瑕疵而非开机红线。
-- 最大单点风险：厂商树把 zram 解压失败改成 `panic()`，asm 边界 bug 会黑屏。
-- 决策：**只做 P0（设备侧 `bench_zram_algos.sh` 量 lz4 后端占比），
-  暂不做 P1/P2**；NEON 与全量 1.10 均不进主线。
+1. **是否刷 main 产物**：设备现在跑 zram 分支内核（功能等价），main
+   `48246274442` 的 `38da6f8b…` 可直接换，刷完回到「主线内核 + 主线模块」。
+2. **mem-control 审计结果**：P0/P1 修完再升 v2.1.5；算法 chip 排布 TODO 仍开着。
+3. **memcomp**：离机审查 3 个 P1（无可用压缩器时静默无 swap、direct reclaim 同步压缩、
+   无 `/dev/block/zram0`）已记入 `artifacts/recon/memcomp-verify.md`，上机前先读。
+4. **KPM**：要不要编 demo `.kpm`、要不要默认带上 LKM。
+5. `feat/wsf-silent-lock`、`feat/memcomp-experiment` 取舍；`feat/ota-keep-kernel`
+   是否合 main。
 
-## 7. 待办（按优先级）
+## 快速上手命令
 
-1. **真机复验**（设备连上 adb 或用户自己动手）：扩展页、Mem Control 面板。
-2. `main` 推送 `c1008a2`（清理文档 + 本文）。
-3. 扩展补丁真机通过后，把 `feat/sukisu-ext` 合入 `main`；再谈
-   `cpu_spoof`（id 1）与 `dynamic_manager`（id 3）的独立补丁（默认关）。
-4. zram 双压缩：真机验证 idle 重压与回退路径后合入 `main`。
-5. memcomp：阶段 A 编译已过，阶段 B（真机 uffd 对拍）/C（默认启用）待定；
-   真机未验证前不设默认。
-6. 旧 worktree（`exp`/`fix`/`fix2`/`mainmerge`/`memcomp`/`wsf`）与
-   `feat/wsf-silent-lock` 的收尾移除；`.work/` 236 MiB 待确认后删除。
-7. Mem Control 模块若确认可用，考虑把 `modules/mem-control` 合入 `main`。
+```bash
+# 主线构建
+gh workflow run Build_Kernel.yml --ref main
 
-## 8. 证据位置
+# 带 KPM 的 LKM（产物是 kernelpatch.ko，内核镜像不变）
+gh workflow run Build_Kernel.yml --ref main -f use_kpm=true -f use_kpm_lkm=true
 
-- AVB 真机与对照实验：`artifacts/evidence/bootfix/`（含
-  `BOOT_FROM_PARTITION_ROOTCAUSE.original.md`、`add_avb_footer.original.sh`、
-  `logs/`、`evidence-v2-device.txt`）。
-- 清理审计：`artifacts/recon/cleanup.md`；扩展差距：`artifacts/recon/ext-handlers.md`；
-  LZ4 抓取：`artifacts/recon/lz4/`；memcomp 三方源码：`artifacts/recon/memcomp/`。
-- CI 产物：`artifacts/ci-48202132336/`、`ci-48202434807/`、`ci-48203430774/`、
-  `ci-48203725303/`；最终 AVB 镜像：`artifacts/final-48169829979/avb-footer/`。
+# 校验产物
+python scripts/check_avb_footer.py boot.img
+bash scripts/selftest_bootimg.sh
+bash scripts/selftest_avb_footer.sh
+
+# 刷机（boot_a）
+fastboot flash boot_a boot.img && fastboot reboot
+
+# OTA 前把我们的内核装到空闲槽
+bash scripts/ota-keep-kernel.sh status
+bash scripts/ota-keep-kernel.sh stage boot.img --yes
+
+# Mem Control（设备上）
+sh /data/adb/modules/mem_control/bin/memctl.sh status
+```

@@ -99,6 +99,24 @@
 > 枚举出名为 **`KPM`** 的处理器、`do_kpm` 的内核地址可解析、
 > KPM 调用**确实到达了实现**（返回 `-EOPNOTSUPP`，因为设备上没有
 > **KernelPatch (KP)** —— 上游设计如此）。详见 [docs/KPM.md](docs/KPM.md)。
+>
+> 同一天还把管理器的「扩展功能」页打通了：`0008` 只给 extension 接口塞了
+> 一张**一个条目**的静态表（只有 KPM），所以管理器枚举出来六项全是
+> `supported=0`，整页显示「不支持」。`patches/vendor/0010-*.patch` 把这张表
+> 换成 **SukiSU-Nova 的 handler 注册表**，注册了树里能兑现的三个扩展：
+> **`susfs`**（存根，告诉管理器「SUSFS 在工作」）、**`umount_paths`**
+> （只补管理器要的 `LIST`，增删仍走旧 ioctl）、**`version_spoof`**
+> （`GET`/`SET`/`RESET`，并接上 `GET_INFO` 与新增的 `GET_FULL_VERSION`）；
+> `patches/vendor/0011-*.patch` 再把剩下的两个补上：**`cpu_spoof`**
+> （按管理器下发的 `cpu_index/midr/bogomips/hwcap/hwcap2` 改写
+> `cpu_data[].reg_midr`、`loops_per_jiffy`、`elf_hwcap`、vDSO 时钟模式，
+> 与 erratum `1418040` 的 cpucap 位）与 **`dynamic_manager`**
+> （`STICKY|PERSIST`，管 `/data/adb/ksu/.dynamic_managers`，允许管理器把
+> 额外的 (包名, 证书长度, sha256, uid) 记进内核当管理器）。
+> 至此 `uapi/extension.h` 的 **6 个 id 全部有 handler**，管理器看到「6/6 支持」；
+> 唯一仍有外部依赖的是 KPM 的实际加载（要设备上有 KernelPatch）。
+> 支持矩阵、每个扩展的 caps/操作、怎么新增扩展、与上游差异、KPM 三条路线
+> 的工程量评估，全部见 [docs/EXTENSIONS.md](docs/EXTENSIONS.md)。
 
 ---
 
@@ -112,6 +130,7 @@
 | **root 实现** | ✅ 树**自带**的 KernelSU（官方 KernelSU 内核 + SukiSU supercall 布局 + 小米 selinux hide） | ✅ 上游 `SukiSU-Nova/SukiSU-Nova` `builtin` 分支，固定 `6c5603f0` |
 | **SUSFS**（root 隐藏） | ✅ 树自带的 **v2.3.0** | ✅ `gitlab.com/simonpunk/susfs4ksu` `gki-android15-6.6`，固定 `8224c73` |
 | **KPM** | ✅ **移植**进树自带实现（`patches/vendor/0008-*.patch`），含 SukiSU-Nova 的统一 extension ioctl 与 UAPI 6 | ✅ 上游 SukiSU-Nova 自带 |
+| **扩展功能**（管理器「扩展」页） | ✅ **注册表 + 六个 handler**（`0010` 注册 `susfs`/`umount_paths`/`version_spoof`，`0011` 补 `cpu_spoof`/`dynamic_manager`；KPM 沿用 `0008`）。见 [docs/EXTENSIONS.md](docs/EXTENSIONS.md) | ✅ 上游自带六个 handler |
 | **纯 lz4kd zram** | ✅ 默认开（zram 编进内核，默认压缩器 `lz4kd`） | ✅ 默认开 |
 | **zstd 负压缩等级** | ✅ 默认开（补丁 `0002` 只把写死的 level 3 换成带 clamp 的 module param，**默认行为与原厂一致**） | ✅ 默认开 |
 | **WSF 防降级锁** | ⚠️ 实验性、默认关（见下表） | ⚠️ 实验性、默认关（见下表） |
@@ -360,6 +379,8 @@ patches/0002-...zstd-negative.patch  zstd 负压缩等级
 patches/0003-...wsf-antidowngrade.patch  WSF 防降级锁（实验性，默认不编译）
 patches/vendor/0008-...kpm.patch     厂商底座：KPM + 统一 extension ioctl + UAPI 6
 patches/vendor/0009-...manager.patch  厂商底座：按签名加冕管理器 + 正确的管理器包名
+patches/vendor/0010-...extensions.patch 厂商底座：extension handler 注册表 + susfs / umount_paths / version_spoof
+patches/vendor/0011-...cpu-spoof-dynamic-manager.patch 厂商底座：cpu_spoof + dynamic_manager handler（6/6 覆盖）
 patches/memcomp/0001..0006-*.patch   memcomp 6.6 回移补丁骨架（实验，ZRAM=n 路线）
 config/vendor*.config                厂商底座各特性的配置片段
 config/vendor-memcomp.config         memcomp 片段（含 ZRAM=n / ZSWAP=n / 链长 16）
@@ -388,6 +409,7 @@ scripts/ksu_supercall_probe.c        真机探针：直接调 KernelSU supercall
 scripts/build_ksu_probe.sh           编译上面那支探针（freestanding arm64）
 docs/KMI.md                          模块兼容性与 KMI 说明（含真机启动失败排查记录）
 docs/KPM.md                          KPM 移植、统一 extension ioctl 与 UAPI 6 说明
+docs/EXTENSIONS.md                   扩展功能框架与六个 handler（含 cpu_spoof / dynamic_manager / KPM 评估）说明
 docs/FLASHING.md                     刷机、备份、回退与验证清单
 docs/BOOT_FROM_PARTITION_ROOTCAUSE.md  boot 分区 AVB footer 根因、对照矩阵与刷入配方
 docs/WSF.md                          WSF 防降级锁说明
@@ -429,6 +451,10 @@ docs/MEMCOMP-6.6-BACKPORT.md         memcomp 6.6 回移：源码、API 对照、
   新增的 handler 逐个在 `System.map` 里核对过
   （`ksu_extension_ioctl`、`do_kpm`、`do_lookup_symbols`、`do_wsf_unlock`、
   `sukisu_kpm_bridge`）；
+- **扩展覆盖已到 6/6**：`0011` 之后 `ksu_extension_register_all()` 注册
+  KPM / cpu_spoof / umount_paths / dynamic_manager / susfs / version_spoof；
+  四支补丁（0008→0011）从干净厂商树顺序 `patch -p1 -F 3` 应用全绿、零
+  offset/fuzz，应用结果与开发树逐字节相同（`diff -r` 无输出）；
 - 管理器侧的 ABI 已对着 `SukiSU-Nova/SukiSU-Nova` 的源码逐条核对：
   `ksud` 的 KPM 入口只有 `extension_io(KSU_EXTENSION_KPM, ...)` 一条，
   ABI 探测用 `KSU_EXTENSION_ABI`、处理器枚举用 `KSU_EXTENSION_ENUM`，
@@ -459,6 +485,9 @@ docs/MEMCOMP-6.6-BACKPORT.md         memcomp 6.6 回移：源码、API 对照、
 - **KPM 的实际加载（装 `.kpm`）还没验证**：内核侧到 `do_kpm()` 的整条路已经通了，
   但 KPM 的对端是 **KernelPatch (KP)**，设备上没有 KP，所以内核按设计返回
   `-EOPNOTSUPP`。装了 KP 之后能不能真的加载模块，要另外验；
+- **扩展面板的真机行为还没验证**：`cpu_spoof` 下发后 CPU 身份是否真的变了、
+  `dynamic_manager` 开启后自签管理器能否拿到管理器身份、6 个卡片是否都显示
+  「已支持」，都要刷机后才能确认；
 - **管理器 UI 侧还没验证**：`0009` 修的是「内核把管理器加冕」这一关，
   刷上之后要用同一支探针复查 `KSU_IOCTL_GET_MANAGER_APPID` 返回
   `10136`（`com.sukisu.nova` 的 uid），再确认管理器 UI 不再显示「未安装」；
