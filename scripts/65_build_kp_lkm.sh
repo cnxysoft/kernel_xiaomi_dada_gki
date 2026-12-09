@@ -153,6 +153,22 @@ grep -q 'static inline hook_err_t hook_wrap1' "${KP_SRC}/kernel/include/hook.h" 
 	|| die "hook_wrap1 is missing from ${KP_SRC}/kernel/include/hook.h"
 log "KernelPatch source at ${ACTUAL} (version $(sed -n 's/^[[:space:]]*#define[[:space:]]*VERSION[[:space:]]*//p' "${KP_SRC}/version" | head -n1 | tr -d '\r'))"
 
+# ------------------------------------------------------------- SukiSU shim
+# The upstream module exposes the KernelPatch supercall, but drivers/kernelsu
+# talks to SukiSU's bridge instead: magic 0x53554b504d000002, op 0 = probe
+# (must answer 2), file loads for the KPM ops.  The shim patch adds that
+# translation layer inside the module, so the front end needs no change.  It is
+# applied to the pinned KernelPatch tree, which stays pristine in the checkout.
+KP_SHIM_PATCH="${KP_SHIM_PATCH:-${REPO_ROOT}/patches/kernelpatch-lkm/sukisu_shim.patch}"
+require_file "${KP_SHIM_PATCH}" "the SukiSU shim patch"
+log "applying ${KP_SHIM_PATCH##*/}"
+git -C "${KP_SRC}" apply "${KP_SHIM_PATCH}" \
+	|| die "cannot apply ${KP_SHIM_PATCH} to ${KP_SRC}"
+grep -q 'sukisu_shim.o' "${KP_SRC}/lkm/Kbuild" \
+	|| die "the shim patch did not add sukisu_shim.o to lkm/Kbuild"
+require_file "${KP_SRC}/lkm/kpm/sukisu_shim.c" "the shim source"
+log "  the shim registers the SukiSU supercall on top of the KernelPatch one"
+
 # --------------------------------------------------- kernel module support
 # modpost needs the kernel's Module.symvers to link an external module.  It is
 # produced by `make modules`, which the CI does for the vendor tree; build it
@@ -266,7 +282,7 @@ SYMS="$(awk '{print $NF}' "${NM_OUT}")"
 # kernel/include/hook.h (the M2 shim calls them); the linkable entry point that
 # ends up in the module is hook_wrap.  Assert both halves: the source helper
 # (checked above) and the compiled symbol list below.
-REQUIRED_SYMS="hook_wrap hook_install kp_kpm_load_sc kp_bypass_kcfi kernelpatch_init kp_resolve_symbol kp_patch_text"
+REQUIRED_SYMS="hook_wrap hook_install kp_kpm_load_sc kp_bypass_kcfi kernelpatch_init kp_resolve_symbol kp_patch_text sukisu_shim_init sukisu_shim_exit"
 for sym in ${REQUIRED_SYMS}; do
 	if printf '%s\n' "${SYMS}" | grep -Fxq "${sym}"; then
 		log "  symbol present: ${sym}"
