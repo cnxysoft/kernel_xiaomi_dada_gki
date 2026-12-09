@@ -170,9 +170,9 @@ hang 或 oops 即失败。**补充判据（swapfile-recon 实测）**：内存�
 | 场景 | 设备/注入 | 通过判据 | 失败值 |
 | --- | --- | --- | --- |
 | `basic` | brd `/dev/ram0`，`memcomp.wb_type=0` | `settled>0`、`mismatches==0`、`write_errors==0`、`readback==settled`、触发前 `pswpout==0 && SwapUsed==0`（普通换出没碰专用设备，性质①）、`enabled==1` | `no-writeback` / `corrupted` / `io-errors` / `no-readback` / `plain-swap-io` / `swap-used-before-writeback` |
-| `control` | 同 `basic` 但 **cmdline 无 `memcomp.wb_type=`** | `target_type==-1`（`writeback` 显示 -1）、`enabled==0`、trigger `write()` 返回 `-ENODEV`、`settled/migrated/written/write_errors/reverted/readback` 全 0、页仍全对、`SwapUsed==0` | `control-writeback-enabled` / `control-trigger-accepted` / `control-leak` / `control-swap-used` / `corrupted` |
+| `control` | 同 `basic` 但 **cmdline 无 `memcomp.wb_type=`** | `target_type -1`（原样打印）、`enabled==0`、`trigger rc 19`（`-ENODEV`）、`settled/migrated/written/write_errors/reverted/readback` 全 0、页仍全对、`SwapUsed==0` | `control-writeback-enabled` / `control-trigger-accepted` / `control-leak` / `control-swap-used` / `corrupted` |
 | `fail` | virtio-blk `/dev/vda`（宿主预写 swap header）+ `blkdebug` `inject-error` `event=write_aio` `errno=5`（**无 `once`，所有写都 EIO**） | `settled==0`、`write_errors>0`、`reverted>0`、`pool_bytes_freed==0`、`readback==0`（条目回到 STORED，从 zsmalloc 读回）、`mismatches==0`（性质②：写失败不丢数据） | `unexpected-settle` / `no-write-error` / `no-revert` / `pool-leak` / `device-read` / `corrupted` |
-| `swapoff` | brd + `memcomp.wb_type=0`，settle 后、fault 前 `swapoff("/dev/ram0")` | `swapoff rc==0`、`swapoff_entries>0`、`swapoff_fail==0`、之后 `readback==0`（全部回到 zsmalloc）、`mismatches==0`、`settled>0`（性质③） | `swapoff-failed`（`-EBUSY` 且 walk 计数 0）/ `swapoff-walk-empty` / `swapoff-errors` / `still-on-device` / `corrupted` |
+| `swapoff` | brd + `memcomp.wb_type=0`，settle 后、fault 前 `swapoff("/dev/ram0")` | `swapoff rc==0`、`swapoff_entries>0`、`swapoff_fail==0`、**事后 `readback` 不得大于 swapoff 返回时的样本**（walk 自己会把每个条目读回设备，「全部回 zsmalloc」表现为事后不再新增设备读）、`mismatches==0`、`settled>0`（性质③） | `swapoff-failed`（`-EBUSY` 且 walk 计数 0）/ `swapoff-walk-empty` / `swapoff-errors` / `still-on-device`（事后仍有新设备读）/ `corrupted` |
 | `swapfile` | virtio-blk `/dev/vda` 上 ext4 根盘 → guest 建 `/mnt/swapfile`（`fallocate` + 写 swap header + 全量写零 + `fsync`，让 extent 变 written）→ `swapon` 该文件 | `settled>0`、`write_errors==0`、`pswpout` 增量 `>0`（写经过 `swap_page_sector()`/`offset_to_swap_extent()`，性质④）、`readback>0`、`mismatches==0` | `no-writeback` / `io-errors` / `no-swap-io` / `no-readback` / `corrupted` |
 
 `fail`/`swapfile` 场景需要把 vendor defconfig 里的 `VIRTIO=m`、`VIRTIO_PCI=m`、
@@ -200,6 +200,22 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
 `qemu-*.log` 的关键行以 `QEMU-BOOT: WB:` 开头，`qemu-*.summary.txt` 里有
 `writeback test: <verdict>`。
 
+### 3.3.2 第一轮五个场景暴露的 harness 缺陷（内核侧性质均成立）
+
+第一轮（head `8d5e52f`，run 48397333271 basic / 48397342680 control /
+48397349605 fail / 48397356325 swapoff / 48397365741 swapfile）的结论是
+**内核行为全部符合预期、判据/构建脚本有四处问题**，修复提交 `4ab38b9`、`c55ac6c`：
+
+| 现象 | 根因 | 证据 | 修复 |
+| --- | --- | --- | --- |
+| control 判成 `control-trigger-accepted` | `wb_err(unsigned long rc)` 里 `rc < 0` 永远为假，所有 `rc` 行都打印 0 | control 日志 `trigger rc 0`，而 `enabled 0`、全计数 0、`mismatches 0` | 参数改 `long`；control 另加 `control-trigger-unreadable`（行缺失不再算"被接受"） |
+| control 日志 `target_type 0` 而非 -1 | `wb_value()` 只解析数字，负号被丢掉 | 同上 | 新增 `wb_print_token()` 原样打印该字段 |
+| swapoff 判成 `still-on-device` | 判据要求事后 `readback==0`，但 walk 自己用 `read_io` 读回全部条目 | run 48397356325：`after-swapoff swapoff_entries 4096 swapoff_fail 0 read_io 4096`，事后 `read_io` 仍 4096（无新增）、`mismatches 0`、`swapoff used 0` | 改判据为"事后 readback 不大于 swapoff 样本" |
+| fail/swapfile 构建失败 | `config/vendor-memcomp-qemu-wb.config` 只进了 `FRAGMENTS`（仅用于从 defconfig 删除符号）而没被 `cat` 追加，且 fragment 写了 `CONFIG_EXT4_FS=y` 导致 vendor 的 `=y` 被删 → `drivers/kernelsu` 的 `nuke_ext4_sysfs` 引用 `ext4_unregister_sysfs` 链接失败 | `ld.lld: error: undefined symbol: ext4_unregister_sysfs` | `50_config.sh` 显式追加 fragment；fragment 只留 `VIRTIO/VIRTIO_PCI/VIRTIO_BLK=y` |
+
+这也解释了为什么 `basic` 一次就通过（run 48397333271）：它的判据不依赖任何 `rc`
+值，而 control/swapoff 恰好依赖。
+
 ### 3.4 验收记录（每次 CI/QEMU 后回填）
 
 | 里程碑 | CI run | 关键日志行 | 结论 |
@@ -211,6 +227,11 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
 | S0 | 48379997042 | `mm/memcomp/writeback_batch.h:243: error: call to undeclared function 'memcomp_decompress_payload'`（缺前向声明） | 失败（补丁） |
 | S0 + S1 写 | 48381604971 | `settled 4096`、`migrated 102304`、`written 1081344`、`verified pages 4096 mismatches 0`；但 `writeback test: corrupted` | 数据路径通过，harness 判据 bug（串口 CRLF 被吞进字段） |
 | S0 + S1 写/读 | **48386102744** | 见下方"本次运行的关键行" | **pass** |
+| 性质① basic | 48397333271 | `Adding 65532k swap on /dev/ram0`、`pretrigger pswpout 0 swapused 0`、`stats settled 4096 migrated 102304 written 1081344 pool 200704`、`after read_io 264 read_cached 3832`、`verified pages 4096 mismatches 0` | **pass** |
+| 性质① control | 48397342680 | `enabled 0`、全计数 0、`verified pages 4096 mismatches 0`、`vmstat pswpout 0 -> 0` | 性质成立；`trigger rc`/`target_type` 判据 bug（§3.3.2），修后重跑 |
+| 性质③ swapoff | 48397356325 | `swapoff rc 0`、`swapoff used 0`、`after-swapoff swapoff_entries 4096 swapoff_fail 0 read_io 4096`、事后 `read_io` 仍 4096、`verified pages 4096 mismatches 0` | 性质成立；判据 bug（§3.3.2），修后重跑 |
+| 性质② fail | 48397349605 | 构建期链接失败（fragment 未追加，§3.3.2） | 失败（构建），修后重跑 |
+| 性质④ swapfile | 48397365741 | 同上 | 失败（构建），修后重跑 |
 | S1 测试② | — | 写失败注入（`blkdebug`/dm-error + `revert` 回 STORED） | 未做（S2） |
 | S1 测试③ | 部分 | swapcache miss 读回已由 `read_io 264` 覆盖；"存活 token 下 swapoff"未做（S2） | 部分 |
 | 真机 | — | `/data` swapfile + f2fs pin + 实际回写/读回 | 待用户批准 |
