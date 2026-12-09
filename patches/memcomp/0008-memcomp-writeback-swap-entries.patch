@@ -647,7 +647,7 @@ means memory pressure never reaches the swap device.
  #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 --- a/mm/memcomp/load.h
 +++ b/mm/memcomp/load.h
-@@ -40,6 +40,34 @@
+@@ -40,6 +40,40 @@
  		memset_l(dst, word, PAGE_SIZE / sizeof(unsigned long));
  		return 0;
  	}
@@ -675,6 +675,12 @@ means memory pressure never reaches the swap device.
 +						fields.length, dst,
 +						GFP_HIGHUSER_MOVABLE |
 +						     __GFP_NOWARN);
++		/* The payload came back off the device: this is the read side of
++		 * the pair memcomp_user_payload_release() accounts, so the age
++		 * of the token that needed it is the useful number here, not the
++		 * device's. */
++		if (!ret)
++			memcomp_user_payload_read(ref);
 +		memcomp_slot_put(swap);
 +		return ret;
 +	}

@@ -645,11 +645,56 @@ static void wb_num(const char *name, unsigned long v)
 	write_num(v);
 }
 
+/* One writeback counter dump; @tag distinguishes the state right after the
+ * forced pass from the state after every page faulted back. */
+static void wb_print_stats(const char *tag)
+{
+	char buf[4096];
+
+	if (wb_read_file(WB_SYSFS, buf, sizeof(buf)) < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, the writeback attribute is missing\n");
+		return;
+	}
+	write_all("QEMU-BOOT: WB: ");
+	write_all(tag);
+	write_all(" settled ");
+	write_num(wb_value(buf, "settled"));
+	write_all(" migrated ");
+	write_num(wb_value(buf, "migrated_payload_bytes"));
+	write_all(" written ");
+	write_num(wb_value(buf, "block_written_bytes"));
+	write_all(" read_io ");
+	write_num(wb_value(buf, "read_io"));
+	write_all(" read_cached ");
+	write_num(wb_value(buf, "read_cached"));
+	write_all(" write_errors ");
+	write_num(wb_value(buf, "write_errors"));
+	write_all(" read_errors ");
+	write_num(wb_value(buf, "read_errors"));
+	write_all(" reverted ");
+	write_num(wb_value(buf, "reverted"));
+	write_all(" skipped ");
+	write_num(wb_value(buf, "skipped"));
+	write_all("\n");
+}
+
+/* A counter from /proc/vmstat ("pswpout 264"): swap I/O the block layer
+ * actually accounted for, independent of memcomp's own counters. */
+static unsigned long wb_vmstat(const char *key)
+{
+	char buf[8192];
+
+	if (wb_read_file("/proc/vmstat", buf, sizeof(buf)) < 0)
+		return 0;
+	return wb_value(buf, key);
+}
+
 static void writeback_test(void)
 {
 	char buf[4096];
 	char *p;
 	unsigned long sectors, pages, i, mismatches = 0;
+	unsigned long pswpout_before, pswpout_after, pswpin_before, pswpin_after;
 	long fd, rc;
 
 	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/dev", 0755, 0, 0, 0);
@@ -717,34 +762,15 @@ static void writeback_test(void)
 	/* The explicit trigger: memory pressure never reaches this port's
 	 * swap device (memcomp intercepts every anonymous store), so a pass
 	 * has to be asked for. */
+	pswpout_before = wb_vmstat("pswpout");
+	pswpin_before = wb_vmstat("pswpin");
 	rc = wb_write_file(WB_SYSFS, "4096\n", 5);
 	wb_num("trigger rc", wb_err(rc));
 	write_all("\n");
 	sleep_secs(2);
+	pswpout_after = wb_vmstat("pswpout");
 
-	if (wb_read_file(WB_SYSFS, buf, sizeof(buf)) < 0) {
-		write_all("QEMU-BOOT: WB: FAILED, the writeback attribute is missing\n");
-		return;
-	}
-	write_all("QEMU-BOOT: WB: stats settled ");
-	write_num(wb_value(buf, "settled"));
-	write_all(" migrated ");
-	write_num(wb_value(buf, "migrated_payload_bytes"));
-	write_all(" written ");
-	write_num(wb_value(buf, "block_written_bytes"));
-	write_all(" read_io ");
-	write_num(wb_value(buf, "read_io"));
-	write_all(" read_cached ");
-	write_num(wb_value(buf, "read_cached"));
-	write_all(" write_errors ");
-	write_num(wb_value(buf, "write_errors"));
-	write_all(" read_errors ");
-	write_num(wb_value(buf, "read_errors"));
-	write_all(" reverted ");
-	write_num(wb_value(buf, "reverted"));
-	write_all(" skipped ");
-	write_num(wb_value(buf, "skipped"));
-	write_all("\n");
+	wb_print_stats("stats");
 
 	/* Fault every page back (the SWAPPED branch reads the device) and
 	 * compare it with what was stored. */
@@ -752,10 +778,22 @@ static void writeback_test(void)
 		if (!wb_page_ok(p + (i << 12), i))
 			mismatches++;
 	}
+	pswpin_after = wb_vmstat("pswpin");
 	write_all("QEMU-BOOT: WB: verified pages ");
 	write_num(WB_PAGES);
 	write_all(" mismatches ");
 	write_num(mismatches);
+	write_all("\n");
+	/* The read counters only move here: they are the fault path's. */
+	wb_print_stats("after");
+	write_all("QEMU-BOOT: WB: vmstat pswpout ");
+	write_num(pswpout_before);
+	write_all(" -> ");
+	write_num(pswpout_after);
+	write_all(", pswpin ");
+	write_num(pswpin_before);
+	write_all(" -> ");
+	write_num(pswpin_after);
 	write_all("\n");
 
 	/* Block layer evidence: sectors read/written on the swap device. */
@@ -975,7 +1013,10 @@ MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' 
 # several lines keeps printing until the next "QEMU-BOOT:" line.  Split those
 # blocks out so the summary/report can quote them without the whole log.
 memcomp_block() {
+	# The serial console ends every line with CRLF; drop the CR before the
+	# consumers above index into the fields.
 	awk -v pat="QEMU-BOOT: MEMCOMP $1 $2: " '
+		{ sub(/\r$/, "") }
 		index($0, pat) == 1 { f = 1; print substr($0, length(pat) + 1); next }
 		/^QEMU-BOOT:/ { f = 0 }
 		f' "${LOG}"
@@ -993,7 +1034,7 @@ MEMCOMP_WB_NONZERO="$(printf '%s\n' "${MEMCOMP_WB_BEFORE}" | awk '
 # The compress/readback counters must move once the pressure phase ran; a flat
 # zero there means the instrumentation did not reach the reclaim path at all.
 memcomp_counter() {
-	printf '%s\n' "$1" | awk -v k="$2" '$1 == k { print $2; exit }'
+	printf '%s\n' "$1" | awk -v k="$2" '{ sub(/\r$/, "") } $1 == k { print $2; exit }'
 }
 MEMCOMP_READS_BEFORE="$(memcomp_counter "${MEMCOMP_UE_BEFORE}" payload_reads || true)"
 MEMCOMP_READS_AFTER="$(memcomp_counter "${MEMCOMP_UE_AFTER}" payload_reads || true)"
@@ -1006,13 +1047,16 @@ WB_FAIL_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: FAILED' "${LOG}" || true)"
 WB_SWAPON_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: swapon rc' "${LOG}" || true)"
 WB_TRIGGER_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: trigger rc' "${LOG}" || true)"
 WB_STATS_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: stats ' "${LOG}" || true)"
+WB_AFTER_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: after ' "${LOG}" || true)"
 WB_VERIFY_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: verified pages' "${LOG}" || true)"
+WB_VMSTAT_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: vmstat' "${LOG}" || true)"
 WB_DEVICE_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: ram0 stat' "${LOG}" || true)"
 WB_SECTORS_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: ram0 sectors' "${LOG}" || true)"
 WB_DONE=false
 grep -q 'QEMU-BOOT: WB: DONE' "${LOG}" && WB_DONE=true
 wb_field() {
 	printf '%s\n' "$1" | awk -v k="$2" '{
+		sub(/\r$/, "")
 		for (i = 1; i < NF; i++)
 			if ($i == k) { print $(i + 1); exit }
 	}'
@@ -1020,7 +1064,8 @@ wb_field() {
 WB_SETTLED="$(wb_field "${WB_STATS_LINE}" settled || true)"
 WB_MIGRATED="$(wb_field "${WB_STATS_LINE}" migrated || true)"
 WB_WRITTEN="$(wb_field "${WB_STATS_LINE}" written || true)"
-WB_READ_IO="$(wb_field "${WB_STATS_LINE}" read_io || true)"
+WB_READ_IO="$(wb_field "${WB_AFTER_LINE}" read_io || true)"
+WB_READ_CACHED="$(wb_field "${WB_AFTER_LINE}" read_cached || true)"
 WB_WRITE_ERRORS="$(wb_field "${WB_STATS_LINE}" write_errors || true)"
 WB_MISMATCHES="$(wb_field "${WB_VERIFY_LINE}" mismatches || true)"
 WB_VERDICT="not-requested"
@@ -1035,6 +1080,10 @@ if [ "${QEMU_WRITEBACK}" = "true" ]; then
 		WB_VERDICT="no-writeback"
 	elif [ -n "${WB_WRITE_ERRORS}" ] && [ "${WB_WRITE_ERRORS}" != "0" ]; then
 		WB_VERDICT="io-errors"
+	elif [ "$(( ${WB_READ_IO:-0} + ${WB_READ_CACHED:-0} ))" = "0" ]; then
+		# Nothing read the payloads back: the pages were never faulted
+		# in through the SWAPPED branch, so the test proved nothing.
+		WB_VERDICT="no-readback"
 	else
 		WB_VERDICT="pass"
 	fi
@@ -1106,7 +1155,9 @@ fi
 		echo "writeback swapon: ${WB_SWAPON_LINE:-<none>}"
 		echo "writeback trigger: ${WB_TRIGGER_LINE:-<none>}"
 		echo "writeback stats: ${WB_STATS_LINE:-<none>}"
+		echo "writeback after faults: ${WB_AFTER_LINE:-<none>}"
 		echo "writeback verify: ${WB_VERIFY_LINE:-<none>}"
+		echo "writeback swap vmstat: ${WB_VMSTAT_LINE:-<none>}"
 		echo "writeback block stats: ${WB_DEVICE_LINE:-<none>}"
 	fi
 	echo
@@ -1158,7 +1209,9 @@ if [ "${QEMU_WRITEBACK}" = "true" ]; then
 	report "  writeback device: ${WB_SECTORS_LINE:-<no ram0 in the log>}"
 	report "  writeback swapon: ${WB_SWAPON_LINE:-<none>}"
 	report "  writeback stats: ${WB_STATS_LINE:-<none>}"
+	report "  writeback after faults: ${WB_AFTER_LINE:-<none>}"
 	report "  writeback verify: ${WB_VERIFY_LINE:-<none>}"
+	report "  writeback swap vmstat: ${WB_VMSTAT_LINE:-<none>}"
 	report "  writeback block stats: ${WB_DEVICE_LINE:-<none>}"
 fi
 if [ -n "${PANIC}" ]; then
@@ -1197,6 +1250,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 			echo "| writeback settled | ${WB_SETTLED:-?} |"
 			echo "| writeback device bytes | ${WB_WRITTEN:-?} |"
 			echo "| writeback read back from device | ${WB_READ_IO:-?} |"
+			echo "| writeback read back from swap cache | ${WB_READ_CACHED:-?} |"
 			echo "| writeback page mismatches | ${WB_MISMATCHES:-?} |"
 		fi
 		echo
