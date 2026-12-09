@@ -71,6 +71,10 @@ on:
         description: "Diagnostic only: apply just the first N patches of the memcomp series (e.g. 1, 2, 3). Empty means all. Requires use_memcomp=true - see docs/MEMCOMP-6.6-BACKPORT.md"
         type: string
         default: ""
+      use_memcomp_patch_skip:
+        description: "Diagnostic only: apply the whole memcomp series except these patches (comma separated, e.g. 0006). Requires use_memcomp=true - see docs/MEMCOMP-6.6-BACKPORT.md"
+        type: string
+        default: ""
       use_memcomp_control:
         description: "Diagnostic only: apply the memcomp configuration but not the memcomp code, i.e. a kernel with no anonymous-swap backend at all. Requires use_memcomp=true. Used to bisect the first on-device boot hang - see docs/MEMCOMP-6.6-BACKPORT.md"
         type: boolean
@@ -182,6 +186,7 @@ jobs:
           VENDOR_ZRAM_BUILTIN: "false"
           MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
           MEMCOMP_PATCH_LIMIT: ${{ inputs.use_memcomp_patch_limit }}
+          MEMCOMP_PATCH_SKIP: ${{ inputs.use_memcomp_patch_skip }}
         run: bash ./scripts/35_apply_memcomp.sh
 
       - name: Apply the local patches

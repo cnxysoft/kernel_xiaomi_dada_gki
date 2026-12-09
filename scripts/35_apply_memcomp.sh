@@ -80,6 +80,27 @@ if [ -n "${MEMCOMP_PATCH_LIMIT:-}" ]; then
 	log "diagnostic: patch limit ${MEMCOMP_PATCH_LIMIT}, ${#PATCHES[@]} patches selected"
 fi
 
+# Diagnostic only: apply the whole series except the listed patches (comma
+# separated 4-digit numbers, e.g. "0006").  The prefixes above cannot compile on
+# their own because the later patches fill in symbols the core calls, so a
+# "series minus one patch" build is the practical bisect axis.
+MEMCOMP_SKIPPED=()
+if [ -n "${MEMCOMP_PATCH_SKIP:-}" ]; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		n="$(basename "${p}")"
+		n="${n%%-*}"
+		if [[ ",${MEMCOMP_PATCH_SKIP}," == *",${n},"* ]]; then
+			MEMCOMP_SKIPPED+=("${n}")
+			log "diagnostic: skipping ${p##*/}"
+			continue
+		fi
+		KEPT+=("${p}")
+	done
+	[ "${#KEPT[@]}" -gt 0 ] || die "MEMCOMP_PATCH_SKIP=${MEMCOMP_PATCH_SKIP} skips every patch"
+	PATCHES=("${KEPT[@]}")
+fi
+
 # mm/memcomp/ is a new directory: git apply creates the missing directories,
 # plain patch(1) does not.  The fetched tree is a git clone, so prefer git
 # apply and fall back to mkdir + patch for a non-git source tree.
@@ -119,15 +140,17 @@ NHEADERS="$(find "${KDIR}/mm/memcomp" -maxdepth 1 -name '*.h' | wc -l | tr -d ' 
 # A bisect build only carries part of the series, so the checks that belong to
 # the later patches are gated on the limit (default: the whole series).
 LIMIT_N="${MEMCOMP_PATCH_LIMIT:-99}"
-if [ "${LIMIT_N}" -ge 2 ]; then
+skip_checks=",${MEMCOMP_PATCH_SKIP:-},"
+skipped() { [[ "${skip_checks}" == *",$1,"* ]]; }
+if [ "${LIMIT_N}" -ge 2 ] && ! skipped 0002; then
 	grep -qF 'SWP_MEMCOMP' "${KDIR}/include/linux/swap.h" || die "SWP_MEMCOMP missing from include/linux/swap.h"
 	grep -qF 'is_memcomp_entry' "${KDIR}/include/linux/swapops.h" || die "is_memcomp_entry missing from include/linux/swapops.h"
 	grep -qF 'is_memcomp_entry' "${KDIR}/mm/swapfile.c" || die "memcomp handling missing from mm/swapfile.c"
 fi
-if [ "${LIMIT_N}" -ge 3 ]; then
+if [ "${LIMIT_N}" -ge 3 ] && ! skipped 0003; then
 	grep -qF 'memcomp_available' "${KDIR}/mm/vmscan.c" || die "memcomp hook missing from mm/vmscan.c"
 fi
-if [ "${LIMIT_N}" -ge 4 ]; then
+if [ "${LIMIT_N}" -ge 4 ] && ! skipped 0004; then
 	grep -qF 'is_memcomp_entry' "${KDIR}/mm/memory.c" || die "memcomp handling missing from mm/memory.c"
 fi
 
