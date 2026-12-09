@@ -109,6 +109,16 @@ if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_KPM:-true}" = "true" ]; then
 	require_file "${SUKISU_FRAGMENT}" "the vendor root configuration"
 	FRAGMENTS+=("${SUKISU_FRAGMENT}")
 fi
+if [ "${QEMU_WB_DEVICES:-false}" = "true" ]; then
+	# The QEMU writeback scenarios that need a real block device: virtio-blk
+	# (blkdebug error injection, ext4 swapfile) and ext4 itself.  The vendor
+	# defconfig has both as modules, and a module cannot be loaded by the
+	# freestanding /init, so they have to be built in - for these two QEMU
+	# runs only.
+	WB_FRAGMENT="${REPO_ROOT}/config/vendor-memcomp-qemu-wb.config"
+	require_file "${WB_FRAGMENT}" "the QEMU writeback block device configuration"
+	FRAGMENTS+=("${WB_FRAGMENT}")
+fi
 
 log "collecting the symbols of the local fragments"
 SYMBOLS="$(cat "${FRAGMENTS[@]}" | sed -n -E 's/^(# )?(CONFIG_[A-Za-z0-9_]+)(=.*| is not set).*/\2/p' | sort -u)"

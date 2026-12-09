@@ -45,7 +45,7 @@ means memory pressure never reaches the swap device.
  
  /*
   * A single zsmalloc pool minimizes partially-filled zspages and thus
-@@ -449,13 +458,78 @@
+@@ -449,13 +458,85 @@
  static atomic64_t memcomp_user_payload_releases_age[MEMCOMP_AGE_BUCKETS];
  
  /*
@@ -98,6 +98,13 @@ means memory pressure never reaches the swap device.
 +/* Entries a pass looked at and left alone, or had to put back. */
 +static atomic64_t memcomp_writeback_skipped = ATOMIC64_INIT(0);
 +static atomic64_t memcomp_writeback_reverted = ATOMIC64_INIT(0);
++/*
++ * Swapoff accounting stays always-on rather than under
++ * CONFIG_MEMCOMP_DEBUG_STATS: the swapoff property test reads it, and that
++ * option is off in the configuration these kernels are built with.
++ */
++static atomic64_t memcomp_wb_swapoff_entries = ATOMIC64_INIT(0);
++static atomic64_t memcomp_wb_swapoff_fail = ATOMIC64_INIT(0);
 +/* Device errors, and reads that came back from the device or its cache. */
 +static atomic64_t memcomp_writeback_write_errors = ATOMIC64_INIT(0);
 +static atomic64_t memcomp_writeback_read_io = ATOMIC64_INIT(0);
@@ -127,7 +134,7 @@ means memory pressure never reaches the swap device.
  #ifdef CONFIG_MEMCOMP_DEBUG_STATS
  /* Keep debug-only selection diagnostics off a globally contended cacheline. */
  enum memcomp_placement_stat {
-@@ -554,6 +628,11 @@
+@@ -554,6 +635,11 @@
  static atomic64_t memcomp_swapoff_entries = ATOMIC64_INIT(0);
  static atomic64_t memcomp_swapoff_read_io = ATOMIC64_INIT(0);
  static atomic64_t memcomp_swapoff_fail = ATOMIC64_INIT(0);
@@ -139,7 +146,7 @@ means memory pressure never reaches the swap device.
  #endif
  
  /*
-@@ -811,13 +890,142 @@
+@@ -811,13 +897,142 @@
  }
  
  /* References on the slot, of entries and in-flight faults; racy by nature. */
@@ -289,7 +296,7 @@ means memory pressure never reaches the swap device.
  
  #else /* !CONFIG_SWAP */
  
-@@ -863,6 +1071,9 @@
+@@ -863,6 +1078,9 @@
  #include "memcomp/query.h"
  #include "memcomp/scan.h"
  #include "memcomp/payload.h"
@@ -299,7 +306,7 @@ means memory pressure never reaches the swap device.
  
  /* Caller holds the token lock. */
  
-@@ -2447,6 +2658,112 @@
+@@ -2447,6 +2665,112 @@
  	return !r->ret || r->ret == -E2BIG || r->ret == -ENOSPC ? r : NULL;
  }
  
@@ -412,7 +419,7 @@ means memory pressure never reaches the swap device.
  #include "memcomp/anon_store.h"
  
  /*
-@@ -2459,6 +2776,138 @@
+@@ -2459,6 +2783,138 @@
   * Core load - decompress one page from @entry into @dst.  Sleeps on the
   * token lock and possibly swap IO; never called under the PTE lock.
   */
@@ -551,7 +558,7 @@ means memory pressure never reaches the swap device.
  #include "memcomp/load.h"
  #include "memcomp/consumers.h"
  
-@@ -4101,27 +4550,76 @@
+@@ -4101,27 +4557,81 @@
  static struct kobj_attribute user_events_attr = __ATTR_RO(user_events);
  
  /*
@@ -612,6 +619,11 @@ means memory pressure never reaches the swap device.
 +	len += sysfs_emit_at(buf, len, "read_errors %llu\n",
 +			     (u64)atomic64_read(
 +				     &memcomp_writeback_read_errors));
++	len += sysfs_emit_at(buf, len, "swapoff_entries %llu\n",
++			     (u64)atomic64_read(
++				     &memcomp_wb_swapoff_entries));
++	len += sysfs_emit_at(buf, len, "swapoff_fail %llu\n",
++			     (u64)atomic64_read(&memcomp_wb_swapoff_fail));
 +	return len;
 +}
 +
@@ -945,7 +957,7 @@ means memory pressure never reaches the swap device.
 +#endif /* _MM_MEMCOMP_WRITEBACK_H */
 --- /dev/null
 +++ b/mm/memcomp/writeback_batch.h
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,393 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _MM_MEMCOMP_WRITEBACK_BATCH_H
 +#define _MM_MEMCOMP_WRITEBACK_BATCH_H
@@ -1030,6 +1042,7 @@ means memory pressure never reaches the swap device.
 +	mutex_lock(memcomp_lock_of(m->ref.token));
 +	mc16_writeback_revert_locked(&m->ref);
 +	mutex_unlock(memcomp_lock_of(m->ref.token));
++	atomic64_inc(&memcomp_writeback_reverted);
 +	mc16_writeback_member_put(m);
 +}
 +
@@ -1426,7 +1439,7 @@ means memory pressure never reaches the swap device.
 +#endif /* _MM_MEMCOMP_DRAIN_H */
 --- /dev/null
 +++ b/mm/memcomp/swapoff.h
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,189 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _MM_MEMCOMP_SWAPOFF_H
 +#define _MM_MEMCOMP_SWAPOFF_H
@@ -1599,15 +1612,18 @@ means memory pressure never reaches the swap device.
 +	memcomp_slot_put(swap);
 +	mc16_swapoff_finish(&tail);
 +	memcomp_debug_inc(&memcomp_swapoff_entries);
++	atomic64_inc(&memcomp_wb_swapoff_entries);
 +	return 1;
 +out_failed:
 +	memcomp_debug_inc(&memcomp_swapoff_fail);
++	atomic64_inc(&memcomp_wb_swapoff_fail);
 +out_read_ref:
 +	memcomp_slot_put(swap);
 +	return ret;
 +out_unlock:
 +	if (ret < 0)
 +		memcomp_debug_inc(&memcomp_swapoff_fail);
++		atomic64_inc(&memcomp_wb_swapoff_fail);
 +	mutex_unlock(memcomp_lock_of(ref->token));
 +	return ret;
 +}

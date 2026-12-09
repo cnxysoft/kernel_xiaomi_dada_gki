@@ -95,9 +95,19 @@ on:
         type: string
         default: "6144"
       use_qemu_writeback:
-        description: "use_qemu_boot only: run the real-writeback test in /init - format the built-in brd (/dev/ram0) as a swap device, page anonymous memory out to memcomp, force one writeback pass through /sys/kernel/mm/memcomp/writeback, then fault every page back and compare it with its pattern. Implies the memcomp counter dump; a test that reports a mismatch or no migrated entry fails the job"
+        description: "use_qemu_boot only: run the real-writeback test in /init - activate a swap device, page anonymous memory out to memcomp, force one writeback pass through /sys/kernel/mm/memcomp/writeback, then fault every page back and compare it with its pattern. qemu_wb_scenario picks what is proven (writeback, inert default, error recovery, swapoff, swapfile extents). Implies the memcomp counter dump; a test whose scenario verdict is not 'pass' fails the job"
         type: boolean
         default: false
+      qemu_wb_scenario:
+        description: "use_qemu_writeback only: basic = brd device + forced pass + readback; control = same boot without memcomp.wb_type= (the writeback entry point must stay inert, every counter zero); fail = virtio-blk with blkdebug rejecting every write (the batch must revert, not settle); swapoff = switch the device off while entries still encode it (the walk must move them back); swapfile = the same pass on an ext4 swapfile, through swap_page_sector()/offset_to_swap_extent()"
+        type: choice
+        options:
+          - basic
+          - control
+          - fail
+          - swapoff
+          - swapfile
+        default: basic
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
@@ -229,6 +239,10 @@ jobs:
           MEMCOMP: ${{ inputs.use_memcomp || false }}
           MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
           MEMCOMP_WITH_ZRAM: "true"
+          # The fail/swapfile writeback scenarios need a real request path
+          # (blkdebug injection, ext4 extents) and virtio-blk is a module in
+          # the vendor defconfig, so those two runs build it in.
+          QEMU_WB_DEVICES: ${{ (inputs.use_qemu_writeback && inputs.qemu_wb_scenario != 'basic' && inputs.qemu_wb_scenario != 'control' && inputs.qemu_wb_scenario != 'swapoff') && 'true' || 'false' }}
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
@@ -292,11 +306,13 @@ jobs:
           # serial log then carries the counters, the page-by-page verdict
           # and the ram0 block statistics.
           QEMU_WRITEBACK: ${{ inputs.use_qemu_writeback && 'true' || 'false' }}
+          QEMU_WB_SCENARIO: ${{ inputs.use_qemu_writeback && inputs.qemu_wb_scenario || '' }}
           QEMU_WB_MIB: "16"
           QEMU_WB_MB: "64"
+          QEMU_WB_SWAPFILE_MIB: "32"
           QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
         run: |
-          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio e2fsprogs util-linux
           bash ./scripts/70_qemu_boot.sh
 
       - name: Upload the QEMU boot log
