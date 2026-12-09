@@ -83,6 +83,17 @@ on:
         description: "Diagnostic only: boot the built Image under qemu-system-aarch64 (TCG) with a tiny static initramfs and capture the serial log in artifacts/qemu. Requires no device - see docs/MEMCOMP-6.6-BACKPORT.md"
         type: boolean
         default: false
+      qemu_init_mode:
+        description: "use_qemu_boot only: 'idle' just proves the kernel reached userspace; 'pressure' makes /init touch anonymous memory until the kernel reclaims it, which exercises the memcomp compress-on-reclaim path (slow under TCG)"
+        type: choice
+        options:
+          - idle
+          - pressure
+        default: idle
+      qemu_pressure_mib:
+        description: "use_qemu_boot only: how many MiB of anonymous memory /init touches in pressure mode"
+        type: string
+        default: "6144"
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
@@ -253,6 +264,8 @@ jobs:
         env:
           IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
           QEMU_TIMEOUT: 420
+          QEMU_INIT_MODE: ${{ inputs.qemu_init_mode }}
+          QEMU_PRESSURE_MIB: ${{ inputs.qemu_pressure_mib }}
           QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
