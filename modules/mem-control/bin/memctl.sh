@@ -296,6 +296,25 @@ zram_swap_active() {
 	grep -q -E '^/dev/(block/)?zram0([[:space:]]|$)' /proc/swaps 2>/dev/null
 }
 
+# The swap device path exactly as /proc/swaps reports it.  Android swaps on
+# /dev/block/zram0 while the sysfs node is /sys/block/zram0, so the path for
+# swapoff/swapon has to come from the kernel instead of being assembled.
+zram_swap_dev() {
+	[ -r /proc/swaps ] || return 1
+	while read -r _dev _type _size _used _prio; do
+		case "$_dev" in
+		/dev/zram0|/dev/block/zram0)
+			printf '%s\n' "$_dev"
+			return 0
+			;;
+		esac
+	done </proc/swaps
+	# Fall back to the Android convention when /proc/swaps is not readable.
+	[ -e /dev/block/zram0 ] && printf '%s\n' /dev/block/zram0 && return 0
+	[ -e /dev/zram0 ] && printf '%s\n' /dev/zram0 && return 0
+	return 1
+}
+
 # ------------------------------------------------------------------ zstd
 
 zstd_present() {
@@ -691,14 +710,16 @@ cmd_zram_apply() {
 		# to be written again afterwards.  The device must not be in use.
 		if zram_swap_active; then
 			_swap_was=1
-			log "zram: swapoff $ZRAM_SWAP_DEV"
-			if ! swapoff "$ZRAM_SWAP_DEV" 2>/dev/null; then
-				fail "swapoff $ZRAM_SWAP_DEV failed, the zram device is still in use"
+			_swap_dev=$(zram_swap_dev)
+			[ -n "$_swap_dev" ] || _swap_dev=/dev/block/zram0
+			log "zram: swapoff $_swap_dev"
+			if ! swapoff "$_swap_dev" 2>/dev/null; then
+				fail "swapoff $_swap_dev failed, the zram device is still in use"
 			fi
 		fi
 		if ! zram_reset; then
 			if [ "$_swap_was" = "1" ]; then
-				swapon "$ZRAM_SWAP_DEV" 2>/dev/null || true
+				swapon "$_swap_dev" 2>/dev/null || true
 			fi
 			fail "zram reset failed (the device is busy)"
 		fi
@@ -738,11 +759,14 @@ cmd_zram_apply() {
 	fi
 
 	if [ "$_swap_was" = "1" ]; then
-		if swapon "$ZRAM_SWAP_DEV" 2>/dev/null; then
-			log "zram: swap enabled again"
+		# A reset wipes the device, so the swap signature has to be put back
+		# before the swap can be enabled again.
+		mkswap "$_swap_dev" >/dev/null 2>&1 || true
+		if swapon "$_swap_dev" 2>/dev/null; then
+			log "zram: swap enabled again on $_swap_dev"
 		else
 			log "zram: swapon failed, the swap stays off until the next reboot"
-			fail "the compressor was switched but swapon $ZRAM_SWAP_DEV failed: the swap stays off until the next reboot"
+			fail "the compressor was switched but swapon $_swap_dev failed: the swap stays off until the next reboot"
 		fi
 	fi
 

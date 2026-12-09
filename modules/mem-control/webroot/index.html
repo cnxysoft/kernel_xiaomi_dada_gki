@@ -218,7 +218,12 @@
     cursor: pointer; transition: opacity 0.15s, transform 0.1s;
   }
   .btn:active { transform: scale(0.98); opacity: 0.85; }
-  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn:disabled {
+    opacity: 1; cursor: not-allowed; box-shadow: none;
+    background: transparent; color: var(--muted);
+    border: 1px dashed var(--border);
+  }
+  .btn:disabled:active { transform: none; }
   .btn-primary {
     background: linear-gradient(135deg, #0ea5e9, #2563eb);
     color: #fff;
@@ -708,9 +713,13 @@
     // The kernel only accepts a new primary compressor on an empty device, so
     // a plain switch cannot work once the device is initialized: route the
     // user through "switch and reset" instead of failing with a toast.
+    // A plain switch is impossible once the device is initialized, so the
+    // button goes away instead of dangling there greyed out and confusing.
     $("btnZramApply").disabled = initialized;
-    $("btnZramApply").textContent = initialized ? "已初始化，需重置" : "切换算法";
-    $("btnZramReset").disabled = false;
+    $("btnZramApply").style.display = initialized ? "none" : "";
+    $("btnZramApply").textContent = "切换算法";
+    $("btnZramReset").disabled = initialized && (!pickedAlgo || pickedAlgo === active);
+    $("btnZramReset").style.flex = initialized ? "1" : "";
     const note = $("zramBootNote");
     if (note) {
       note.innerHTML = initialized

@@ -212,6 +212,9 @@ ZSTD_LEVEL=
 | 小字永远显示「swap 未启用」，`swap_active` 恒 0 | 检测写死 `grep /dev/zram0 /proc/swaps`，而 Android 的 swap 设备是 `/dev/block/zram0` | 改成 `grep -E '^/dev/(block/)?zram0([[:space:]]|$)' /proc/swaps` |
 | 切算法报 `the kernel refused to switch to ...` | 主压缩器只能在空 zram 上写；设备已初始化（16 GiB）时必然被拒 | WebUI 检测 `zram.initialized`：禁用「切换算法」、引导「切换并重置」，确认框显示会丢多少 swap |
 | `initialized` 判断恒为 0（16 GiB 被当成 0） | Android 的 sh 是 32 位算术，`[ 17179869184 -gt 0 ]` 溢出成负数 | 新增 `is_pos()`，纯字符串判断正整数，不做过大数比较 |
+| 「切换并重置」报 `swapoff failed`，toast 里的设备名是空的 | `swapoff`/`swapon` 仍引用已删除的 `ZRAM_SWAP_DEV` 变量，实际执行 `swapoff ""` | 新增 `zram_swap_dev()`，从 `/proc/swaps` 取真实设备（`/dev/block/zram0`），读不到时回落到 Android 惯例路径 |
+| 重置后 `swapon` 失败，swap 一直关到重启 | reset 会擦掉设备内容，swap 签名（mkswap 写入的头部）也随之丢失 | 恢复 disksize 后先 `mkswap "$_swap_dev"`，再 `swapon`；设备上已完成 zstd→lz4kd 往返实测 |
+| 已初始化时左侧按钮看起来还像可点 | 只在 disabled 上降了透明度，样式仍接近普通按钮；文案还改成「已初始化，需重置」更让人想点 | 已初始化时直接隐藏「切换算法」，「切换并重置」占满整行；禁用态改为虚线边框 + 灰字 |
 
 同时移除了三处「开机自动应用 / 开机恢复」开关，改为「应用即持久化，取消即还原」。
 
