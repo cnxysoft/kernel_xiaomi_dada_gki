@@ -1167,7 +1167,6 @@ static unsigned long wb_verify_pages(char *p)
  */
 static void wb_scenario_release(void)
 {
-	char buf[4096];
 	char *p;
 	unsigned long i, mismatches = 0, released = 0;
 	long rc;
@@ -1189,6 +1188,10 @@ static void wb_scenario_release(void)
 	sleep_secs(2);
 	wb_print_stats("stats");
 
+	/*
+	 * Free one member of every packed pair.  The other member keeps the
+	 * slot alive and must still hold its own payload.
+	 */
 	for (i = 0; i < WB_PAGES; i += 2) {
 		rc = syscall6(SYS_madvise, (long)(p + (i << 12)), 4096,
 			      MADV_DONTNEED, 0, 0, 0);
@@ -1198,7 +1201,17 @@ static void wb_scenario_release(void)
 	}
 	wb_num("released members", released);
 	write_all("\n");
-	/* The other half of every packed page must still read back. */
+	/*
+	 * Swap the device off before the survivors are touched: the walk has to
+	 * find the 2048 entries that are still on it and pull them back.
+	 */
+	rc = syscall6(SYS_swapoff, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapoff rc", wb_err(rc));
+	write_all("\n");
+	wb_print_stats("after-swapoff");
+	wb_num("swapoff used", wb_meminfo("SwapUsed:"));
+	write_all("\n");
+	/* Every survivor must read back byte for byte after the walk restored it. */
 	for (i = 1; i < WB_PAGES; i += 2) {
 		if (!wb_page_ok(p + (i << 12), i))
 			mismatches++;
@@ -1208,13 +1221,7 @@ static void wb_scenario_release(void)
 	write_all(" mismatches ");
 	write_num(mismatches);
 	write_all("\n");
-	wb_print_stats("after-readback");
-	rc = syscall6(SYS_swapoff, (long)WB_RAM_DEV, 0, 0, 0, 0, 0);
-	wb_num("swapoff rc", wb_err(rc));
-	write_all("\n");
-	wb_print_stats("after-swapoff");
-	wb_num("swapoff used", wb_meminfo("SwapUsed:"));
-	write_all("\n");
+	wb_print_stats("after");
 	write_all("QEMU-BOOT: WB: DONE\n");
 }
 #endif
