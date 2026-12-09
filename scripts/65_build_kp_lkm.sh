@@ -42,6 +42,12 @@
 # cleanup label that owns its resources, and scripts/66_check_kpm_stage_probe.py
 # verifies that statically while this script runs.
 #
+# The same patch also adds kp_probe_mode: with 1 the KPM init is called on a
+# "kpm-probe" kthread and the loader waits 10 s for it, so an init that never
+# returns fails with -ETIMEDOUT instead of freezing the device, and the stuck
+# thread's pid/state/saved pc+sp/stack/thread_info flags plus its first stack
+# words are printed (dmesg is the only evidence left on a frozen device).
+#
 # Inputs (environment):
 #   WORK        build root                  (default: /home/runner/gki-work)
 #   KDIR        kernel source tree          (default: $WORK/common)
@@ -51,7 +57,7 @@
 #   KP_REF      commit to pin               (default: 48c21d793958...)
 #   KP_LKM_OUT  output directory            (default: <workspace>/artifacts/kernelpatch/<tag>)
 #   KP_TAG      build tag used in the path  (default: <kernel release>-kp<sha8>)
-#   KP_STAGE_PATCH  the M4 load abort probe patch (default: patches/kernelpatch/0002-stage-panic.patch)
+#   KP_STAGE_PATCH  the M4 load abort + init probe patch (default: patches/kernelpatch/0002-stage-panic.patch)
 #
 # Outputs:
 #   <KP_LKM_OUT>/kernelpatch.ko
@@ -253,6 +259,14 @@ grep -q 'module_param_named(kp_abort_action, kp_abort_action, int, 0644)' "${KP_
 	|| die "the stage probe patch did not add the kp_abort_action module parameter"
 grep -q 'KPLKM_STAGE_%d_%s' "${KP_SRC}/lkm/kpm/module.c" \
 	|| die "the stage probe patch did not keep the panic() formatter"
+grep -q 'module_param_named(kp_probe_mode, kp_probe_mode, int, 0644)' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage probe patch did not add the kp_probe_mode module parameter"
+grep -q 'kthread_run(kp_init_probe_thread, probe, "kpm-probe")' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage probe patch did not add the kpm-probe thread"
+grep -q 'wait_for_completion_timeout(&probe->done, 10 \* HZ)' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage probe patch did not add the 10 s probe timeout"
+grep -q 'set_load_error(info, "init call did not return within 10 s")' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage probe patch did not report the probe timeout as a load error"
 # One definition plus the nine call sites (stage 0..8).
 [ "$(grep -c 'kp_stage_mark(' "${KP_SRC}/lkm/kpm/module.c")" = "10" ] \
 	|| die "unexpected number of kp_stage_mark() sites in lkm/kpm/module.c"
@@ -270,6 +284,7 @@ else
 fi
 log "  M4 abort probe: kp_abort_stage 0=off/1..8, kp_abort_action 0=off 1=panic 2=-EINTR"
 log "  M4 abort probe: stage -> cleanup checked (out 0..2, free 3..7, exit 8)"
+log "  M4 init probe: kp_probe_mode=1 runs the init on a kpm-probe kthread, 10 s timeout"
 
 # --------------------------------------------------- kernel module support
 # modpost needs the kernel's Module.symvers to link an external module.  It is
@@ -438,6 +453,15 @@ grep -q 'aborted at stage %d (simulated)' "${STRINGS_OUT}" \
 grep -q 'aborted at stage %d' "${STRINGS_OUT}" \
 	|| die "${KO} has no 'aborted at stage N' load error message"
 log "  M4 abort probe parameters present (kp_abort_stage, kp_abort_action, -EINTR path)"
+# The init probe reports a timeout instead of hanging, both in dmesg (task dump)
+# and to ksud (load error string).
+grep -q 'parm=kp_probe_mode' "${STRINGS_OUT}" \
+	|| die "${KO} has no kp_probe_mode module parameter (0002-stage-panic.patch not applied?)"
+grep -q 'init call did not return within 10 s' "${STRINGS_OUT}" \
+	|| die "${KO} has no 'init call did not return within 10 s' load error"
+grep -q 'kpm-probe stuck' "${STRINGS_OUT}" \
+	|| die "${KO} has no 'kpm-probe stuck' task dump"
+log "  M4 init probe present (kpm-probe kthread, 10 s timeout, -ETIMEDOUT)"
 
 # ------------------------------------------------------------ collect it
 if [ -z "${KP_TAG:-}" ]; then
@@ -470,6 +494,7 @@ fi
 	echo "symbol compat:   ${COMPAT_NOTE}"
 	echo "kpm only:        yes (supercall/su/manager/rename init skipped; KP_LKM_KPM_ONLY=1)"
 	echo "abort probe:     kp_abort_stage=1..8 + kp_abort_action=0/1/2 (action 2 = return -EINTR after that stage)"
+	echo "init probe:      kp_probe_mode=1 (init on a kpm-probe kthread, 10 s timeout -> -ETIMEDOUT + task dump)"
 } >"${KP_LKM_OUT}/kernelpatch.txt"
 
 log "kernelpatch.ko: ${KP_LKM_OUT}/kernelpatch.ko"
@@ -491,6 +516,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo "| symbol compat | ${COMPAT_NOTE} |"
 		echo "| KPM-only init | yes (no supercall/su/manager/rename hooks) |"
 		echo "| M4 abort probe | \`kp_abort_stage\` + \`kp_abort_action\` (stage 1..8; action 0=off, 1=panic, 2=-EINTR) |"
+		echo "| M4 init probe | \`kp_probe_mode\` (1 = init on a \`kpm-probe\` kthread, 10 s timeout) |"
 	} >>"${GITHUB_STEP_SUMMARY}"
 fi
 

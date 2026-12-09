@@ -192,7 +192,7 @@ WORK=/home/runner/gki-work bash scripts/65_build_kp_lkm.sh
 | **M1** | 构建级：CI 编出 `kernelpatch.ko` 并静态验收 | vermagic == `$KOUT/include/config/kernel.release`（含 `aarch64`）；`nm` 有 `hook_wrap`/`hook_install`/`kp_kpm_load_sc`/`kp_bypass_kcfi`/`kernelpatch_init`/`kp_resolve_symbol`/`kp_patch_text`；无 `.altinstructions`；`modinfo` 描述是 `KernelPatch LKM`；无未解析符号（modpost 通过） | 本分支 |
 | **M2** | 让 SukiSU KPM 前端真的能调 KP | `patches/vendor/0008-*` 的 `sukisu_kpm_bridge` 改走 KP 的 inline hook（而不是现在的 `find_kernel_symbol_exact("__arm64_sys_truncate")` 探测）；`hook_wrap1` 是 `kernel/include/hook.h` 里的 `static inline`，M2 的 shim 必须用真实链式 hook API | 已完成（`patches/kernelpatch-lkm/sukisu_shim.*`，已合 main `17e4dad`） |
 | **M3** | 真机加载 | 设备上 `insmod kernelpatch.ko` 成功，`dmesg` 出现 `kernelpatch-lkm: KernelPatch LKM ready`；`/proc/kallsyms` 里有 `hook_wrap`；`lsmod` 可见；卸载干净（`rmmod` 后无残留 hook） | 已完成（2026-12-09 main 内核实测，见 §11） |
-| **M4** | KPM 端到端 | SukiSU 管理器安装并加载一个 `.kpm`（如 `kpm` 的 hello 包），KPM 的 `kpatch` 回调被调用；`ioctl` 返回成功而非 `-EOPNOTSUPP` | 进行中：首次真实 `.kpm`（4008 B）装载时内核冻住约 30 s 后看门狗重启、无日志；panic 也算不出证据（真机 panic 不落 oops 分区），已加 abort 探针（`kp_abort_stage` + `kp_abort_action=2` 返回 `-EINTR`）逐阶段二分，见 §12 |
+| **M4** | KPM 端到端 | SukiSU 管理器安装并加载一个 `.kpm`（如 `kpm` 的 hello 包），KPM 的 `kpatch` 回调被调用；`ioctl` 返回成功而非 `-EOPNOTSUPP` | 进行中：首次真实 `.kpm`（4008 B）装载时内核冻住约 30 s 后看门狗重启、无日志；panic 也算不出证据（真机 panic 不落 oops 分区），已加 abort 探针（`kp_abort_stage` + `kp_abort_action=2` 返回 `-EINTR`）逐阶段二分，见 §12；**真机已把挂点夹到 stage 7→8 之间（`kp_call_init` 里），见 §13** |
 
 ## 7. 风险清单
 
@@ -580,3 +580,117 @@ indentation; statement is not part of the previous 'if'
 重启设备（只用于调试）；`action=2` 只让这一次 load 失败（返回 `-EINTR`，镜像按上表
 释放或按 init 失败清理），不会留下无法卸载的钩子。`panic()` 在上游是
 `EXPORT_SYMBOL`（`kernel/panic.c`，6.6 里第 456 行），modpost 不会报 `undefined!`。
+
+## 13. M4b：stage 7→8 之间的挂死与 init 调用探针（`kp_probe_mode`）
+
+### 13.1 真机二分结论（2026-12-09，Lead 实测）
+
+| 参数 | 结果 |
+|---|---|
+| `kp_abort_stage=7` `kp_abort_action=2` | 干净返回 `-EINTR`；dmesg 完整打出 `stage 0..6 ... ok` + `aborted at stage 7 (simulated)` |
+| `kp_abort_stage=8` `kp_abort_action=2` | 整机硬挂（无返回、无日志） |
+
+stage 7 的标记在 `kp_call_init()` **之前**、stage 8 的在它**之后**，所以挂死发生在这一句里：
+
+```c
+rc = kp_call_init(mod->init, mod->args, event, reserved);
+```
+
+样本是 noop `.kpm`：8 字节 `.kpm.init`、零未定义符号、init 只是 `return 0;`。也就是说
+符号解析/重定位/参数传递都已经走完，卡在「进入 KPM 代码」这一步本身（kCFI 间接调用
+检查、BTI、或调用点的指令/栈约定）。设备重启后 dmesg/pstore/console 全部丢失，于是需要
+把「挂死」变成「能看见的失败」。
+
+### 13.2 本版做的两件事（同一补丁 `patches/kernelpatch/0002-stage-panic.patch`）
+
+1. **`kp_call_init` / `kp_call_exit` 加 `__noinline__`**（保留 `no_sanitize("cfi")`）：
+
+   ```c
+   __attribute__((no_sanitize("cfi"), __noinline__))
+   static long kp_call_init(...);
+   __attribute__((no_sanitize("cfi"), __noinline__))
+   static long kp_call_exit(...);
+   ```
+
+   怀疑点是 `static` 函数被内联进 CFI 插桩的 `kp_load_module()` 后，间接调用带着调用者
+   的 kCFI 检查/栈约定；`__noinline__` 把这条边界变成独立函数帧，CFI 检查只发生在它
+   自己的 `blr` 上。
+
+2. **新模块参数 `kp_probe_mode`**（`int`，`0644`，默认 `0`）：`=1` 时 init 不直接在
+   主线程调，而是 `kthread_run()` 一个名为 `kpm-probe` 的线程去调，主线程
+   `wait_for_completion_timeout(&probe->done, 10 * HZ)`：
+
+   | 情况 | 行为 |
+   |---|---|
+   | 10 s 内返回 | 照常继续（stage 8 检查、成功入链表或失败清理） |
+   | 超时 | 不 panic：`set_load_error(info, "init call did not return within 10 s")` + 返回 `-ETIMEDOUT`，`ksud` 正常报错，**设备保持存活** |
+
+   超时后立刻打印 stuck 线程（这是本实验最重要的产出）：用 `for_each_process_thread()`
+   找 `comm == "kpm-probe"` 的任务，`pr_emerg` 打：
+
+   - `pid`、`comm`、`state`（`task->__state`）、`tflags`（`task->flags`）、`on_cpu`；
+   - `pc` / `sp`（`thread_saved_pc()`/`thread_saved_sp()`，即最后一次上下文切出的位置）、
+     `stack` 范围（`task->stack` .. `+THREAD_SIZE`，`%px`）、`ti_flags`（`thread_info->flags`）；
+   - 若 `sp` 落在该栈范围内，再打栈顶 8 个字，每个字带 `%pS` 解析成符号——这就是一条
+     「不依赖 unwinder 的调用栈」。
+
+### 13.3 超时路径为什么故意泄漏
+
+挂住的线程可能仍在 KPM 镜像里执行。释放它正在跑的代码页（或它正引用的 `args` 字符串）
+会把「挂死」变成随机崩溃，而本机没有可用的 dump 通道。所以超时路径：**不释放** KPM
+镜像、`args` 字符串和 `struct kp_module`，且**保留** `kp_loading_mod`（它的范围检查还会
+掩护这个仍然活着的镜像，避免 CFI bypass 把它判成非法地址），只把 `-ETIMEDOUT` 通过
+`set_kpm_load_result()` 报回 `ksud`。代价是一次装载的内存泄漏，换来设备活着 + 证据。
+
+### 13.4 与 abort 探针的关系
+
+`kp_probe_mode=1` 与 `kp_abort_stage`/`kp_abort_action` 可同时设置，**以 abort 为准**：
+stage 7 在起线程之前检查、stage 8 在线程返回之后检查，所以 abort 触发的阶段不会被
+probe 线程插队。
+
+### 13.5 设备用法
+
+```sh
+insmod kernelpatch.ko
+echo 1 > /sys/module/kernelpatch/parameters/kp_probe_mode
+ksud kpm load /data/adb/.../kpm_noop.kpm      # 10 s 后返回 -ETIMEDOUT，设备不死
+dmesg | grep kpm-probe
+```
+
+典型输出与读法：
+
+```text
+kernelpatch-lkm: kpm-probe armed, waiting up to 10 s for the KPM init
+kernelpatch-lkm: kpm-probe timed out after 10 s
+kernelpatch-lkm: kpm-probe stuck: pid=1234 comm=kpm-probe state=0x1 tflags=0x402 on_cpu=0
+kernelpatch-lkm: kpm-probe stuck: pc=ffffffc012345678 sp=ffffffc0abcdef00 stack=... ti_flags=0x40
+kernelpatch-lkm: kpm-probe stuck: stack[0] sp+ 0 = ffffffc0... kp_call_init+0x1c/0x40
+```
+
+| 观察 | 含义 |
+|---|---|
+| `state` 为可中断/不可中断睡眠值 | init 里进了睡眠且没人唤醒（锁/等待队列） |
+| `state=0x0`（running）但 `on_cpu=0` | 线程被切走后没再被调度（自旋/死锁/关抢占） |
+| `stack[i]` 的 `%pS` | 直接给出卡在哪个函数（sp 之后的第一条即可） |
+| 连 `kpm-probe timed out` 都没有 | 挂点更早（起线程前或 `wait_for_completion_timeout()` 内部），说明问题不在 init 体里 |
+| 线程正常返回 `init returned 0` 但仍挂 | 挂点在 stage 8 之后（`set_memory_x`/链表/上报），与 init 无关 |
+
+### 13.6 构建侧断言
+
+- 源码里必须有 `module_param_named(kp_probe_mode, kp_probe_mode, int, 0644)`、
+  `kthread_run(kp_init_probe_thread, probe, "kpm-probe")`、
+  `wait_for_completion_timeout(&probe->done, 10 * HZ)`、
+  `set_load_error(info, "init call did not return within 10 s")`；
+- `kernelpatch.ko` 字符串表里必须有 `parm=kp_probe_mode`、
+  `init call did not return within 10 s`、`kpm-probe stuck`；
+- `kernelpatch.txt` 记 `init probe: kp_probe_mode=1 ...`，Step Summary 多一行
+  `| M4 init probe | ... |`；
+- `scripts/66_check_kpm_stage_probe.py` 的阶段/清理不变量检查照旧执行。
+
+### 13.7 已知限制
+
+- kthread 的 `current->mm` 是 `NULL`：KPM init 若通过 `reserved` 参数写回用户态
+  （`copy_to_user`）会失败。noop 样本不用它，装载结果本身仍由调用线程上报；
+- 超时后那次装载的内存不回收（见 13.3），同一 boot 内再次 probe 会继续泄漏；
+- `pc`/`sp` 是最后一次上下文切出的值：若线程一直在 CPU 上打转，它们指向 `cpu_switch_to`
+  附近而不是当前指令，所以栈顶的 `%pS` 比 `pc` 更可信。

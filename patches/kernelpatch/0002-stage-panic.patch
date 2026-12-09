@@ -1,8 +1,50 @@
 diff --git a/lkm/kpm/module.c b/lkm/kpm/module.c
-index ef81783..735dfc9 100644
+index ef81783..677e673 100644
 --- a/lkm/kpm/module.c
 +++ b/lkm/kpm/module.c
-@@ -804,6 +804,97 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
+@@ -14,16 +14,19 @@
+ #include "symbols.h"
+ 
+ #include <linux/atomic.h>
++#include <linux/completion.h>
+ #include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/fs.h>
+ #include <linux/kallsyms.h>
+ #include <linux/kernel.h>
++#include <linux/kthread.h>
+ #include <linux/list.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/rculist.h>
+ #include <linux/rcupdate.h>
++#include <linux/sched/signal.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+@@ -234,14 +237,19 @@ static void kp_flush_kpm_icache(void *start, size_t size)
+ 	isb();
+ }
+ 
+-__attribute__((no_sanitize("cfi")))
++/* noinline: keep the indirect KPM call in a frame of its own.  Inlined into the
++ * CFI-instrumented loader the call site inherits that function's kCFI/stack
++ * conventions, and KPM code (bare-metal, no [fn-4] type hash, no landing pads)
++ * then faults on the first kernel call; out of line the boundary stays exactly
++ * where the probe thread can also see it. */
++__attribute__((no_sanitize("cfi"), __noinline__))
+ static long kp_call_init(mod_initcall_t *fn, const char *args, const char *event,
+ 			 void __user *reserved)
+ {
+ 	return (*fn)(args, event, reserved);
+ }
+ 
+-__attribute__((no_sanitize("cfi")))
++__attribute__((no_sanitize("cfi"), __noinline__))
+ static long kp_call_exit(mod_exitcall_t *fn, void __user *reserved)
+ {
+ 	return (*fn)(reserved);
+@@ -804,6 +812,236 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
  	}
  }
  
@@ -64,6 +106,11 @@ index ef81783..735dfc9 100644
 +MODULE_PARM_DESC(kp_abort_stage,
 +		 "KPM load stage to abort at (1=elf header, 2=load info, 3=move module, 4=set_memory_x, 5=clear bti, 6=icache flush, 7=before init, 8=init returned); 0 = disabled");
 +
++static int kp_probe_mode;
++module_param_named(kp_probe_mode, kp_probe_mode, int, 0644);
++MODULE_PARM_DESC(kp_probe_mode,
++		 "1 = call the KPM init from a kthread and give up after 10 s (kp_abort_stage wins when both are armed)");
++
 +/*
 + * Mark that stage n completed.  Returns 0 when the loader must continue and
 + * -EINTR when kp_abort_action=2 armed the abort for this stage: the caller then
@@ -97,10 +144,144 @@ index ef81783..735dfc9 100644
 +	return 0;
 +}
 +
++/*
++ * Probe mode (kp_probe_mode=1): run the KPM's init on a kthread named
++ * "kpm-probe" and wait at most 10 s for it.  The failure being diagnosed is a
++ * device that freezes inside the init call: with the call on a kernel thread
++ * the console survives, the loader returns -ETIMEDOUT to ksud instead of
++ * hanging, and the stuck thread can be described (pid, state, saved pc/sp,
++ * stack range, thread_info flags and the first stack words) in dmesg.
++ *
++ * A thread that is stuck inside the image owns that image and the args string
++ * from then on: the timeout path leaks both plus struct kp_module and leaves
++ * kp_loading_mod published (it still shields the live image from the CFI
++ * bypass checks), because freeing code that a live thread may still execute
++ * would turn a hang into a crash.  kp_abort_stage/kp_abort_action still win:
++ * stage 7 is marked before the thread starts, stage 8 after it returned.
++ *
++ * Limitation: a kthread has no ->mm, so a KPM init that hands a result back
++ * through `reserved` (copy_to_user) fails; the noop sample does not use it and
++ * the load result itself is still reported by the calling task.
++ */
++struct kp_init_probe {
++	struct completion done;
++	mod_initcall_t *fn;
++	const char *args;
++	const char *event;
++	void __user *reserved;
++	long rc;
++};
++
++static struct task_struct *kp_probe_task;
++
++static int kp_init_probe_thread(void *arg)
++{
++	struct kp_init_probe *probe = arg;
++
++	pr_emerg(KPLKM_TAG ": kpm-probe thread pid=%d: calling KPM init fn=%px\n",
++		 current->pid, (void *)probe->fn);
++	probe->rc = kp_call_init(probe->fn, probe->args, probe->event,
++				 probe->reserved);
++	pr_emerg(KPLKM_TAG ": kpm-probe thread pid=%d: init returned %ld\n",
++		 current->pid, probe->rc);
++	complete(&probe->done);
++	return 0;
++}
++
++/* Describe a thread that stopped inside the KPM init.  cpu_context is saved on
++ * context switch, so pc/sp are "where it was last switched out", which is what
++ * a stuck task looks like from the outside. */
++static void kp_probe_report_task(struct task_struct *task)
++{
++	struct thread_info *ti = task_thread_info(task);
++	unsigned long pc = (unsigned long)thread_saved_pc(task);
++	unsigned long sp = (unsigned long)thread_saved_sp(task);
++	unsigned long stack = (unsigned long)task->stack;
++	unsigned long end = stack + THREAD_SIZE;
++	int i;
++
++	pr_emerg(KPLKM_TAG ": kpm-probe stuck: pid=%d comm=%s state=%#x tflags=%#x on_cpu=%d\n",
++		 task->pid, task->comm, READ_ONCE(task->__state), task->flags,
++		 task->on_cpu);
++	pr_emerg(KPLKM_TAG ": kpm-probe stuck: pc=%px sp=%px stack=%px-%px ti_flags=%#lx\n",
++		 (void *)pc, (void *)sp, (void *)stack, (void *)end,
++		 (unsigned long)READ_ONCE(ti->flags));
++	if (sp < stack || sp + 8 * sizeof(unsigned long) > end) {
++		pr_emerg(KPLKM_TAG ": kpm-probe stuck: sp outside the task stack, no stack words\n");
++		return;
++	}
++	for (i = 0; i < 8; i++) {
++		unsigned long word = *(unsigned long *)(sp + i * sizeof(unsigned long));
++
++		pr_emerg(KPLKM_TAG ": kpm-probe stuck: stack[%d] sp+%2d = %px %pS\n",
++			 i, i * (int)sizeof(unsigned long), (void *)word,
++			 (void *)word);
++	}
++}
++
++static void kp_probe_report_stuck(void)
++{
++	struct task_struct *p, *t;
++
++	rcu_read_lock();
++	for_each_process_thread(p, t) {
++		if (strcmp(t->comm, "kpm-probe"))
++			continue;
++		kp_probe_report_task(t);
++		rcu_read_unlock();
++		return;
++	}
++	rcu_read_unlock();
++	pr_emerg(KPLKM_TAG ": kpm-probe thread not found (it exited without completing?)\n");
++}
++
++static long kp_probe_call_init(struct kp_module *mod, const char *event,
++			       void __user *reserved, struct kp_load_info *info)
++{
++	struct kp_init_probe *probe;
++	unsigned long left;
++	long rc;
++
++	probe = kzalloc(sizeof(*probe), GFP_KERNEL);
++	if (!probe) {
++		set_load_error(info, "allocate the kpm-probe state failed");
++		return -ENOMEM;
++	}
++	init_completion(&probe->done);
++	probe->fn = mod->init;
++	probe->args = mod->args;
++	probe->event = event;
++	probe->reserved = reserved;
++
++	WRITE_ONCE(kp_probe_task,
++		   kthread_run(kp_init_probe_thread, probe, "kpm-probe"));
++	if (IS_ERR(kp_probe_task)) {
++		rc = PTR_ERR(kp_probe_task);
++		WRITE_ONCE(kp_probe_task, NULL);
++		kfree(probe);
++		set_load_error(info, "start the kpm-probe thread failed");
++		return rc;
++	}
++	pr_emerg(KPLKM_TAG ": kpm-probe armed, waiting up to 10 s for the KPM init\n");
++
++	left = wait_for_completion_timeout(&probe->done, 10 * HZ);
++	if (!left) {
++		pr_emerg(KPLKM_TAG ": kpm-probe timed out after 10 s\n");
++		kp_probe_report_stuck();
++		set_load_error(info, "init call did not return within 10 s");
++		/* probe and struct kp_module are leaked on purpose: the thread may
++		 * still be executing the image and holding the args string. */
++		return -ETIMEDOUT;
++	}
++	rc = probe->rc;
++	kfree(probe);
++	return rc;
++}
++
  static struct kp_module *kp_find_module(const char *name)
  {
  	struct kp_module *pos;
-@@ -822,6 +913,9 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
+@@ -822,6 +1060,9 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
  	struct kp_load_info *info = &load_info;
  	long rc = 0;
  
@@ -110,7 +291,7 @@ index ef81783..735dfc9 100644
  	if (!kp_module_alloc && !kp_execmem_alloc) {
  		set_load_error(info, "executable memory allocator unavailable");
  		rc = -ENOSYS;
-@@ -830,8 +924,12 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
+@@ -830,8 +1071,12 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
  
  	if ((rc = elf_header_check(info)))
  		goto out;
@@ -123,7 +304,7 @@ index ef81783..735dfc9 100644
  
  	if (kp_find_module(info->info.name)) {
  		logkfd("%s exist\n", info->info.name);
-@@ -865,6 +963,8 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
+@@ -865,6 +1110,8 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
  		goto free;
  	}
  	logkfe("KPM [%s] moved to %px init=%px\n", info->info.name, mod->start, mod->init);
@@ -132,7 +313,7 @@ index ef81783..735dfc9 100644
  	if ((rc = simplify_symbols(mod, info)))
  		goto free;
  	logkfe("KPM [%s] symbols resolved\n", info->info.name);
-@@ -885,17 +985,29 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
+@@ -885,39 +1132,77 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
  			logke("KPM [%s] set_memory_x(%px, %d) = %d\n",
  			      info->info.name, mod->start, npages, xret);
  	}
@@ -165,7 +346,27 @@ index ef81783..735dfc9 100644
  	WRITE_ONCE(kp_loading_mod, mod);
  	pr_emerg(KPLKM_TAG ": KPM [%s] call init fn=%px (*fn)=%px args=%px args0='%s' event='%s'\n",
  		 mod->info.name, mod->init,
-@@ -907,17 +1019,28 @@ long kp_load_module(const void *data, int len, const char *args, const char *eve
+ 		 mod->init ? *(mod_initcall_t *)mod->init : 0,
+ 		 mod->args, mod->args ? mod->args : "(null)",
+ 		 event ? event : "(null)");
+-	rc = kp_call_init(mod->init, mod->args, event, reserved);
++	if (READ_ONCE(kp_probe_mode) == 1) {
++		rc = kp_probe_call_init(mod, event, reserved, info);
++		if (rc == -ETIMEDOUT) {
++			/* The probe thread is stuck inside the KPM image.  Leave the
++			 * image, the args string, struct kp_module and
++			 * kp_loading_mod (whose range check shields the live image
++			 * from the CFI bypass) in place and report the timeout to
++			 * ksud: freeing code a live thread may still run would turn
++			 * the hang into a crash. */
++			logkfe("[%s] init did not return, kpm-probe left running\n",
++			       mod->info.name);
++			goto out;
++		}
++	} else {
++		rc = kp_call_init(mod->init, mod->args, event, reserved);
++	}
+ 	WRITE_ONCE(kp_loading_mod, NULL);
  	pr_emerg(KPLKM_TAG ": KPM [%s] init returned %ld\n", mod->info.name, rc);
  
  	if (!rc) {
