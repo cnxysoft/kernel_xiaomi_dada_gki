@@ -687,6 +687,12 @@ kernelpatch-lkm: kpm-probe stuck: stack[0] sp+ 0 = ffffffc0... kp_call_init+0x1c
   `| M4 init probe | ... |`；
 - `scripts/66_check_kpm_stage_probe.py` 的阶段/清理不变量检查照旧执行。
 
+本版产物（CI run 48311448542，commit `5c55c1d`）：`kernelpatch.ko` 1587832 字节，
+sha256 `befc9e7b7c50a404af674af4e591928e1b3539634dae31c737b9f6c89e2dfe38`；`.modinfo`
+里有 3 条 `parm:`（`kp_abort_action` / `kp_abort_stage` / `kp_probe_mode`）。符号表里
+`kp_call_init`（68 B）和 `kp_call_exit`（60 B）仍是独立函数，可证明 `__noinline__` 生效
+（被内联时这两个局部符号会消失）。
+
 ### 13.7 已知限制
 
 - kthread 的 `current->mm` 是 `NULL`：KPM init 若通过 `reserved` 参数写回用户态
