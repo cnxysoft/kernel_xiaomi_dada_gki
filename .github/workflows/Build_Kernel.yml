@@ -94,6 +94,10 @@ on:
         description: "use_qemu_boot only: how many MiB of anonymous memory /init touches in pressure mode"
         type: string
         default: "6144"
+      use_qemu_writeback:
+        description: "use_qemu_boot only: run the real-writeback test in /init - format the built-in brd (/dev/ram0) as a swap device, page anonymous memory out to memcomp, force one writeback pass through /sys/kernel/mm/memcomp/writeback, then fault every page back and compare it with its pattern. Implies the memcomp counter dump; a test that reports a mismatch or no migrated entry fails the job"
+        type: boolean
+        default: false
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
@@ -281,6 +285,15 @@ jobs:
           # pressure phase, so the serial log itself carries the writeback
           # baseline (0/0/0) and whether the readback counters moved.
           QEMU_CHECK_MEMCOMP: ${{ inputs.use_memcomp && 'true' || 'false' }}
+          # The real-writeback test: brd is the only block device this
+          # defconfig has without modules (virtio-blk is =m), so /init
+          # formats /dev/ram0 as swap, pages a fixed mapping out to memcomp
+          # and drives one writeback pass through the sysfs trigger.  The
+          # serial log then carries the counters, the page-by-page verdict
+          # and the ram0 block statistics.
+          QEMU_WRITEBACK: ${{ inputs.use_qemu_writeback && 'true' || 'false' }}
+          QEMU_WB_MIB: "16"
+          QEMU_WB_MB: "64"
           QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio

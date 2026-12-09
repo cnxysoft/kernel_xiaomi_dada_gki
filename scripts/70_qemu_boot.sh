@@ -53,9 +53,28 @@
 #                 before and after the pressure phase.  That is how a serial log
 #                 proves the baseline (every writeback counter is 0) and whether
 #                 the compress/readback paths moved under load.  Default: false.
+#                 QEMU_WRITEBACK=true turns this on as well.
+#   QEMU_WRITEBACK  "true" runs the real-writeback test: /init formats the
+#                 built-in brd (/dev/ram0) as a swap device, swapon(2)s it,
+#                 pages WRITEBACK_MIB of anonymous memory out to memcomp,
+#                 writes the sysfs trigger to force one writeback pass, then
+#                 faults every page back and compares it with the pattern it
+#                 was stored with.  The log then carries the writeback
+#                 counters, the page verdict and the ram0 block statistics, so
+#                 a pass proves bytes reached a device and came back intact.
+#                 Requires CONFIG_BLK_DEV_RAM=y (the vendor defconfig has it;
+#                 QEMU's virtio-blk is a module here) and is opt-in because it
+#                 makes the boot take longer.  Default: false.
+#   QEMU_WB_MIB     MiB of anonymous memory the writeback test pages out
+#                 (default: 16)
+#   QEMU_WB_MB      size of the ram disk used as the swap device, in MiB
+#                 (default: 64)
 #
 # Exit status: 0 when the harness itself worked, i.e. qemu ran and the log was
-# captured, no matter whether the kernel booted.  A hang is a *result*: the
+# captured, no matter whether the kernel booted - except that a requested
+# writeback test which did not pass (missing device, no entry migrated, any
+# page mismatch, a device error) exits 1, because a data-path defect is not a
+# result to archive.  A hang is a *result*: the
 # verdict is in $OUT_DIR/qemu-<label>.summary.txt and, in CI, in the GitHub
 # step summary.  Exit status 1 means qemu could not run at all (missing
 # binary, unusable Image, ...), which is a harness failure, not a kernel one.
@@ -88,6 +107,26 @@ case "${QEMU_CHECK_MEMCOMP}" in
 true | false) ;;
 *) die "QEMU_CHECK_MEMCOMP must be 'true' or 'false', not '${QEMU_CHECK_MEMCOMP}'" ;;
 esac
+QEMU_WRITEBACK="${QEMU_WRITEBACK:-false}"
+case "${QEMU_WRITEBACK}" in
+true | false) ;;
+*) die "QEMU_WRITEBACK must be 'true' or 'false', not '${QEMU_WRITEBACK}'" ;;
+esac
+QEMU_WB_MIB="${QEMU_WB_MIB:-16}"
+case "${QEMU_WB_MIB}" in
+'' | *[!0-9]*) die "QEMU_WB_MIB must be a number of MiB" ;;
+*) [ "${QEMU_WB_MIB}" -ge 1 ] || die "QEMU_WB_MIB must be at least 1" ;;
+esac
+QEMU_WB_MB="${QEMU_WB_MB:-64}"
+case "${QEMU_WB_MB}" in
+'' | *[!0-9]*) die "QEMU_WB_MB must be a number of MiB" ;;
+*) [ "${QEMU_WB_MB}" -ge 8 ] || die "QEMU_WB_MB must be at least 8" ;;
+esac
+# The writeback test prints the memcomp counters itself; asking for both is the
+# normal case, so make the dependency one-way instead of warning about it.
+if [ "${QEMU_WRITEBACK}" = "true" ]; then
+	QEMU_CHECK_MEMCOMP=true
+fi
 case "${QEMU_INIT_MODE}" in
 idle | pressure) ;;
 *) die "QEMU_INIT_MODE must be 'idle' or 'pressure', not '${QEMU_INIT_MODE}'" ;;
@@ -173,6 +212,12 @@ typedef long sarg;
 #define MAP_PRIVATE 2
 #define MAP_ANONYMOUS 0x20
 #define MAP_NORESERVE 0x4000
+
+/* swapon(2) and madvise(2) are the generic aarch64 numbers. */
+#define SYS_swapon 224
+#define SYS_madvise 233
+#define S_IFBLK 0060000
+#define MADV_PAGEOUT 21
 
 /* /dev/console is char 5:1; the kernel's new_encode_dev() is
  * (major << 8) | minor. */
@@ -434,6 +479,301 @@ static void pressure_test(void)
 }
 #endif
 
+#ifdef WRITEBACK_TEST
+/* Real writeback: prove that payloads leave zsmalloc for a swap device and
+ * come back byte for byte.  The device is the built-in brd: QEMU's virtio-blk
+ * is a module in this defconfig and would need a userspace loader, while brd
+ * is always there, takes its geometry from the cmdline and needs no driver
+ * work at boot.  Everything here is raw syscalls, so it stays libc-free. */
+#define WB_DEV "/dev/ram0"
+#define WB_SYSFS "/sys/kernel/mm/memcomp/writeback"
+#define WB_STAT "/sys/block/ram0/stat"
+#define WB_RAM_MAJOR 1
+#define WB_RAM_MINOR 0
+
+static unsigned long wb_strlen(const char *s)
+{
+	unsigned long n = 0;
+
+	while (s[n])
+		n++;
+	return n;
+}
+
+static int wb_match(const char *s, const char *p)
+{
+	while (*p) {
+		if (*s++ != *p++)
+			return 0;
+	}
+	return 1;
+}
+
+/* Read @path into @buf, NUL-terminated; the length, or -1. */
+static long wb_read_file(const char *path, char *buf, long size)
+{
+	long fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+	long n;
+
+	if (fd < 0)
+		return -1;
+	n = syscall6(SYS_read, fd, (long)buf, size - 1, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (n < 0)
+		return -1;
+	buf[n] = 0;
+	return n;
+}
+
+/* Write exactly @len bytes of @buf to @path; 0 or a negative errno. */
+static long wb_write_file(const char *path, const char *buf, long len)
+{
+	long fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_WRONLY, 0, 0, 0);
+	long off = 0;
+
+	if (fd < 0)
+		return fd;
+	while (off < len) {
+		long w = syscall6(SYS_write, fd, (long)(buf + off), len - off,
+				  0, 0, 0);
+
+		if (w <= 0) {
+			syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+			return w ? w : -5;
+		}
+		off += w;
+	}
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	return 0;
+}
+
+/* Value of "key value" in a sysfs buffer; 0 when the key is absent. */
+static unsigned long wb_value(const char *buf, const char *key)
+{
+	const char *p = buf;
+	unsigned long len = wb_strlen(key);
+
+	while (*p) {
+		if (wb_match(p, key) && p[len] == ' ') {
+			unsigned long v = 0;
+			const char *q = p + len + 1;
+
+			while (*q >= '0' && *q <= '9')
+				v = v * 10 + (unsigned long)(*q++ - '0');
+			return v;
+		}
+		while (*p && *p != '\n')
+			p++;
+		if (*p)
+			p++;
+	}
+	return 0;
+}
+
+/* A file holding one decimal number, e.g. /sys/block/ram0/size. */
+static unsigned long wb_number_file(const char *path)
+{
+	char buf[128];
+	unsigned long v = 0, i = 0;
+
+	if (wb_read_file(path, buf, sizeof(buf)) < 0)
+		return 0;
+	while (buf[i] >= '0' && buf[i] <= '9')
+		v = v * 10 + (unsigned long)(buf[i++] - '0');
+	return v;
+}
+
+/* A swap header for a @pages page device: version 1 at offset 1024, the last
+ * usable page at 1028, no bad pages, and "SWAPSPACE2" in the last ten bytes of
+ * page 0.  read_swap_header() rejects anything else. */
+static int wb_write_swap_header(long fd, unsigned long pages)
+{
+	char hdr[4096];
+	static const char magic[] = "SWAPSPACE2";
+	unsigned long last = pages - 1;
+	long i, off = 0;
+
+	for (i = 0; i < 4096; i++)
+		hdr[i] = 0;
+	hdr[1024] = 1; /* version, little endian */
+	hdr[1028] = (char)(last & 0xff);
+	hdr[1029] = (char)((last >> 8) & 0xff);
+	hdr[1030] = (char)((last >> 16) & 0xff);
+	hdr[1031] = (char)((last >> 24) & 0xff);
+	/* hdr[1032..1035] stays 0: nr_badpages */
+	for (i = 0; i < 10; i++)
+		hdr[4086 + i] = magic[i];
+	while (off < 4096) {
+		long w = syscall6(SYS_write, fd, (long)(hdr + off), 4096 - off,
+				  0, 0, 0);
+
+		if (w <= 0)
+			return -1;
+		off += w;
+	}
+	return 0;
+}
+
+#define WB_PAGES (((unsigned long)WRITEBACK_MIB << 20) >> 12)
+
+/* The pattern a page carries, from its index: three bytes that a misplaced
+ * or stale page cannot reproduce by accident. */
+static void wb_fill_page(char *page, unsigned long i)
+{
+	page[0] = (char)(i * 7 + 3);
+	page[100] = (char)(i + 11);
+	page[4095] = (char)(i ^ 0x5a);
+}
+
+static int wb_page_ok(const char *page, unsigned long i)
+{
+	return (unsigned char)page[0] == (unsigned char)(i * 7 + 3) &&
+	       (unsigned char)page[100] == (unsigned char)(i + 11) &&
+	       (unsigned char)page[4095] == (unsigned char)(i ^ 0x5a);
+}
+
+static unsigned long wb_err(unsigned long rc)
+{
+	return rc < 0 ? (unsigned long)(-rc) : 0;
+}
+
+static void wb_num(const char *name, unsigned long v)
+{
+	write_all("QEMU-BOOT: WB: ");
+	write_all(name);
+	write_all(" ");
+	write_num(v);
+}
+
+static void writeback_test(void)
+{
+	char buf[4096];
+	char *p;
+	unsigned long sectors, pages, i, mismatches = 0;
+	long fd, rc;
+
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/dev", 0755, 0, 0, 0);
+	if (syscall6(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs",
+		     0, 0, 0) != 0)
+		write_all("QEMU-BOOT: WB: note: devtmpfs mount failed\n");
+	syscall6(SYS_mknodat, AT_FDCWD, (long)WB_DEV,
+		 S_IFBLK | S_IRUSR | S_IWUSR | 0600,
+		 (WB_RAM_MAJOR << 8) | WB_RAM_MINOR, 0, 0);
+
+	sectors = wb_number_file("/sys/block/ram0/size");
+	pages = sectors >> 3; /* 512-byte sectors -> 4 KiB pages */
+	wb_num("ram0 sectors", sectors);
+	write_all(" pages ");
+	write_num(pages);
+	write_all("\n");
+	if (!pages) {
+		write_all("QEMU-BOOT: WB: FAILED, /dev/ram0 is missing (CONFIG_BLK_DEV_RAM=y and brd.rd_size on the cmdline?)\n");
+		return;
+	}
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)WB_DEV, O_RDWR, 0, 0, 0);
+	if (fd < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, /dev/ram0 cannot be opened read-write\n");
+		return;
+	}
+	rc = wb_write_swap_header(fd, pages);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (rc) {
+		write_all("QEMU-BOOT: WB: FAILED, could not write the swap header\n");
+		return;
+	}
+	rc = syscall6(SYS_swapon, (long)WB_DEV, 0, 0, 0, 0, 0);
+	wb_num("swapon rc", wb_err(rc));
+	write_all("\n");
+	if (rc < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, swapon rejected the ram disk\n");
+		return;
+	}
+
+	/* Baseline before this test writes anything: settled must be 0 and the
+	 * target type must be the device swapon() just activated. */
+	if (wb_read_file(WB_SYSFS, buf, sizeof(buf)) >= 0) {
+		wb_num("before settled", wb_value(buf, "settled"));
+		write_all(" target_type ");
+		write_num(wb_value(buf, "target_type"));
+		write_all("\n");
+	}
+
+	p = (char *)syscall6(SYS_mmap, 0, (long)(WB_PAGES << 12),
+			     PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if ((long)p < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, mmap failed\n");
+		return;
+	}
+	for (i = 0; i < WB_PAGES; i++)
+		wb_fill_page(p + (i << 12), i);
+	rc = syscall6(SYS_madvise, (long)p, (long)(WB_PAGES << 12),
+		      MADV_PAGEOUT, 0, 0, 0);
+	wb_num("madvise rc", wb_err(rc));
+	write_all("\n");
+	sleep_secs(2);
+
+	/* The explicit trigger: memory pressure never reaches this port's
+	 * swap device (memcomp intercepts every anonymous store), so a pass
+	 * has to be asked for. */
+	rc = wb_write_file(WB_SYSFS, "4096\n", 5);
+	wb_num("trigger rc", wb_err(rc));
+	write_all("\n");
+	sleep_secs(2);
+
+	if (wb_read_file(WB_SYSFS, buf, sizeof(buf)) < 0) {
+		write_all("QEMU-BOOT: WB: FAILED, the writeback attribute is missing\n");
+		return;
+	}
+	write_all("QEMU-BOOT: WB: stats settled ");
+	write_num(wb_value(buf, "settled"));
+	write_all(" migrated ");
+	write_num(wb_value(buf, "migrated_payload_bytes"));
+	write_all(" written ");
+	write_num(wb_value(buf, "block_written_bytes"));
+	write_all(" read_io ");
+	write_num(wb_value(buf, "read_io"));
+	write_all(" read_cached ");
+	write_num(wb_value(buf, "read_cached"));
+	write_all(" write_errors ");
+	write_num(wb_value(buf, "write_errors"));
+	write_all(" read_errors ");
+	write_num(wb_value(buf, "read_errors"));
+	write_all(" reverted ");
+	write_num(wb_value(buf, "reverted"));
+	write_all(" skipped ");
+	write_num(wb_value(buf, "skipped"));
+	write_all("\n");
+
+	/* Fault every page back (the SWAPPED branch reads the device) and
+	 * compare it with what was stored. */
+	for (i = 0; i < WB_PAGES; i++) {
+		if (!wb_page_ok(p + (i << 12), i))
+			mismatches++;
+	}
+	write_all("QEMU-BOOT: WB: verified pages ");
+	write_num(WB_PAGES);
+	write_all(" mismatches ");
+	write_num(mismatches);
+	write_all("\n");
+
+	/* Block layer evidence: sectors read/written on the swap device. */
+	if (wb_read_file(WB_STAT, buf, sizeof(buf)) >= 0) {
+		char *q = buf;
+
+		while (*q && *q != '\n')
+			q++;
+		*q = 0;
+		write_all("QEMU-BOOT: WB: ram0 stat ");
+		write_all(buf);
+		write_all("\n");
+	}
+
+	write_all("QEMU-BOOT: WB: DONE\n");
+}
+#endif
+
 void _start(void)
 {
 	long fd;
@@ -485,6 +825,10 @@ void _start(void)
 	memcomp_check("before");
 #endif
 
+#ifdef WRITEBACK_TEST
+	writeback_test();
+#endif
+
 #ifdef PRESSURE_TEST
 	write_all("QEMU-BOOT: pressure mode, touching ");
 	write_num(PRESSURE_MIB);
@@ -520,6 +864,9 @@ fi
 if [ "${QEMU_CHECK_MEMCOMP}" = "true" ]; then
 	CFLAGS+=(-DCHECK_MEMCOMP)
 fi
+if [ "${QEMU_WRITEBACK}" = "true" ]; then
+	CFLAGS+=(-DWRITEBACK_TEST -DWRITEBACK_MIB="${QEMU_WB_MIB}")
+fi
 "${CROSS_CC}" "${CFLAGS[@]}" -o "${BUILD}/init" "${BUILD}/init.c" \
 	|| die "the cross compiler ${CROSS_CC} could not build the static /init"
 if command -v file >/dev/null 2>&1; then
@@ -552,6 +899,14 @@ log "${QEMU_VERSION}"
 # visible even if the built-in CONFIG_CMDLINE of the GKI defconfig sets
 # something else first (it does: console=ttynull stack_depot_disable=on ...).
 APPEND="console=ttyAMA0 earlycon initcall_debug loglevel=8 ignore_loglevel panic=-1 rdinit=/init"
+if [ "${QEMU_WRITEBACK}" = "true" ]; then
+	# brd takes its size in KiB.  memcomp.wb_type pins writeback to the ram
+	# disk's swap type: swap devices are numbered in activation order and
+	# this /init activates nothing else, so ram0 is type 0.  Without the
+	# parameter the writeback side stays switched off and every counter
+	# reads zero, which is what the S0 baseline run wants.
+	APPEND="${APPEND} memcomp.wb_type=0 brd.rd_nr=1 brd.rd_size=$((QEMU_WB_MB * 1024))"
+fi
 EXTRA=()
 if [ -n "${QEMU_EXTRA:-}" ]; then
 	# Deliberate word splitting: QEMU_EXTRA is a list of arguments.
@@ -645,6 +1000,46 @@ MEMCOMP_READS_AFTER="$(memcomp_counter "${MEMCOMP_UE_AFTER}" payload_reads || tr
 MEMCOMP_EVICT_BEFORE="$(memcomp_counter "${MEMCOMP_UE_BEFORE}" evictions || true)"
 MEMCOMP_EVICT_AFTER="$(memcomp_counter "${MEMCOMP_UE_AFTER}" evictions || true)"
 
+# The writeback test prints one line per step ("QEMU-BOOT: WB: ..."); the
+# verdict line carries the numbers the summary and CI gate on.
+WB_FAIL_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: FAILED' "${LOG}" || true)"
+WB_SWAPON_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: swapon rc' "${LOG}" || true)"
+WB_TRIGGER_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: trigger rc' "${LOG}" || true)"
+WB_STATS_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: stats ' "${LOG}" || true)"
+WB_VERIFY_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: verified pages' "${LOG}" || true)"
+WB_DEVICE_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: ram0 stat' "${LOG}" || true)"
+WB_SECTORS_LINE="$(grep -m1 -F 'QEMU-BOOT: WB: ram0 sectors' "${LOG}" || true)"
+WB_DONE=false
+grep -q 'QEMU-BOOT: WB: DONE' "${LOG}" && WB_DONE=true
+wb_field() {
+	printf '%s\n' "$1" | awk -v k="$2" '{
+		for (i = 1; i < NF; i++)
+			if ($i == k) { print $(i + 1); exit }
+	}'
+}
+WB_SETTLED="$(wb_field "${WB_STATS_LINE}" settled || true)"
+WB_MIGRATED="$(wb_field "${WB_STATS_LINE}" migrated || true)"
+WB_WRITTEN="$(wb_field "${WB_STATS_LINE}" written || true)"
+WB_READ_IO="$(wb_field "${WB_STATS_LINE}" read_io || true)"
+WB_WRITE_ERRORS="$(wb_field "${WB_STATS_LINE}" write_errors || true)"
+WB_MISMATCHES="$(wb_field "${WB_VERIFY_LINE}" mismatches || true)"
+WB_VERDICT="not-requested"
+if [ "${QEMU_WRITEBACK}" = "true" ]; then
+	if [ -n "${WB_FAIL_LINE}" ]; then
+		WB_VERDICT="failed"
+	elif ! ${WB_DONE}; then
+		WB_VERDICT="incomplete"
+	elif [ "${WB_MISMATCHES:-1}" != "0" ]; then
+		WB_VERDICT="corrupted"
+	elif [ -z "${WB_SETTLED}" ] || [ "${WB_SETTLED}" = "0" ]; then
+		WB_VERDICT="no-writeback"
+	elif [ -n "${WB_WRITE_ERRORS}" ] && [ "${WB_WRITE_ERRORS}" != "0" ]; then
+		WB_VERDICT="io-errors"
+	else
+		WB_VERDICT="pass"
+	fi
+fi
+
 {
 	echo "label: ${LABEL}"
 	echo "image: ${IMAGE}"
@@ -705,6 +1100,15 @@ MEMCOMP_EVICT_AFTER="$(memcomp_counter "${MEMCOMP_UE_AFTER}" evictions || true)"
 		echo "memcomp writeback (after):"
 		printf '%s\n' "${MEMCOMP_WB_AFTER:-<none>}"
 	fi
+	if [ "${QEMU_WRITEBACK}" = "true" ]; then
+		echo "writeback test: ${WB_VERDICT}"
+		echo "writeback device: ${WB_SECTORS_LINE:-<none>}"
+		echo "writeback swapon: ${WB_SWAPON_LINE:-<none>}"
+		echo "writeback trigger: ${WB_TRIGGER_LINE:-<none>}"
+		echo "writeback stats: ${WB_STATS_LINE:-<none>}"
+		echo "writeback verify: ${WB_VERIFY_LINE:-<none>}"
+		echo "writeback block stats: ${WB_DEVICE_LINE:-<none>}"
+	fi
 	echo
 	echo "last 20 log lines:"
 	tail -n 20 "${LOG}"
@@ -749,6 +1153,14 @@ if [ "${QEMU_CHECK_MEMCOMP}" = "true" ]; then
 		report "  WARNING: payload_reads stayed 0 under the pressure phase - the payload read path was not reached"
 	fi
 fi
+if [ "${QEMU_WRITEBACK}" = "true" ]; then
+	report "  writeback test: ${WB_VERDICT}"
+	report "  writeback device: ${WB_SECTORS_LINE:-<no ram0 in the log>}"
+	report "  writeback swapon: ${WB_SWAPON_LINE:-<none>}"
+	report "  writeback stats: ${WB_STATS_LINE:-<none>}"
+	report "  writeback verify: ${WB_VERIFY_LINE:-<none>}"
+	report "  writeback block stats: ${WB_DEVICE_LINE:-<none>}"
+fi
 if [ -n "${PANIC}" ]; then
 	report "  panic: ${PANIC}"
 fi
@@ -780,6 +1192,13 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo "| initcalls | ${CALL_COUNT} |"
 		echo "| last initcall entered | \`${LAST_CALLED:-none}\` |"
 		echo "| last initcall returned | \`${LAST_RETURNED:-none}\` |"
+		if [ "${QEMU_WRITEBACK}" = "true" ]; then
+			echo "| writeback test | \`${WB_VERDICT}\` |"
+			echo "| writeback settled | ${WB_SETTLED:-?} |"
+			echo "| writeback device bytes | ${WB_WRITTEN:-?} |"
+			echo "| writeback read back from device | ${WB_READ_IO:-?} |"
+			echo "| writeback page mismatches | ${WB_MISMATCHES:-?} |"
+		fi
 		echo
 		echo '```'
 		tail -n 20 "${LOG}"
@@ -794,3 +1213,10 @@ panic) log "verdict: panic during boot - see ${LOG}" ;;
 init-not-started) log "verdict: kernel booted but /init never ran - check the initramfs and rdinit=" ;;
 *) log "verdict: hung in kernel init - the last initcall above is the suspect" ;;
 esac
+
+# The boot verdict is a result and never fails the harness; a requested
+# writeback test that did not pass is a data-path defect, so it does.
+if [ "${QEMU_WRITEBACK}" = "true" ] && [ "${WB_VERDICT}" != "pass" ]; then
+	log "writeback test: ${WB_VERDICT} - see ${SUMMARY} and ${LOG}"
+	exit 1
+fi

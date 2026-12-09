@@ -31,7 +31,32 @@ means memory pressure never reaches the swap device.
  #include <linux/shrinker.h>
  #include <linux/slab.h>
  #include <linux/swap.h>
-@@ -456,6 +458,70 @@
+@@ -65,6 +67,13 @@
+ #include "swap.h"
+ #include "memcomp/fault_alloc.h"
+ #include "internal.h"
++
++/*
++ * The writeback headers included below decompress a payload into a swap page,
++ * and both the compressor and the decompressor live further down this file.
++ */
++static int memcomp_decompress_payload(const void *src,
++				      unsigned int compressed_len, void *dst);
+ 
+ /*
+  * A single zsmalloc pool minimizes partially-filled zspages and thus
+@@ -449,13 +458,78 @@
+ static atomic64_t memcomp_user_payload_releases_age[MEMCOMP_AGE_BUCKETS];
+ 
+ /*
+- * Writeback accounting.  This port has no writeback path yet, so all three
+- * counters stay at zero; S1 fills them in.  They are reported anyway so that
+- * a reading of zero means "nothing was migrated", not "nothing is counted".
++ * Writeback accounting, in bytes: payload bytes that left the pool, bytes the
++ * swap device accepted for them, and the pool's own page change around a pass.
++ * They are reported from the start so that a reading of zero means "nothing
++ * was migrated", not "nothing is counted".
+  */
  static atomic64_t memcomp_writeback_migrated_payload_bytes = ATOMIC64_INIT(0);
  static atomic64_t memcomp_writeback_block_written_bytes = ATOMIC64_INIT(0);
  static atomic64_t memcomp_writeback_pool_bytes_freed = ATOMIC64_INIT(0);
@@ -102,7 +127,7 @@ means memory pressure never reaches the swap device.
  #ifdef CONFIG_MEMCOMP_DEBUG_STATS
  /* Keep debug-only selection diagnostics off a globally contended cacheline. */
  enum memcomp_placement_stat {
-@@ -554,6 +620,11 @@
+@@ -554,6 +628,11 @@
  static atomic64_t memcomp_swapoff_entries = ATOMIC64_INIT(0);
  static atomic64_t memcomp_swapoff_read_io = ATOMIC64_INIT(0);
  static atomic64_t memcomp_swapoff_fail = ATOMIC64_INIT(0);
@@ -114,7 +139,7 @@ means memory pressure never reaches the swap device.
  #endif
  
  /*
-@@ -811,13 +882,142 @@
+@@ -811,13 +890,142 @@
  }
  
  /* References on the slot, of entries and in-flight faults; racy by nature. */
@@ -264,7 +289,7 @@ means memory pressure never reaches the swap device.
  
  #else /* !CONFIG_SWAP */
  
-@@ -863,6 +1063,9 @@
+@@ -863,6 +1071,9 @@
  #include "memcomp/query.h"
  #include "memcomp/scan.h"
  #include "memcomp/payload.h"
@@ -274,7 +299,7 @@ means memory pressure never reaches the swap device.
  
  /* Caller holds the token lock. */
  
-@@ -2447,6 +2650,112 @@
+@@ -2447,6 +2658,112 @@
  	return !r->ret || r->ret == -E2BIG || r->ret == -ENOSPC ? r : NULL;
  }
  
@@ -387,7 +412,7 @@ means memory pressure never reaches the swap device.
  #include "memcomp/anon_store.h"
  
  /*
-@@ -2459,6 +2768,138 @@
+@@ -2459,6 +2776,138 @@
   * Core load - decompress one page from @entry into @dst.  Sleeps on the
   * token lock and possibly swap IO; never called under the PTE lock.
   */
@@ -526,7 +551,7 @@ means memory pressure never reaches the swap device.
  #include "memcomp/load.h"
  #include "memcomp/consumers.h"
  
-@@ -4101,27 +4542,76 @@
+@@ -4101,27 +4550,76 @@
  static struct kobj_attribute user_events_attr = __ATTR_RO(user_events);
  
  /*
