@@ -80,7 +80,13 @@ log "KernelPatch source at ${ACTUAL}"
 
 # ---------------------------------------------------------------- arm64 kpimg
 log "building the arm64 KernelPatch payload (kpimg)"
-make -C "${KP_DIR}/kernel" TARGET_COMPILE="${KP_TARGET_COMPILE}" -j"$(nproc)" >/dev/null
+# Ubuntu's aarch64 gcc enables -fstack-protector-strong by default, but the
+# payload links against a custom linker script with no libc: __stack_chk_guard
+# and __stack_chk_fail would be undefined.  KP's own build.sh builds the
+# payload without the stack protector, so pass it through the environment
+# (the Makefile appends to CFLAGS, a command-line CFLAGS would clobber them).
+CFLAGS="-fno-stack-protector -fno-stack-clash-protection" \
+	make -C "${KP_DIR}/kernel" TARGET_COMPILE="${KP_TARGET_COMPILE}" -j"$(nproc)" >/dev/null
 [ -s "${KP_DIR}/kernel/kpimg" ] || die "kpimg was not produced"
 log "kpimg: $(stat -c %s "${KP_DIR}/kernel/kpimg") bytes"
 
