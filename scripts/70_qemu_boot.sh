@@ -439,6 +439,21 @@ fi
 REACHED_INIT=false
 grep -q 'INIT REACHED' "${LOG}" && REACHED_INIT=true
 PANIC="$(grep -m1 -E 'Kernel panic|Unable to handle kernel|Internal error|Call trace:' "${LOG}" || true)"
+# "Freeing unused kernel memory" is printed by start_kernel() right before it
+# execs /init: a log that gets there but never says INIT REACHED means the
+# kernel booted and the initramfs (or rdinit=) is what is broken - very
+# different from a kernel that never leaves its initcalls.
+FREEING="$(grep -m1 -E 'Freeing unused kernel memory' "${LOG}" || true)"
+AFTER_FREEING="$(awk '/Freeing unused kernel memory/ { found = 1; next } found' "${LOG}" | wc -l | tr -d ' ')"
+if ${REACHED_INIT}; then
+	VERDICT="reached-userspace"
+elif [ -n "${PANIC}" ]; then
+	VERDICT="panic"
+elif [ -n "${FREEING}" ]; then
+	VERDICT="init-not-started"
+else
+	VERDICT="hang-in-initcall"
+fi
 
 # initcall_debug prints "calling  <fn> @ <pid>" and "initcall <fn> returned N
 # after T usecs"; a "calling" without a following "returned" is the hang point.
@@ -456,11 +471,24 @@ RUN_INIT="$(grep -m1 -E 'Run /init as init process' "${LOG}" || true)"
 	echo "qemu exit status: ${QEMU_RC} (124 = timeout)"
 	echo "init mode: ${QEMU_INIT_MODE} (pressure target: ${QEMU_PRESSURE_MIB} MiB)"
 	echo "log lines: ${LOG_LINES}"
-	if ${REACHED_INIT}; then
-		echo "verdict: REACHED USERSPACE - the kernel completed its initcalls"
-	else
-		echo "verdict: HUNG BELOW USERSPACE - no \"INIT REACHED\" in the log"
-	fi
+	case "${VERDICT}" in
+	reached-userspace)
+		echo "verdict: REACHED USERSPACE - the kernel completed its initcalls and ran /init"
+		;;
+	panic)
+		echo "verdict: PANIC - the kernel died above (see the panic/abort line)"
+		;;
+	init-not-started)
+		echo "verdict: KERNEL BOOTED, INIT DID NOT RUN - the log passes"
+		echo "         'Freeing unused kernel memory' and ${AFTER_FREEING} line(s) follow it,"
+		echo "         but never prints INIT REACHED: look at the initramfs / rdinit=, not"
+		echo "         at the initcalls"
+		;;
+	*)
+		echo "verdict: HUNG IN KERNEL INIT - no \"INIT REACHED\" and no"
+		echo "         'Freeing unused kernel memory': the last initcall above never returned"
+		;;
+	esac
 	if [ -n "${PANIC}" ]; then
 		echo "panic/abort line: ${PANIC}"
 	fi
@@ -477,11 +505,20 @@ RUN_INIT="$(grep -m1 -E 'Run /init as init process' "${LOG}" || true)"
 	tail -n 20 "${LOG}"
 } >"${SUMMARY}"
 
-if ${REACHED_INIT}; then
+case "${VERDICT}" in
+reached-userspace)
 	report "qemu boot: PASS - the kernel reached userspace (INIT REACHED)"
-else
-	report "qemu boot: HANG - the kernel did not reach userspace (no INIT REACHED)"
-fi
+	;;
+panic)
+	report "qemu boot: PANIC - the kernel died during boot"
+	;;
+init-not-started)
+	report "qemu boot: KERNEL BOOTED BUT INIT DID NOT RUN - the initramfs/rdinit= is the suspect, not the kernel"
+	;;
+*)
+	report "qemu boot: HANG - the kernel never finished its initcalls (no INIT REACHED)"
+	;;
+esac
 report "  log: ${LOG}"
 report "  summary: ${SUMMARY}"
 report "  ${CALL_COUNT} initcalls entered, last one: ${LAST_CALLED:-<none>}"
@@ -499,12 +536,17 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo
 		if ${REACHED_INIT}; then
 			echo "**PASS** - the kernel reached userspace (\`INIT REACHED\`)."
+		elif [ -n "${PANIC}" ]; then
+			echo "**PANIC** - the kernel died during boot."
+		elif [ -n "${FREEING}" ]; then
+			echo "**KERNEL BOOTED, INIT DID NOT RUN** - \`Freeing unused kernel memory\` is in the log (${AFTER_FREEING} line(s) after it) but not \`INIT REACHED\`; the initramfs/\`rdinit=\` is the suspect."
 		else
-			echo "**HANG** - the kernel did not reach userspace (no \`INIT REACHED\`)."
+			echo "**HANG** - the kernel never left its initcalls (no \`INIT REACHED\`, no \`Freeing unused kernel memory\`)."
 		fi
 		echo
-		echo '| | |'
+		echo "| | |"
 		echo '|---|---|'
+		echo "| verdict | \`${VERDICT}\` |"
 		echo "| kernel | \`${KREL:-unknown}\` |"
 		echo "| qemu | ${QEMU_VERSION} |"
 		echo "| timeout | ${QEMU_TIMEOUT}s (exit ${QEMU_RC}) |"
@@ -519,8 +561,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 # A hang is the result we came for; only a broken harness is an error.
-if ${REACHED_INIT}; then
-	log "verdict: reached userspace"
-else
-	log "verdict: hung below userspace - the last initcall above is the suspect"
-fi
+case "${VERDICT}" in
+reached-userspace) log "verdict: reached userspace" ;;
+panic) log "verdict: panic during boot - see ${LOG}" ;;
+init-not-started) log "verdict: kernel booted but /init never ran - check the initramfs and rdinit=" ;;
+*) log "verdict: hung in kernel init - the last initcall above is the suspect" ;;
+esac
