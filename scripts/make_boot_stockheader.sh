@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the "stock header" boot image: the stock boot header of the device
-# with our kernel in it.
+# with our kernel in it, and a fresh AVB footer.
 #
 #   make_boot_stockheader.sh <stock boot_a.img> <Image> [output]
 #
@@ -10,12 +10,12 @@
 # larger cannot be flashed, fastboot transfers it and the bootloader refuses
 # the write.
 #
-# The stock tail (the padding, the vbmeta blob and the AVB footer) is not
-# carried over: it describes the stock kernel, and the vbmeta blob even sits
-# at an offset that the larger new kernel overlaps.  The tail is zero filled
-# instead, so the image carries no AVB footer.  The device has to run with
-# the AVB verification disabled, which the vbmeta_disabled.img in the
-# artifacts takes care of.
+# The stock tail (the padding, the vbmeta blob and the AVB footer) is dropped
+# by mkbootimg.py: it describes the stock kernel, and the vbmeta blob even sits
+# at an offset that the larger new kernel overlaps.  scripts/add_avb_footer.sh
+# then writes a fresh footer and vbmeta for the new kernel, exactly like the
+# packaging does (scripts/80_package.sh), so the image can be flashed with the
+# AVB verification enabled - see docs/BOOT_FROM_PARTITION_ROOTCAUSE.md.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,7 +46,15 @@ python3 "${HERE}/mkbootimg.py" \
 	--out "${OUT}" \
 	--partition-size "${BOOT_PARTITION_SIZE}"
 
+# The bootloader verifies boot through the AVB footer at the end of the
+# partition; the repack zero fills the tail and drops the stock footer, so a
+# fresh one for this kernel has to be added before the image can be flashed.
+AVBTOOL="${AVBTOOL:-${HERE}/vendor/avbtool.py}" \
+	BOOT_PARTITION_SIZE="${BOOT_PARTITION_SIZE}" \
+	bash "${HERE}/add_avb_footer.sh" "${OUT}"
+
 python3 "${HERE}/inspect_bootimg.py" "${OUT}"
 python3 "${HERE}/check_bootimg_size.py" "${OUT}" --partition-size "${BOOT_PARTITION_SIZE}" --exact
+python3 "${HERE}/check_avb_footer.py" "${OUT}" --partition-size "${BOOT_PARTITION_SIZE}" --exact
 
 echo "boot-stockheader: ${OUT}"

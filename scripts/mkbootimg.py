@@ -29,9 +29,12 @@ Two modes:
    holds the padding, the vbmeta blob and the AVB footer, and all three
    describe the *stock* kernel.  The vbmeta blob also sits at an offset
    (36,888,576 on the Xiaomi 15) that the new, larger kernel overlaps, so it
-   cannot even be relocated.  The tail is zero filled instead and the image
-   carries no AVB footer - the device has to run with the AVB verification
-   disabled, which the vbmeta image in the artifacts takes care of.
+   cannot even be relocated.  The tail is zero filled instead, and the image
+   therefore carries no AVB footer yet: ``scripts/add_avb_footer.sh`` writes a
+   fresh footer and vbmeta for the new kernel right after this step (the
+   packaging in ``scripts/80_package.sh`` always does that).  Without the
+   footer the bootloader fails the chained verification of boot and drops back
+   to fastboot - see ``docs/BOOT_FROM_PARTITION_ROOTCAUSE.md``.
 
 Usage:
     mkbootimg.py --kernel Image --out boot.img [--cmdline "..."]
@@ -210,13 +213,11 @@ def repack_from_stock(stock: bytes, kernel: bytes, partition_size=None) -> bytes
     #     overlaps, so it cannot even be relocated;
     #   - a stale footer is worse than no footer at all: the bootloader would
     #     find it and try to verify against a blob that does not match.
-    # The tail is zero filled up to the partition size instead.
-    #
-    # The device has to run with the AVB verification disabled (the artifacts
-    # ship a vbmeta image with the disable-verification flag for that).  That
-    # is the case here: the device boots with a boot partition whose vbmeta
-    # blob was overwritten by the kernel, so the boot partition's own AVB
-    # metadata is not what decides whether it boots.
+    # The tail is zero filled up to the partition size instead, and
+    # scripts/add_avb_footer.sh writes a fresh footer and vbmeta for the new
+    # kernel afterwards.  Without that step the bootloader fails the chained
+    # verification of boot and drops back to fastboot
+    # (docs/BOOT_FROM_PARTITION_ROOTCAUSE.md).
     out = natural + b"\x00" * (target - len(natural))
 
     if len(out) > target:
