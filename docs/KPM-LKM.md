@@ -385,3 +385,81 @@ shim、还原 ini hook 链，然后返回，不会去动别人的表项，所以
 要用时把与本内核配套的 `kernelpatch.ko` 放到
 `/data/adb/modules/<任意模块>/system/etc/kernelpatch.ko`，用模块的 `service.sh`
 在开机后 `insmod`（vermagic 不匹配会直接失败，所以必须跟内核同一次构建的 ko）。
+## 12. 参考模块（加载器对照实验）
+
+「我们的 LKM 能不能装载别人的 `.kpm`」不能只靠自写探针回答，还需要拿上游官方和社区真实分发的模块做对照。本节列出的模块**都不参与默认构建**，只在 `use_kpm_sample=true` 时编出来（官方 demo），或人工下载到 `artifacts/kpm-variants/`（社区样本，gitignore 覆盖）。
+
+### 12.1 KernelPatch 官方 demo（同 pin 自己编）
+
+pin 的上游树（`48c21d793958`）自带五个 demo，每个都有独立 `Makefile`：
+
+| demo | 上游路径 | 用途 |
+|---|---|---|
+| `demo-hello` | `kpms/demo-hello/` | 最小模块：`init` 打印 + `ctl0` echo + `exit`；和本仓库的 `kpm_hello` 同源，用来自证「KDIR 头文件 + 工具链 + 链接方式」没问题 |
+| `demo-syscallhook` | `kpms/demo-syscallhook/` | 真的注册 syscall 钩子，导入 `hook_wrap` 一类符号，用来看「带 UND 符号的模块」能否走完重定位 |
+| `demo-inlinehook` | `kpms/demo-inlinehook/` | inline hook 用法 |
+| `demo-btf` | `kpms/demo-btf/` | BTF 相关接口 |
+| `demo-kconfig` | `kpms/demo-kconfig/` | 读取内核 config |
+
+`scripts/66_build_kpm_sample.sh` 的 demo 段直接调用它们自带的 Makefile（不改 KP 源码）：
+
+```sh
+make -C "${KP_SRC}/kpms/demo-hello" clean
+make -C "${KP_SRC}/kpms/demo-hello" TARGET_COMPILE="${CROSS_COMPILE}" KP_DIR="${KP_SRC}"
+```
+
+产物复制成 `kp_demo_hello.kpm` / `kp_demo_syscallhook.kpm`，和自写探针一起进 `artifacts/kpm-sample/` 与 CI artifact。本地（Bootlin 13.3.0，`CROSS_COMPILE=aarch64-linux-`）实测：
+
+| 产物 | 大小 | sha256 | `kptools -l -M` |
+|---|---|---|---|
+| `kp_demo_hello.kpm` | 4016 B | `786be79d2539e57ed3bdb4dd5a8bfaad971d76c8940b807f18f18c5c25ef2368` | `name=kpm-hello-demo version=1.0.0 license=GPL v2 author=bmax121` |
+| `kp_demo_syscallhook.kpm` | 8256 B | `c09ff362100696d2924e64a26c285e4d23255de0b49a6851e59893c5cb959df6` | `name=kpm-syscall-hook-demo version=1.0.0 license=GPL v2 author=bmax121` |
+
+`kp_demo_hello.kpm` 与仓库自己的 `kpm_hello.kpm` 逐字节相同——两者是同一份 `hello.c` 加同一组 flags，这条相等本身就是构建流程正确的证据。官方 release 里另有 `demo-hello.kpm`（3928 B）/`demo-syscallhook.kpm`（7432 B），大小不同是因为 release 来自别的提交/工具链，装载对照时不要混用。
+
+### 12.2 社区预编译 `.kpm`
+
+下载到 `artifacts/kpm-variants/`（不会提交，`artifacts/` 已在 `.gitignore`）：
+
+| 文件 | 来源 | 大小 | sha256 |
+|---|---|---|---|
+| `pftm10-kprobe.kpm` | `syttys123/pftm10-apatch-toolkit` release `v1.3.2`：<https://github.com/syttys123/pftm10-apatch-toolkit/releases/download/v1.3.2/pftm10-kprobe.kpm> | 10304 B | `95568f27b8ffbb21c66c47b4953b6081884d7bc07a67a01a460f79ac98a0e7db` |
+| `shpte.kpm` | `1013503897/stealth-core` release `v0.1.0`：<https://github.com/1013503897/stealth-core/releases/download/v0.1.0/shpte.kpm> | 124792 B | `97e27e795c715e5c1081b2f62e63c4f14e6c7a883b902034fa7b8477c683e020` |
+
+`kptools -l -M` 自检（两者都通过，说明 ELF/`.kpm.info` 结构是标准格式）：
+
+```text
+=== pftm10-kprobe.kpm ===
+[kpm]
+name=pftm10-kprobe
+version=1.1.1
+license=GPL v2
+author=syttys123
+description=Read-only PFTM10 kernel facts, symbol lookup, and bounded reads
+
+=== shpte.kpm ===
+[kpm]
+name=shpte
+version=0.6.6
+license=GPL v2
+author=wxy
+description=P2/P3/P4: UXN redirect + maps hide + VMA-less ghost + fs-hide (statfs+mountinfo)
+```
+
+两者都带完整的 `.kpm.info` / `.kpm.init` / `.kpm.exit` / `.kpm.ctl0` 段（ELF64 REL AArch64），但**依赖的未解析符号差别很大**，正好是两组对照：
+
+- `pftm10-kprobe.kpm`：`printk`、`kpver`、`kallsyms_lookup_name`、`current_uid`、`compat_copy_to_user`、`kf_snprintf`、`kf_strcmp`、`kf_strlen`、`kf_strncmp`。接近 hello 的复杂度，主要考「`kallsyms_lookup_name` + `kf_*` 这些 KP 惯用符号在我们的 shim 里有没有」。
+- `shpte.kpm`：除上面一部分外，还要 `hook_wrap`、`hook_unwrap_remove`、`fp_wrap_syscalln`、`fp_unwrap_syscalln`、`has_syscall_wrapper`、`sp_el0_is_current`、`sp_el0_is_thread_info`、`task_in_thread_info_offset`、`thread_info_in_task`、`thread_size`。依赖 KP core 的 hook 语义和内核移植层常量，是最重的对照：适合验证「符号缺失时加载器是否在 `apply_relocations` 干净失败」，而不是把内核挂住。
+
+如果某个符号缺失，预期失败点在 `simplify_symbols` / `apply_relocations`，此时 `kp_load_module_path` 应返回错误码、`kp_call_exit` 不会被调用（`init` 还没跑）。
+
+### 12.3 ABI 版本从文件里看不到
+
+本 pin 的 `kptools -l -M` 只打印 `name/version/license/author/description`，**没有 api/ABI 字段**；上游 `kernel/include/kpmodule.h` 也没有对应宏，两个社区样本的 `.kpm.info` 里同样没有 `api=`。也就是说：
+
+- `.kpm` 文件里没有「ABI v2」标记，无法用 `kptools` 判断某个模块是按哪代 ABI 编的；
+- 真正的 ABI 协商发生在装载时（shim 的 supercall 桥 / `ksud extension list` 里的 `api=2`）；
+- 文件级别能做的自检只有：`kptools -l -M` 能解析、ELF64 REL AArch64、`.kpm.info` 存在、段齐全；
+- 装载是否成功、失败在哪个阶段，只能以设备 dmesg 为准。
+
+已知的加载器前置检查（`lkm/kpm/module.c`）：缺 `.kpm.init` 或 `.kpm.exit` 直接 `-ENOEXEC`；缺 `.kpm.info` 或 name/version 也拒绝；同名模块 `-EEXIST`。所以社区样本在「进 init 之前」就会因为符号缺失失败，不会走到执行阶段——这一点和我们的探针模块（无 UND 符号）不同，正好用来区分「加载器挂死」与「模块自身 init 挂死」。

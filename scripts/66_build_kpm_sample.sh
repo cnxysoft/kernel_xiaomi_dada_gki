@@ -26,6 +26,18 @@
 #                       (scripts/kpm-variants/noop.c): does the loader plumbing
 #                       (alloc/reloc/BTI/icache/indirect call) hang on its own?
 #
+# It also builds two of the upstream KernelPatch demo modules with their own
+# Makefiles (`TARGET_COMPILE` / `KP_DIR` overridden, KernelPatch sources left
+# alone) as reference modules for the "can our loader load somebody else's
+# .kpm" experiment:
+#
+#   kp_demo_hello.kpm        kpms/demo-hello          the smallest official
+#                                                    module
+#   kp_demo_syscallhook.kpm  kpms/demo-syscallhook    the official module that
+#                                                    hooks syscalls (larger,
+#                                                    imports KernelPatch
+#                                                    symbols)
+#
 # The script also fetches and builds `kptools` from the same pinned KernelPatch
 # revision and uses `kptools -l -M` to self-check every produced file.  `-l -M`
 # is the KPM metadata parser of the upstream tools (the same `.kpm.info` walk
@@ -36,6 +48,10 @@
 #   KP_REPO          KernelPatch repo      (default: bmax121 upstream)
 #   KP_REF           commit to pin         (default: 48c21d793958...)
 #   KPM_OUT          output directory      (default: <repo>/artifacts/kpm-sample)
+#   VARIANTS_OUT     mirror directory for the reference-module comparison
+#                                           (default: <repo>/artifacts/kpm-variants;
+#                                           community .kpm downloads live there
+#                                           too, so it is never wiped)
 #   KPM_SAMPLE_SRC   hello sample source   (default: <KP clone>/kpms/demo-hello/hello.c)
 #   CROSS_COMPILE    cross tool prefix     (default: aarch64-linux-gnu-)
 #   BUILD_JOBS       parallel build jobs   (default: nproc)
@@ -45,12 +61,15 @@
 #   <KPM_OUT>/kpm_meta_only.kpm
 #   <KPM_OUT>/kpm_init_err.kpm
 #   <KPM_OUT>/kpm_noop.kpm
+#   <KPM_OUT>/kp_demo_hello.kpm
+#   <KPM_OUT>/kp_demo_syscallhook.kpm
 #   <KPM_OUT>/kpm_hello.txt      (KP revision, size, sha256, readelf header and
 #                                 full section list, kptools KPM metadata dump)
 #   <KPM_OUT>/kpm_variants.txt   (per variant: size, sha256, kptools -l -M
 #                                 output, and the `.kpm.*` section list)
+#   <VARIANTS_OUT>/              (copy of the manifests and every .kpm above)
 #   KPM_SAMPLE_ARTIFACT, KPM_SAMPLE_SHA256, KPM_SAMPLE_SIZE, KPM_SAMPLE_KP_REF,
-#   KPM_VARIANTS_MANIFEST, KPM_VARIANT_COUNT
+#   KPM_VARIANTS_MANIFEST, KPM_VARIANT_COUNT, KPM_VARIANTS_DIR
 #                                 (written to $GITHUB_ENV when set)
 set -euo pipefail
 
@@ -70,6 +89,10 @@ KP_SRC="${WORK}/kpm-sample/kernelpatch"
 KP_BUILD="${WORK}/kpm-sample/kptools-build"
 KPM_BUILD="${WORK}/kpm-sample/build"
 KPM_OUT="${KPM_OUT:-${REPO_ROOT}/artifacts/kpm-sample}"
+# The reference-module comparison directory: the manifests and every .kpm the
+# script builds are mirrored here, and the community .kpm samples downloaded
+# for the same experiment are kept here, so the script must never wipe it.
+VARIANTS_OUT="${VARIANTS_OUT:-${REPO_ROOT}/artifacts/kpm-variants}"
 VARIANTS_DIR="${REPO_ROOT}/scripts/kpm-variants"
 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
@@ -77,6 +100,7 @@ BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
 # ------------------------------------------------------- preconditions
 command -v git >/dev/null 2>&1 || die "git is required to fetch KernelPatch"
 command -v cmake >/dev/null 2>&1 || die "cmake is required to build kptools (apt-get install cmake)"
+command -v make >/dev/null 2>&1 || die "make is required to build the upstream demo modules"
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to hash the artifacts"
 CROSS_CC="${CROSS_COMPILE}gcc"
 CROSS_READELF="${CROSS_COMPILE}readelf"
@@ -235,6 +259,7 @@ VARIANT_NO_UNDEF=(no yes yes yes)
 
 VARIANTS_TMP="${KPM_BUILD}/kpm_variants.txt"
 : >"${VARIANTS_TMP}"
+ALL_NAMES=()
 
 record_variant() {
     local name="$1" module="$2"
@@ -274,6 +299,37 @@ for index in "${!VARIANT_NAMES[@]}"; do
         assert_no_undefined "${out}"
     fi
     record_variant "${name}" "${VARIANT_MODULES[${index}]}"
+    ALL_NAMES+=("${name}")
+done
+
+# ------------------------------------------------ upstream reference demos
+# The same pinned KernelPatch ships demo modules under kpms/.  Build two of
+# them with their own Makefiles (only TARGET_COMPILE and KP_DIR are overridden,
+# the KernelPatch sources are not touched) so the binaries are what upstream
+# itself produces; then check and record them exactly like the probes.  These
+# are the reference point for "can our loader load somebody else's .kpm": the
+# smallest official module and the official module that actually hooks
+# syscalls and imports KernelPatch symbols.
+DEMO_DIRS=(demo-hello demo-syscallhook)
+DEMO_OUTPUTS=(hello.kpm syscallhook.kpm)
+DEMO_NAMES=(kp_demo_hello kp_demo_syscallhook)
+DEMO_MODULES=(kpm-hello-demo kpm-syscall-hook-demo)
+
+for index in "${!DEMO_DIRS[@]}"; do
+    demo="${DEMO_DIRS[${index}]}"
+    name="${DEMO_NAMES[${index}]}"
+    demo_dir="${KP_SRC}/kpms/${demo}"
+    require_file "${demo_dir}/Makefile" "the upstream ${demo} Makefile"
+    log "building upstream ${demo} with its own Makefile (TARGET_COMPILE=${CROSS_COMPILE}, KP_DIR=${KP_SRC})"
+    make -C "${demo_dir}" clean >/dev/null 2>&1 || true
+    make -C "${demo_dir}" TARGET_COMPILE="${CROSS_COMPILE}" KP_DIR="${KP_SRC}"
+    demo_kpm="${demo_dir}/${DEMO_OUTPUTS[${index}]}"
+    [ -s "${demo_kpm}" ] || die "${demo} did not produce ${demo_kpm}"
+    cp -f "${demo_kpm}" "${KPM_OUT}/${name}.kpm"
+    [ -s "${KPM_OUT}/${name}.kpm" ] || die "the produced ${name}.kpm is empty"
+    assert_has_sections "${KPM_OUT}/${name}.kpm" .kpm.info .kpm.init .kpm.exit
+    record_variant "${name}" "${DEMO_MODULES[${index}]}"
+    ALL_NAMES+=("${name}")
 done
 
 cp -f "${VARIANTS_TMP}" "${KPM_OUT}/kpm_variants.txt"
@@ -308,8 +364,15 @@ KPM_META="${KPM_OUT}/kpm_hello.txt"
     printf '%s\n' "${SECTION_HEADERS}"
 } >"${KPM_META}"
 
+# Mirror the manifests and every .kpm into the reference-module directory.  It
+# also holds the downloaded community .kpm samples, so nothing in it is wiped
+# here: only files this script produces are overwritten.
+mkdir -p "${VARIANTS_OUT}"
+cp -f "${KPM_OUT}"/*.kpm "${KPM_OUT}"/*.txt "${VARIANTS_OUT}/"
+log "reference modules mirrored to ${VARIANTS_OUT}"
+
 log "KPM samples in ${KPM_OUT}:"
-for name in "${VARIANT_NAMES[@]}"; do
+for name in "${ALL_NAMES[@]}"; do
     file="${KPM_OUT}/${name}.kpm"
     log "  ${name}.kpm: $(wc -c <"${file}" | tr -d ' ') bytes, sha256 $(sha256sum "${file}" | cut -d' ' -f1)"
 done
@@ -321,7 +384,8 @@ if [ -n "${GITHUB_ENV:-}" ]; then
         echo "KPM_SAMPLE_SIZE=${KPM_SIZE}"
         echo "KPM_SAMPLE_KP_REF=${ACTUAL}"
         echo "KPM_VARIANTS_MANIFEST=${KPM_OUT}/kpm_variants.txt"
-        echo "KPM_VARIANT_COUNT=${#VARIANT_NAMES[@]}"
+        echo "KPM_VARIANT_COUNT=${#ALL_NAMES[@]}"
+        echo "KPM_VARIANTS_DIR=${VARIANTS_OUT}"
     } >>"${GITHUB_ENV}"
 fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
@@ -332,7 +396,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         echo
         echo "| variant | module | size | sha256 |"
         echo "|---|---|---|---|"
-        for name in "${VARIANT_NAMES[@]}"; do
+        for name in "${ALL_NAMES[@]}"; do
             file="${KPM_OUT}/${name}.kpm"
             echo "| \`${name}.kpm\` | $(kpm_module_name "${file}") | $(wc -c <"${file}" | tr -d ' ') | \`$(sha256sum "${file}" | cut -d' ' -f1)\` |"
         done
