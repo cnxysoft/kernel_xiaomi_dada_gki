@@ -71,21 +71,26 @@ QEMU 测试必须用一个确定性的显式触发（见 §2 S1 第 6 条、§3.
    defrag，见 §6）。
 2. 写：`__swap_writepage(&folio->page, wbc)`（6.6 是 page 接口），
    `swap_write_unplug()`、`folio_wait_writeback()` 原样；dirty 视为 I/O 失败。
-3. 读：`MC16_SWAPPED` 分支。**6.6 没有 `swap_read_folio()`**，且
-   `__read_swap_cache_async()` 在 6.6 会通过 `vma_alloc_folio()` 取 vma 策略，
-   传 `NULL` vma 在 NUMA 下不安全 —— 采用 M1 文档 §4.1 方案 A：T 下
-   `memcomp_slot_dup()` 保引用后解锁，自建非 swapcache folio
-   （显式 `folio->swap=swap; folio->index=swp_offset(swap);`）再
-   `swap_readpage(page, true, NULL)` 同步读，读完 `memcomp_slot_put()`。
-4. 分配：新增 `memcomp.wb_type=` 选择器。**首选**用厂商已有的
-   `android_vh/rvh_get_swap_pages_bypass` 钩子做 type 隔离（`mm/swapfile.c:1313-1318`
-   可按 `si->type` 跳过设备，不动选设备逻辑、风险最小）；**兜底**才是新增按 type
-   取槽的薄 helper（`swap_info[type]` + `spin_lock(&si->lock)` + `atomic_long`
-   记账回补 + `scan_swap_map_slots(si, SWAP_HAS_CACHE, n, entries, 0)`，先例
-   `get_swap_page_of_type()` 在 `mm/swapfile.c:1993`）。优先级顺序不可依赖（见 §1.1）。
-5. vmscan 接线：只移植 `memcomp_writeback_high_pressure()` 判定与
-   `shrink_node()` 的 begin/end 钩子；`mm/swapfile.c` 的 `try_to_unuse()` 插入
-   `memcomp_swapoff(type)`（+5 行，位置与 0007 相同）。
+3. 读：`MC16_SWAPPED` 分支。T 下 `mc16_swap_decode()` 后
+   `memcomp_slot_dup()` 保引用并解锁（swapoff 不能在读期间收走 backing），
+   再走 swap cache 读回：`__read_swap_cache_async(swap, gfp, NULL, 0, &allocated)`
+   + `swap_readpage(page, false, NULL)` + `folio_lock()`，读完
+   `memcomp_slot_put()`。**6.6 没有 `swap_read_folio()`**，但传 `NULL` vma
+   在 6.6 是安全的（`vma_alloc_folio()→get_vma_policy(NULL)` 回落
+   `get_task_policy(current)`，见 `mm/mempolicy.c:1770-1791`、`:1996-2013`），
+   所以不需要 M1 文档 §4.1 方案 A 的自建非 swapcache folio。
+4. 分配：新增 `memcomp.wb_type=` 选择器 + `get_swap_page_type(type, n, entries)`
+   （`mm/swapfile.c`，+56 行：`swap_avail_lock` 下 `nr_swap_pages` 记账、
+   `swap_type_to_swap_info()`、`si->highest_bit && SWP_WRITEOK` 才
+   `scan_swap_map_slots(si, SWAP_HAS_CACHE, n, entries, 0)`，差额回补）。
+   **实现选择**：用自包含的按 type 取槽 helper，不注册厂商 bypass 钩子 ——
+   钩子方案（`mm/swapfile.c:1313-1318`）需要额外注册点与参数语义，而 helper
+   同样不改普通分配路径，且能顺便只向目标设备取槽。优先级顺序不可依赖（见 §1.1）。
+5. `mm/swapfile.c` 的 `try_to_unuse()` 在 `shmem_unuse()` 之后插入
+   `memcomp_swapoff(type)`（+5 行，位置与 0007 相同）。**S1 不接线 vmscan**：
+   `memcomp_writeback_high_pressure()` 依赖本移植没有的高压控制器语义，接上只会
+   产生不可控的 kswapd 侧回写；全部验收测试由第 6 条的显式触发驱动，vmscan
+   判定推迟到 S2 与控制器一起做（见 §6）。
 6. 显式触发：`/sys/kernel/mm/memcomp/writeback` 的**写侧**，语义「强制本批 N 个
    STORED 槽回写」（N=0 取消），同步在写入线程里跑一批；这是全部 QEMU 测试的驱动源
    （压力驱动不可用，见 §1.2）。
@@ -181,8 +186,19 @@ payload_releases_age 8 个桶   载荷离开池时的年龄分布
 年龄桶：第 i 桶覆盖 `[2^i s, 2^(i+1) s)`，第 8 桶为 ≥64 s。年龄 = 距该载荷所在
 集群创建时刻的时长（集群粒度代理，见 §6）。
 
-`/sys/kernel/mm/memcomp/writeback`：`state`（S0 固定 `unavailable`，S1 起
-`ready`/`disabled`）+ 三个计数。
+`/sys/kernel/mm/memcomp/writeback`（S1 起，`__ATTR_RW`）：
+
+```
+state <enabled|disabled>      是否配置了目标设备类型（memcomp.wb_type=）
+target_type <N|-1>            目标 swap 设备类型
+migrated_payload_bytes <N>    成功迁出的压缩载荷字节
+block_written_bytes <N>       提交给设备的页字节
+pool_bytes_freed <N>          本次触发后 zsmalloc 池页净减少字节
+settled <N>  skipped <N>  reverted <N>  write_errors <N>
+read_io <N>  read_cached <N>  read_errors <N>
+```
+
+写侧语义见 §3.1；`state disabled` 时读只报零，写返回 `-ENODEV`。
 
 ## 6. 未移植项与取舍（显式记录，不静默降级）
 
@@ -195,7 +211,8 @@ payload_releases_age 8 个桶   载荷离开池时的年龄分布
 | proactive reclaim | 不移植 | 需要 6.6 缺失的主动回收框架 |
 | swapoff 完整安全路径 | S1 只做 `try_to_unuse` 挂钩 + 存活 token 测试 | 先验证单设备 swapoff 正确性，再补并发场景 |
 | packed swap 多成员共享槽 | 移植（0007 原有） | 与 zsmalloc 直写无关，且减少写放大 |
-| 以内存压力作唯一回写触发 | 保留 kswapd 高水位判定，但测试另用显式 sysfs 触发 | memcomp 拦截全部匿名换出，压力负载只让 `evicted_pages` 增长，不产生可复现的 STORED 存量 |
+| vmscan / kswapd 高压判定 | S1 不接线，推迟 S2 | 判定依赖未移植的反馈控制器；无控制器时 kswapd 侧回写不可控，且全部验收测试由显式 sysfs 触发驱动 |
+| 以内存压力作回写触发 | 不用；只保留显式 sysfs 触发 | memcomp 拦截全部匿名换出，压力负载只让 `evicted_pages` 增长，不产生可复现的 STORED 存量 |
 
 ## 7. 风险
 

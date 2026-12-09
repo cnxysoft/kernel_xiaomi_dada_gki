@@ -1,0 +1,1709 @@
+Write cold payloads back to a named swap device.
+
+A shrinking memcomp pool can only return memory by handing its payloads to
+real swap.  Add the writeback state machine, the batch that stages members
+into swapcache folios and writes them with __swap_writepage(), the cold list
+drain, and the swapoff walk that rebuilds live payloads before a device goes
+away.  A slot in MC16_SWAPPED encodes a swap entry instead of a zsmalloc
+handle, so refaults read it back through the swap cache.
+
+Slots come from get_swap_page_type(): the ordinary allocator walks priorities
+and would hand the slot to zram, which is exactly the device these payloads
+are supposed to leave.  A pass is triggered by writing to
+/sys/kernel/mm/memcomp/writeback, because intercepting every anonymous store
+means memory pressure never reaches the swap device.
+
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -29,6 +29,7 @@
+ #include <linux/jiffies.h>
+ #include <linux/kobject.h>
+ #include <linux/kref.h>
++#include <linux/kstrtox.h>
+ #include <linux/kthread.h>
+ #include <linux/local_lock.h>
+ #include <linux/list.h>
+@@ -48,6 +49,7 @@
+ #include <linux/rmap.h>
+ #include <linux/scatterlist.h>
+ #include <linux/sched/cputime.h>
++#include <linux/sched/mm.h>
+ #include <linux/shrinker.h>
+ #include <linux/slab.h>
+ #include <linux/swap.h>
+@@ -456,6 +458,70 @@
+ static atomic64_t memcomp_writeback_migrated_payload_bytes = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_writeback_block_written_bytes = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_writeback_pool_bytes_freed = ATOMIC64_INIT(0);
++
++/*
++ * Writeback moves the payload of a cold entry out of zsmalloc into a swap
++ * slot and rewrites the token to name that slot, so the entry keeps its
++ * page-table slot while its bytes leave the pool.  One pass stages entries
++ * into a batch, writes the batch as packed or raw pages and only then
++ * converts, so a failed write leaves every payload where it was.
++ */
++/* Slots per pass; also the swap core's own batching unit. */
++#define MEMCOMP_WRITEBACK_BATCH		SWAP_CLUSTER_MAX
++/* Payloads per packed slot; far below the swap count's continuation. */
++#define MEMCOMP_WRITEBACK_PACK_MAX	16
++/* One explicit trigger pass never examines more slots than this. */
++#define MEMCOMP_WRITEBACK_TRIGGER_MAX	4096
++
++#define MEMCOMP_WB_TYPE_NONE		UINT_MAX
++
++/* Serializes passes: the staging batch and the slot pool live here. */
++static DEFINE_MUTEX(memcomp_writeback_lock);
++/*
++ * Writes plug on the swap device's queue.  A block-backed swap device does
++ * not plug, so this stays NULL there; a file-backed one batches through it.
++ */
++static struct swap_iocb *memcomp_writeback_plugged;
++/*
++ * Slots taken a batch at a time: one allocator call per pass instead of one
++ * per member, and the pages written into them land next to each other.
++ */
++static swp_entry_t memcomp_writeback_slot_pool[MEMCOMP_WRITEBACK_BATCH];
++static unsigned int memcomp_writeback_slots_free;
++/* The swap device type writeback targets; NONE keeps it switched off. */
++static unsigned int memcomp_writeback_type = MEMCOMP_WB_TYPE_NONE;
++
++/* Bytes of payload migrated, and of pages the device accepted for them. */
++static atomic64_t memcomp_writeback_settled = ATOMIC64_INIT(0);
++/* Entries a pass looked at and left alone, or had to put back. */
++static atomic64_t memcomp_writeback_skipped = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_reverted = ATOMIC64_INIT(0);
++/* Device errors, and reads that came back from the device or its cache. */
++static atomic64_t memcomp_writeback_write_errors = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_read_io = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_read_cached = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_read_errors = ATOMIC64_INIT(0);
++
++static bool memcomp_writeback_ready(void)
++{
++	return memcomp_writeback_type != MEMCOMP_WB_TYPE_NONE &&
++	       memcomp_is_enabled();
++}
++
++static int __init memcomp_writeback_type_setup(char *str)
++{
++	unsigned int type;
++
++	if (!str || kstrtouint(str, 0, &type) || type >= MAX_SWAPFILES) {
++		pr_err("memcomp: ignoring invalid memcomp.wb_type=%s\n",
++		       str ?: "");
++		return 0;
++	}
++	memcomp_writeback_type = type;
++	pr_info("memcomp: writeback targets swap type %u\n", type);
++	return 1;
++}
++__setup("memcomp.wb_type=", memcomp_writeback_type_setup);
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ /* Keep debug-only selection diagnostics off a globally contended cacheline. */
+ enum memcomp_placement_stat {
+@@ -554,6 +620,11 @@
+ static atomic64_t memcomp_swapoff_entries = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_swapoff_read_io = ATOMIC64_INIT(0);
+ static atomic64_t memcomp_swapoff_fail = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_payloads = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_packed_slots = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_packed_payloads = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_decompress_error = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_write_error = ATOMIC64_INIT(0);
+ #endif
+ 
+ /*
+@@ -811,13 +882,142 @@
+ }
+ 
+ /* References on the slot, of entries and in-flight faults; racy by nature. */
+-
+-/*
+- * Detach a swap-backed entry from its slot.  Caller holds the token lock
+- * and must memcomp_slot_put() the returned entry after unlocking.
+- */
+-
+-/* Release the slot of a dying swap-backed entry.  Atomic-context safe. */
++static int memcomp_slot_count(swp_entry_t swap)
++{
++	return __swap_count(swap);
++}
++
++/* A dying entry cannot take the last reference on someone else's slot. */
++static int memcomp_slot_dup(swp_entry_t swap)
++{
++	return swap_duplicate(swap);
++}
++
++/*
++ * Drop a swapcache folio written for writeback.  @dirty says the device
++ * rejected it: the page goes back to the LRU dirty, so its payload stays
++ * reachable and the entry is reverted rather than lost.
++ */
++static void memcomp_drop_swapcache_folio(struct folio *folio, bool dirty)
++{
++	if (dirty)
++		folio_mark_dirty(folio);
++	if (folio_test_swapcache(folio)) {
++		folio_wait_writeback(folio);
++		delete_from_swap_cache(folio);
++	}
++	folio_unlock(folio);
++	folio_put(folio);
++}
++
++/* Release reservations that never reached a swap cache. */
++static void memcomp_writeback_slots_release(swp_entry_t *slots,
++					    unsigned int n)
++{
++	swapcache_free_entries(slots, n);
++}
++
++/* Return every prefetched slot this pass did not spend. */
++static void memcomp_writeback_slots_return(void)
++{
++	if (!memcomp_writeback_slots_free)
++		return;
++	memcomp_writeback_slots_release(memcomp_writeback_slot_pool,
++					memcomp_writeback_slots_free);
++	memcomp_writeback_slots_free = 0;
++}
++
++/*
++ * Take one prefetched slot, refilling the pool a batch at a time.  The pool
++ * is drawn from the target device only: the priority order of the ordinary
++ * allocator would hand zram the slot and put the bytes on the wrong device.
++ */
++static int memcomp_writeback_slot_take(swp_entry_t *swapp)
++{
++	unsigned int want;
++
++	if (!memcomp_writeback_slots_free) {
++		want = min_t(unsigned int, MEMCOMP_WRITEBACK_BATCH,
++			     SWAP_BATCH);
++		memcomp_writeback_slots_free =
++			get_swap_page_type(memcomp_writeback_type, want,
++					   memcomp_writeback_slot_pool);
++		if (!memcomp_writeback_slots_free)
++			return -ENOSPC;
++	}
++	*swapp = memcomp_writeback_slot_pool[--memcomp_writeback_slots_free];
++	return 0;
++}
++
++/*
++ * One swap slot plus a swapcache folio to carry it to the device.  On
++ * success the folio is locked and in the cache, and the slot holds one
++ * extra reference - the one the converted entry will own.
++ */
++static int memcomp_swap_folio_alloc(struct folio **foliop,
++				    swp_entry_t *swapp)
++{
++	struct folio *folio;
++	swp_entry_t swap;
++	int ret;
++
++	ret = memcomp_writeback_slot_take(&swap);
++	if (ret)
++		return ret;
++
++	folio = folio_alloc(GFP_HIGHUSER_MOVABLE | __GFP_NOWARN |
++			    __GFP_NOMEMALLOC, 0);
++	if (!folio) {
++		swapcache_free_entries(&swap, 1);
++		return -ENOMEM;
++	}
++	__folio_set_locked(folio);
++	__folio_set_swapbacked(folio);
++
++	ret = add_to_swap_cache(folio, swap,
++				__GFP_HIGH | __GFP_NOMEMALLOC | __GFP_NOWARN,
++				NULL);
++	if (ret) {
++		folio_unlock(folio);
++		folio_put(folio);
++		swapcache_free_entries(&swap, 1);
++		return ret;
++	}
++
++	ret = memcomp_slot_dup(swap);
++	if (ret) {
++		delete_from_swap_cache(folio);
++		folio_unlock(folio);
++		folio_put(folio);
++		return ret;
++	}
++
++	*foliop = folio;
++	*swapp = swap;
++	return 0;
++}
++
++/*
++ * Whether a payload of @length joins the open page, which holds @nr payloads
++ * and @bytes of them.  A page-sized payload never does: it is a page the
++ * compressor could not shrink, and shares its slot with nothing.
++ */
++static bool memcomp_writeback_pack_fits(unsigned int nr,
++					unsigned int bytes,
++					unsigned int length)
++{
++	return length < PAGE_SIZE && nr < MEMCOMP_WRITEBACK_PACK_MAX &&
++	       bytes + length <= PAGE_SIZE;
++}
++
++/*
++ * There is no pressure controller in this port: passes are triggered
++ * explicitly through /sys/kernel/mm/memcomp/writeback, so draining never
++ * stops on its own and this has nothing to stop.
++ */
++static void memcomp_reclaim_writeback_stop(int nid)
++{
++}
+ 
+ #else /* !CONFIG_SWAP */
+ 
+@@ -863,6 +1063,9 @@
+ #include "memcomp/query.h"
+ #include "memcomp/scan.h"
+ #include "memcomp/payload.h"
++#include "memcomp/writeback.h"
++#include "memcomp/writeback_batch.h"
++#include "memcomp/drain.h"
+ 
+ /* Caller holds the token lock. */
+ 
+@@ -2447,6 +2650,112 @@
+ 	return !r->ret || r->ret == -E2BIG || r->ret == -ENOSPC ? r : NULL;
+ }
+ 
++/*
++ * Recover an entry's page from the slot image @slot: the whole of it for a
++ * raw slot, or @length compressed bytes at @off decompressed for a packed
++ * one.  A packed payload that does not lie inside the slot is corrupt state,
++ * never a short read.
++ */
++static int memcomp_decode_slot(const void *slot, bool packed,
++			       unsigned int off, unsigned int length,
++			       void *dst)
++{
++	if (!packed) {
++		memcpy(dst, slot, PAGE_SIZE);
++		return 0;
++	}
++	if (!length || length >= PAGE_SIZE || off > PAGE_SIZE - length)
++		return -EIO;
++	return memcomp_decompress_payload(slot + off, length, dst);
++}
++
++/*
++ * Whether a fault should leave a packed slot's page in the swap cache.
++ * @count is the slot's reference count as the fault sees it, which includes
++ * this entry's and the fault's own; anything beyond those two is another
++ * entry still living in the slot, or another fault on its way to it.  A raw
++ * slot has no one else to keep it for.
++ */
++static bool memcomp_slot_keep_cached(bool packed, int count)
++{
++	return packed && count > 2;
++}
++
++/*
++ * Read the slot backing @swap and recover this entry's page from it into
++ * @dst - see memcomp_decode_slot() for @packed, @off and @length.  @gfp is
++ * for the swap cache page, if the slot is not already cached.
++ */
++static int memcomp_read_swapped_page(swp_entry_t swap, bool packed,
++				     unsigned int off, unsigned int length,
++				     void *dst, gfp_t gfp)
++{
++	struct page *page;
++	struct folio *folio;
++	bool allocated;
++	void *src;
++	int ret;
++
++	if (!swap.val || !dst)
++		return -EIO;
++
++	/*
++	 * Through the swap cache, so concurrent faults on the same slot share
++	 * one device read instead of each issuing their own.  There is no vma
++	 * here - the fault path and swapoff only have the swap entry - and 6.6
++	 * takes the allocation policy from the caller's task when it is NULL.
++	 */
++	page = __read_swap_cache_async(swap, gfp, NULL, 0, &allocated);
++	if (!page)
++		return -ENOMEM;
++	folio = page_folio(page);
++	if (allocated) {
++		atomic64_inc(&memcomp_writeback_read_io);
++		memcomp_debug_inc(&memcomp_swapped_read_io);
++		/* Submits the read; the completion unlocks the folio. */
++		swap_readpage(page, false, NULL);
++	}
++
++	folio_lock(folio);
++	if (!folio_test_uptodate(folio)) {
++		memcomp_drop_swapcache_folio(folio, false);
++		atomic64_inc(&memcomp_writeback_read_errors);
++		memcomp_debug_inc(&memcomp_swapped_read_error);
++		return -EIO;
++	}
++
++	if (!allocated) {
++		atomic64_inc(&memcomp_writeback_read_cached);
++		memcomp_debug_inc(&memcomp_swapped_read_cached);
++	}
++
++	src = kmap_local_folio(folio, 0);
++	ret = memcomp_decode_slot(src, packed, off, length, dst);
++	kunmap_local(src);
++	if (ret) {
++		atomic64_inc(&memcomp_writeback_read_errors);
++		memcomp_debug_inc(&memcomp_swapped_read_error);
++	}
++
++	/*
++	 * A packed slot's neighbours were written together because they went
++	 * cold together, and they tend to come back together.  While any of
++	 * them still lives in the slot, leave its page in the swap cache: the
++	 * next of them to fault finds it there.  Nothing else is kept - the
++	 * page is clean and on the LRU, so reclaim drops it like any
++	 * readahead page, and the last entry to leave the slot takes it with
++	 * it (memcomp_slot_put_packed()).
++	 */
++	if (!ret && memcomp_slot_keep_cached(packed,
++					     memcomp_slot_count(swap))) {
++		folio_unlock(folio);
++		folio_put(folio);
++		return 0;
++	}
++	memcomp_drop_swapcache_folio(folio, false);
++	return ret;
++}
++
+ #include "memcomp/anon_store.h"
+ 
+ /*
+@@ -2459,6 +2768,138 @@
+  * Core load - decompress one page from @entry into @dst.  Sleeps on the
+  * token lock and possibly swap IO; never called under the PTE lock.
+  */
++/*
++ * Swapoff: every swap-backed entry is read back from the dying device and
++ * its payload rebuilt in the pool.  The slot held the original page, so
++ * coming back it pays compression again; anything the compressor rejects is
++ * kept raw instead of failing the swapoff.  The ops indirection exists so a
++ * test can drive the restore logic without a swap device.
++ */
++struct memcomp_swapoff_ops {
++	int (*read_page)(swp_entry_t swap, void *dst);
++	int (*alloc_payload)(const void *src, unsigned int *length,
++			     unsigned long *handle, u8 *pool_idx, void *ctx);
++	void (*free_payload)(u8 pool_idx, unsigned long handle, void *ctx);
++	bool (*interrupted)(void *ctx);
++	void *ctx;
++};
++
++#include "memcomp/swapoff.h"
++#include "memcomp/swapoff_walk.h"
++
++/* The slot image as it is on the device; the caller decodes it. */
++static int memcomp_swapoff_read_page(swp_entry_t swap, void *dst)
++{
++	return memcomp_read_swapped_page(swap, false, 0, 0, dst,
++					 GFP_HIGHUSER_MOVABLE | __GFP_NOWARN);
++}
++
++static int memcomp_swapoff_alloc_payload(const void *src,
++					 unsigned int *length,
++					 unsigned long *handle,
++					 u8 *pool_idx, void *ctx)
++{
++	int ret;
++
++	*pool_idx = 0;
++	ret = memcomp_prepare_payload(src, PAGE_SIZE, length, handle, pool_idx,
++				      MEMCOMP_PAYLOAD_MUST_SUCCEED, true);
++	if (!ret)
++		return 0;
++
++	/* No context or no fit: keep the page raw rather than fail. */
++	*pool_idx = memcomp_select_pool_idx();
++	return memcomp_alloc_raw_payload(*pool_idx, src, PAGE_SIZE, length,
++					 handle, true, NULL);
++}
++
++static void memcomp_swapoff_free_payload(u8 pool_idx, unsigned long handle,
++					 void *ctx)
++{
++	memcomp_zs_free(pool_idx, handle);
++}
++
++static bool memcomp_swapoff_interrupted(void *ctx)
++{
++	return signal_pending(current);
++}
++
++static const struct memcomp_swapoff_ops memcomp_swapoff_ops = {
++	.read_page = memcomp_swapoff_read_page,
++	.alloc_payload = memcomp_swapoff_alloc_payload,
++	.free_payload = memcomp_swapoff_free_payload,
++	.interrupted = memcomp_swapoff_interrupted,
++};
++
++static int mc16_swapoff_flush(void *ctx)
++{
++	return mc16_writeback_batch_flush(NULL);
++}
++
++static int mc16_swapoff_restore(struct memcomp_ref *ref, unsigned int type,
++				void *ctx)
++{
++	return mc16_swapoff_entry(ref, type, &memcomp_swapoff_ops);
++}
++
++int memcomp_swapoff(unsigned int type)
++{
++	const struct mc16_swapoff_walk_ops ops = {
++		.lock = &memcomp_writeback_lock,
++		.flush = mc16_swapoff_flush,
++		.restore = mc16_swapoff_restore,
++	};
++
++	if (!memcomp_is_enabled())
++		return 0;
++	return mc16_swapoff_walk(type, &ops);
++}
++
++/*
++ * One explicit pass over the cold lists.  Runs in the writer's context so a
++ * write to the sysfs trigger returns only once the counters describe it.
++ */
++static int memcomp_writeback_force(unsigned long limit, unsigned long *written)
++{
++	unsigned long freed = 0, scanned = 0;
++	unsigned int noreclaim_flags, nofs_flags, nid;
++	u64 before, after;
++	int write_ret = 0;
++	bool attempted = false;
++
++	if (!memcomp_writeback_ready())
++		return -ENODEV;
++
++	before = zs_get_total_pages(memcomp_pools[0]);
++	nofs_flags = memalloc_nofs_save();
++	noreclaim_flags = memalloc_noreclaim_save();
++	mutex_lock(&memcomp_writeback_lock);
++	for_each_node_state(nid, N_MEMORY) {
++		struct memcomp_lru *fifo = &memcomp_lrus[nid];
++
++		if (scanned >= limit)
++			break;
++		if (!atomic_long_read(&fifo->nr_entries))
++			continue;
++		scanned += mc16_writeback_drain_queue(nid, fifo,
++						      limit - scanned, &freed,
++						      &write_ret, &attempted);
++	}
++	mutex_unlock(&memcomp_writeback_lock);
++	memalloc_noreclaim_restore(noreclaim_flags);
++	memalloc_nofs_restore(nofs_flags);
++	after = zs_get_total_pages(memcomp_pools[0]);
++	if (after < before)
++		atomic64_add((before - after) * PAGE_SIZE,
++			     &memcomp_writeback_pool_bytes_freed);
++
++	if (written)
++		*written = freed;
++	if (!attempted)
++		atomic64_inc(&memcomp_writeback_skipped);
++	return write_ret;
++}
++
+ #include "memcomp/load.h"
+ #include "memcomp/consumers.h"
+ 
+@@ -4101,27 +4542,76 @@
+ static struct kobj_attribute user_events_attr = __ATTR_RO(user_events);
+ 
+ /*
+- * The writeback backend is not part of this port yet.  Keep the interface -
+- * and its three counters - in place so that a reader can already tell an
+- * untouched tree (zeros, state unavailable) from an enabled one.
++ * Writeback state and counters.  Everything here is readable whether or not
++ * a writeback device is configured, so a switched-off tree reports zeros
++ * instead of failing the read.
+  */
+ static ssize_t writeback_show(struct kobject *kobj,
+ 			      struct kobj_attribute *attr, char *buf)
+ {
+-	return sysfs_emit(buf,
+-			  "state unavailable\n"
+-			  "migrated_payload_bytes %llu\n"
+-			  "block_written_bytes %llu\n"
+-			  "pool_bytes_freed %llu\n",
+-			  (u64)atomic64_read(
+-				  &memcomp_writeback_migrated_payload_bytes),
+-			  (u64)atomic64_read(
+-				  &memcomp_writeback_block_written_bytes),
+-			  (u64)atomic64_read(
+-				  &memcomp_writeback_pool_bytes_freed));
+-}
+-
+-static struct kobj_attribute writeback_attr = __ATTR_RO(writeback);
++	int len;
++
++	len = sysfs_emit(buf, "state %s\n",
++			 memcomp_writeback_ready() ? "enabled" : "disabled");
++	len += sysfs_emit_at(buf, len, "target_type %d\n",
++			     memcomp_writeback_type == MEMCOMP_WB_TYPE_NONE ?
++			     -1 : (int)memcomp_writeback_type);
++	len += sysfs_emit_at(buf, len, "migrated_payload_bytes %llu\n",
++			     (u64)atomic64_read(
++				     &memcomp_writeback_migrated_payload_bytes));
++	len += sysfs_emit_at(buf, len, "block_written_bytes %llu\n",
++			     (u64)atomic64_read(
++				     &memcomp_writeback_block_written_bytes));
++	len += sysfs_emit_at(buf, len, "pool_bytes_freed %llu\n",
++			     (u64)atomic64_read(
++				     &memcomp_writeback_pool_bytes_freed));
++	len += sysfs_emit_at(buf, len, "settled %llu\n",
++			     (u64)atomic64_read(&memcomp_writeback_settled));
++	len += sysfs_emit_at(buf, len, "skipped %llu\n",
++			     (u64)atomic64_read(&memcomp_writeback_skipped));
++	len += sysfs_emit_at(buf, len, "reverted %llu\n",
++			     (u64)atomic64_read(&memcomp_writeback_reverted));
++	len += sysfs_emit_at(buf, len, "write_errors %llu\n",
++			     (u64)atomic64_read(
++				     &memcomp_writeback_write_errors));
++	len += sysfs_emit_at(buf, len, "read_io %llu\n",
++			     (u64)atomic64_read(&memcomp_writeback_read_io));
++	len += sysfs_emit_at(buf, len, "read_cached %llu\n",
++			     (u64)atomic64_read(
++				     &memcomp_writeback_read_cached));
++	len += sysfs_emit_at(buf, len, "read_errors %llu\n",
++			     (u64)atomic64_read(
++				     &memcomp_writeback_read_errors));
++	return len;
++}
++
++/*
++ * Writing N forces one synchronous pass over up to N cold entries; writing
++ * zero only reports.  This is the only trigger in this port: intercepting
++ * every anonymous store means memory pressure never reaches the swap device,
++ * so a pass has to be asked for.
++ */
++static ssize_t writeback_store(struct kobject *kobj,
++			       struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	unsigned long written = 0;
++	unsigned int limit;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &limit);
++	if (ret)
++		return ret;
++	if (!limit)
++		return count;
++	limit = min_t(unsigned int, limit, MEMCOMP_WRITEBACK_TRIGGER_MAX);
++	ret = memcomp_writeback_force(limit, &written);
++	if (ret)
++		return ret;
++	return count;
++}
++
++static struct kobj_attribute writeback_attr = __ATTR_RW(writeback);
+ static struct kobj_attribute stat_attr = __ATTR_RO(stat);
+ static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+--- a/mm/memcomp/load.h
++++ b/mm/memcomp/load.h
+@@ -40,6 +40,34 @@
+ 		memset_l(dst, word, PAGE_SIZE / sizeof(unsigned long));
+ 		return 0;
+ 	}
++#ifdef CONFIG_SWAP
++	if (state == MC16_SWAPPED) {
++		struct mc16_swap_fields fields;
++		swp_entry_t swap;
++
++		if (!mc16_swap_decode(word, *view.length, &fields)) {
++			ret = -EIO;
++			goto out;
++		}
++		swap = swp_entry(fields.type, fields.swap_offset);
++		if (!swap.val) {
++			ret = -EIO;
++			goto out;
++		}
++		/* Swapoff may consume the entry's distinct owner after T drops. */
++		ret = memcomp_slot_dup(swap);
++		mutex_unlock(memcomp_lock_of(ref->token));
++		if (ret)
++			return ret == -ENOMEM ? -ENOMEM : -EIO;
++		ret = memcomp_read_swapped_page(swap, fields.packed,
++						fields.byte_offset,
++						fields.length, dst,
++						GFP_HIGHUSER_MOVABLE |
++						     __GFP_NOWARN);
++		memcomp_slot_put(swap);
++		return ret;
++	}
++#endif
+ 	if ((state != MC16_STORED && state != MC16_WRITEBACK) || !word) {
+ 		ret = -EIO;
+ 		goto out;
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -1367,6 +1367,53 @@
+ 		atomic_long_add((long)(n_goal - n_ret) * size,
+ 				&nr_swap_pages);
+ noswap:
++	return n_ret;
++}
++
++/**
++ * get_swap_page_type - reserve swap slots on one named swap device
++ * @type: the swap device type to allocate from
++ * @n_goal: how many slots are wanted
++ * @swp_entries: output array of at least @n_goal entries
++ *
++ * Like get_swap_pages(), but bound to one device instead of walking the
++ * availability lists in priority order.  Memcomp writeback has to land on
++ * the device its policy names, and the priority order would hand it zram
++ * first even though the point is to move payloads off it.
++ *
++ * Return: the number of slots reserved, or 0 when the device is full or
++ * gone.  The caller owns one reference on each.
++ */
++int get_swap_page_type(unsigned int type, int n_goal, swp_entry_t swp_entries[])
++{
++	struct swap_info_struct *si;
++	long avail_pgs;
++	int n_ret = 0;
++
++	if (type >= MAX_SWAPFILES || n_goal <= 0)
++		return 0;
++
++	spin_lock(&swap_avail_lock);
++	avail_pgs = atomic_long_read(&nr_swap_pages);
++	if (avail_pgs <= 0) {
++		spin_unlock(&swap_avail_lock);
++		return 0;
++	}
++	n_goal = min3((long)n_goal, (long)SWAP_BATCH, avail_pgs);
++	atomic_long_sub(n_goal, &nr_swap_pages);
++	spin_unlock(&swap_avail_lock);
++
++	si = swap_type_to_swap_info(type);
++	if (si) {
++		spin_lock(&si->lock);
++		if (si->highest_bit && (si->flags & SWP_WRITEOK))
++			n_ret = scan_swap_map_slots(si, SWAP_HAS_CACHE,
++						    n_goal, swp_entries, 0);
++		spin_unlock(&si->lock);
++	}
++
++	if (n_ret < n_goal)
++		atomic_long_add(n_goal - n_ret, &nr_swap_pages);
+ 	return n_ret;
+ }
+ 
+@@ -2452,6 +2499,15 @@
+ 	if (retval)
+ 		return retval;
+ 
++	/*
++	 * Memcomp entries keep their payload on this device and nothing in the
++	 * swap cache, so whoever walks the rest of the device must move them
++	 * back into the pool first or the device can never be released.
++	 */
++	retval = memcomp_swapoff(type);
++	if (retval)
++		return retval;
++
+ 	prev_mm = &init_mm;
+ 	mmget(prev_mm);
+ 
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -529,6 +529,8 @@
+ void put_swap_folio(struct folio *folio, swp_entry_t entry);
+ extern swp_entry_t get_swap_page_of_type(int);
+ extern int get_swap_pages(int n, swp_entry_t swp_entries[], int order);
++extern int get_swap_page_type(unsigned int type, int n_goal,
++			      swp_entry_t swp_entries[]);
+ extern int add_swap_count_continuation(swp_entry_t, gfp_t);
+ extern void swap_shmem_alloc(swp_entry_t);
+ extern int swap_duplicate(swp_entry_t);
+@@ -660,6 +662,12 @@
+ 	free_swap_and_cache_nr(entry, 1);
+ }
+ 
++static inline int get_swap_page_type(unsigned int type, int n_goal,
++				     swp_entry_t swp_entries[])
++{
++	return 0;
++}
++
+ static inline void swap_free(swp_entry_t entry)
+ {
+ 	swap_free_nr(entry, 1);
+--- a/include/linux/memcomp.h
++++ b/include/linux/memcomp.h
+@@ -175,6 +175,9 @@
+ bool is_memcomp_shadow(void *shadow);
+ unsigned long memcomp_shadow_token(void *shadow);
+ 
++/* Move every entry of a dying swap device back into the pool. */
++int memcomp_swapoff(unsigned int type);
++
+ #else
+ 
+ static inline bool memcomp_mincore(unsigned long token)
+@@ -442,6 +445,11 @@
+ 	return false;
+ }
+ 
++static inline int memcomp_swapoff(unsigned int type)
++{
++	return 0;
++}
++
+ static inline unsigned long memcomp_shadow_token(void *shadow)
+ {
+ 	return 0;
+--- /dev/null
++++ b/mm/memcomp/writeback.h
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_MEMCOMP_WRITEBACK_H
++#define _MM_MEMCOMP_WRITEBACK_H
++
++/* Include after access/fifo. All *_locked helpers borrow the caller's T. */
++struct mc16_writeback {
++	struct mc16_slot *slot;
++	u64 word;
++	u16 length;
++};
++
++/* Only old payload ownership, never a borrowed record/member pointer. */
++struct mc16_writeback_tail {
++	u64 word;
++	u32 charge;
++};
++
++/*
++ * The writer keeps a continuous slot guard from claim through finish. The
++ * snapshot's length is encoded, not bytes. It remains valid if owner-drop
++ * normalizes WRITEBACK; the guard alone does not pin the original record.
++ * Rejection leaves the snapshot untouched. One original eligibility L only.
++ */
++static inline bool
++mc16_writeback_claim_locked(struct memcomp_ref *ref,
++			    struct mc16_writeback *snapshot)
++{
++	struct mc16_view view;
++	u32 bytes;
++
++	if (!mc16_view_locked(ref, &view) ||
++	    !mc16_flags_valid(*view.flags) ||
++	    mc16_flags_state(*view.flags) != MC16_STORED ||
++	    (*view.flags & MC16_F_RESIDENT) || !*view.word ||
++	    !mc16_length_decode(*view.length, &bytes))
++		return false;
++	*snapshot = (struct mc16_writeback) {
++		.slot = ref->slot, .word = *view.word, .length = *view.length,
++	};
++	*view.flags = (*view.flags & ~MC16_STATE_MASK) | MC16_WRITEBACK;
++	mc16_fifo_transition(ref, MC16_STORED, MC16_WRITEBACK);
++	return true;
++}
++
++/* Idempotent failed-I/O rollback; no payload, charge or backing is consumed. */
++static inline bool mc16_writeback_revert_locked(struct memcomp_ref *ref)
++{
++	struct mc16_view view;
++
++	if (!mc16_view_locked(ref, &view) ||
++	    mc16_flags_state(*view.flags) != MC16_WRITEBACK)
++		return false;
++	*view.flags = (*view.flags & ~MC16_STATE_MASK) | MC16_STORED;
++	mc16_fifo_transition(ref, MC16_WRITEBACK, MC16_STORED);
++	return true;
++}
++
++/*
++ * Caller already owns ONE backing reference described by swap, even for a
++ * packed member. Success transfers it to this slot without a dup or put.
++ * The backing fields are real device type/offset/byte offset/length, not
++ * swap.val in word. Raw backing still preserves the old compressed length.
++ * Backing allocation, I/O and backing-device validation belong to caller.
++ *
++ * tail must be empty. On success finish it outside T BEFORE putting this
++ * guard, which keeps the key's accounting owner alive. OWNER retains the
++ * record; owner-drop may instead already have detached/freed it. Resolve
++ * the effective view afresh under T on every attempt. No extra T/A/X/RMW,
++ * and no L on success (WRITEBACK and SWAPPED are both ineligible).
++ *
++ * Rejection leaves tail and caller's backing ownership untouched. A payload
++ * identity mismatch rolls WRITEBACK back to STORED;
++ * invalid backing encoding leaves WRITEBACK for the caller's I/O rollback.
++ */
++static inline int
++mc16_writeback_settle_locked(struct memcomp_ref *ref,
++			     const struct mc16_writeback *snapshot,
++			     const struct mc16_swap_fields *swap,
++			     struct mc16_writeback_tail *tail)
++{
++	struct mc16_view view;
++	u64 word;
++	u32 bytes;
++	u16 length;
++
++	lockdep_assert_held(memcomp_lock_of(ref->token));
++	if (snapshot->slot != ref->slot || !mc16_view_locked(ref, &view) ||
++	    mc16_flags_state(*view.flags) != MC16_WRITEBACK)
++		return -ESTALE;
++	if (*view.word != snapshot->word || *view.length != snapshot->length) {
++		mc16_writeback_revert_locked(ref);
++		return -ESTALE;
++	}
++	if (!mc16_flags_valid(*view.flags) ||
++	    (*view.flags & MC16_F_RESIDENT) || !*view.word ||
++	    !mc16_length_decode(*view.length, &bytes))
++		return -EIO;
++	if (tail->word || tail->charge || !swap || swap->length != bytes ||
++	    !mc16_swap_encode(swap->type, swap->swap_offset, swap->byte_offset,
++			      swap->length, swap->packed, &word, &length) ||
++	    !swp_entry(swap->type, swap->swap_offset).val)
++		return -EINVAL;
++
++	*tail = (struct mc16_writeback_tail) {
++		.word = *view.word,
++		.charge = view.member ? view.member->payload_charge :
++			(ref->cluster->key->objcg ? bytes : 0),
++	};
++	*view.word = word;
++	*view.length = length;
++	*view.flags = (*view.flags & ~MC16_STATE_MASK) | MC16_SWAPPED;
++	if (view.member)
++		view.member->payload_charge = 0;
++	/* Length, raw/samefill, stored and compressed gauges do not change. */
++	memcomp_debug_long_inc(&memcomp_swapped_entries);
++	if (swap->packed)
++		memcomp_debug_inc(&memcomp_writeback_packed_payloads);
++	return 0;
++}
++
++/* No backing put: that reference now belongs to the effective SWAPPED slot. */
++static inline void
++mc16_writeback_finish(struct memcomp_ref *ref,
++		      struct mc16_writeback_tail *tail)
++{
++	if (!tail->word)
++		return;
++	memcomp_zs_free(0, tail->word);
++	memcomp_objcg_uncharge(ref->cluster->key->objcg, tail->charge);
++	*tail = (struct mc16_writeback_tail) { };
++}
++#endif /* _MM_MEMCOMP_WRITEBACK_H */
+--- /dev/null
++++ b/mm/memcomp/writeback_batch.h
+@@ -0,0 +1,392 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_MEMCOMP_WRITEBACK_BATCH_H
++#define _MM_MEMCOMP_WRITEBACK_BATCH_H
++
++#ifdef CONFIG_SWAP
++
++/*
++ * Include in memcomp.c after the old writeback batch implementation.  Uses
++ * the existing W, backing slot pool, swapcache folio helpers and I/O plug.
++ * No production dispatch is changed by including this header.
++ *
++ * The caller holds memcomp_writeback_lock once for the whole pass, within
++ * its existing nofs/noreclaim scope.  Never mix old and mc16 live batches:
++ * both borrow the shared slot pool and plug.  Flush before dropping W,
++ * including every error/early-exit path and before a swapoff walk.
++ *
++ * stage_locked() borrows the caller's existing T acquisition to claim and
++ * clone exactly one staging guard.  Release T, then stage() consumes that
++ * guard on every outcome.  The caller still puts its own lookup guard.
++ * stage_abort() is the alternative if the caller cannot proceed to stage().
++ * No I/O, allocation, numeric lookup or new lock acquisition occurs in
++ * stage_locked().  The batch guard survives OWNER removal/normalization;
++ * no record/member address is saved here.  The successful pass retains the
++ * existing T3/L2/refs4/W1 budget; the selector's and validation's T/L scopes
++ * remain the caller's, and settle uses one T with no eligibility L.
++ */
++struct mc16_writeback_member {
++	struct memcomp_ref ref;
++	struct mc16_writeback snapshot;
++	u32 length;
++	u16 offset;
++};
++
++struct mc16_writeback_slot {
++	struct folio *folio;
++	swp_entry_t swap;
++	unsigned int first;
++	u8 nr;
++	bool packed;
++};
++
++static struct mc16_writeback_slot
++	mc16_writeback_batch[MEMCOMP_WRITEBACK_BATCH];
++static struct mc16_writeback_member
++	mc16_writeback_members[MEMCOMP_WRITEBACK_BATCH *
++			       MEMCOMP_WRITEBACK_PACK_MAX];
++static unsigned int mc16_writeback_batch_used;
++static unsigned int mc16_writeback_members_used;
++static unsigned int mc16_writeback_open_first;
++static unsigned int mc16_writeback_open_bytes;
++
++/* Test seams preserve the production allocator, submit and backing APIs. */
++static int mc16_writeback_folio_alloc(struct folio **folio, swp_entry_t *swap)
++{
++	return memcomp_swap_folio_alloc(folio, swap);
++}
++
++static void mc16_writeback_submit(struct folio *folio,
++				  struct writeback_control *wbc)
++{
++	__swap_writepage(&folio->page, wbc);
++}
++
++static int mc16_writeback_backing_dup(swp_entry_t swap)
++{
++	return memcomp_slot_dup(swap);
++}
++
++static void mc16_writeback_member_put(struct mc16_writeback_member *m)
++{
++	if (m->ref.slot)
++		mc16_ref_put(&m->ref);
++	*m = (struct mc16_writeback_member) { };
++}
++
++/* Outside T. Only the staging guard is consumed; never the caller's guard. */
++static void mc16_writeback_stage_abort(struct mc16_writeback_member *m)
++{
++	lockdep_assert_held(&memcomp_writeback_lock);
++	if (!m->ref.slot)
++		return;
++	mutex_lock(memcomp_lock_of(m->ref.token));
++	mc16_writeback_revert_locked(&m->ref);
++	mutex_unlock(memcomp_lock_of(m->ref.token));
++	mc16_writeback_member_put(m);
++}
++
++static inline bool mc16_writeback_batch_full(void)
++{
++	return mc16_writeback_batch_used + 1 >= MEMCOMP_WRITEBACK_BATCH ||
++	       mc16_writeback_members_used >= ARRAY_SIZE(mc16_writeback_members);
++}
++
++/*
++ * staged is an empty caller-owned temporary, not another lookup.  On error
++ * it owns nothing and ref/state are unchanged.  A full batch must be flushed
++ * outside T before retrying; -ENOBUFS is not backing-device -ENOSPC.
++ */
++static inline int
++mc16_writeback_stage_locked(struct memcomp_ref *ref,
++			    struct mc16_writeback_member *staged)
++{
++	struct mc16_writeback snapshot;
++	u32 length = 0;
++
++	lockdep_assert_held(&memcomp_writeback_lock);
++	if (!ref || !ref->slot || !staged || staged->ref.slot)
++		return -EINVAL;
++	lockdep_assert_held(memcomp_lock_of(ref->token));
++	if (mc16_writeback_batch_full())
++		return -ENOBUFS;
++	if (!mc16_writeback_claim_locked(ref, &snapshot))
++		return -EAGAIN;
++	/* Claim already validated this encoding in its effective view. */
++	mc16_length_decode(snapshot.length, &length);
++	refcount_inc(&ref->slot->refs);
++	*staged = (struct mc16_writeback_member) {
++		.ref = *ref, .snapshot = snapshot, .length = length,
++	};
++	return 0;
++}
++
++/*
++ * One owned backing reference enters; success transfers it to the slot.
++ * Resolve the effective view under T, then finish before putting this guard.
++ * Rejections, including an unencodable backing, revert in this same T scope.
++ */
++static int mc16_writeback_convert(struct mc16_writeback_member *m,
++				  swp_entry_t swap, bool packed)
++{
++	struct mc16_swap_fields fields = {
++		.swap_offset = swp_offset(swap),
++		.byte_offset = packed ? m->offset : 0,
++		.length = m->length,
++		.type = swp_type(swap),
++		.packed = packed,
++	};
++	struct mc16_writeback_tail tail = { };
++	int ret;
++
++	mutex_lock(memcomp_lock_of(m->ref.token));
++	ret = mc16_writeback_settle_locked(&m->ref, &m->snapshot, &fields,
++					   &tail);
++	if (ret)
++		mc16_writeback_revert_locked(&m->ref);
++	mutex_unlock(memcomp_lock_of(m->ref.token));
++	mc16_writeback_finish(&m->ref, &tail);
++	return ret;
++}
++
++/* The swapcache folio still pins the backing while duplicates are taken. */
++static int mc16_writeback_resolve(struct mc16_writeback_slot *s,
++				  unsigned long *freedp)
++{
++	bool base = true;
++	unsigned int i;
++	int error = 0;
++
++	for (i = s->first; i < s->first + s->nr; i++) {
++		struct mc16_writeback_member *m = &mc16_writeback_members[i];
++		int ret;
++
++		ret = base ? 0 : mc16_writeback_backing_dup(s->swap);
++		if (ret) {
++			/* Failed dup created no backing reference to refund. */
++			mc16_writeback_stage_abort(m);
++		} else {
++			base = false;
++			ret = mc16_writeback_convert(m, s->swap, s->packed);
++			if (ret) {
++				atomic64_inc(&memcomp_writeback_reverted);
++				memcomp_slot_put(s->swap);
++			} else {
++				memcomp_debug_inc(&memcomp_writeback_payloads);
++				atomic64_inc(&memcomp_writeback_settled);
++				atomic64_add(m->length,
++					     &memcomp_writeback_migrated_payload_bytes);
++				if (freedp)
++					(*freedp)++;
++			}
++			mc16_writeback_member_put(m);
++		}
++		if (ret && !error)
++			error = ret;
++	}
++	return error;
++}
++
++/*
++ * Submit one raw page or a packed slot, without T.  The snapshots remain
++ * immutable while WRITEBACK, even if a producer detaches its record.  Pool 0
++ * is the mc16 payload pool; snapshot.length is encoded, m->length is bytes.
++ */
++static int mc16_writeback_write_slot(unsigned int first, unsigned int nr)
++{
++	struct writeback_control wbc = {
++		.sync_mode = WB_SYNC_NONE,
++		.swap_plug = &memcomp_writeback_plugged,
++	};
++	struct mc16_writeback_slot *s;
++	bool packed = nr > 1;
++	unsigned int off = 0, i;
++	struct folio *folio;
++	swp_entry_t swap;
++	void *dst;
++	int ret;
++
++	lockdep_assert_held(&memcomp_writeback_lock);
++	if (WARN_ON_ONCE(mc16_writeback_batch_used >= MEMCOMP_WRITEBACK_BATCH ||
++			 !nr || nr > MEMCOMP_WRITEBACK_PACK_MAX ||
++			 first > mc16_writeback_members_used ||
++			 nr > mc16_writeback_members_used - first))
++		return -EIO;
++	ret = mc16_writeback_folio_alloc(&folio, &swap);
++	if (ret)
++		return ret;
++
++	dst = kmap_local_folio(folio, 0);
++	for (i = first; i < first + nr; i++) {
++		struct mc16_writeback_member *m = &mc16_writeback_members[i];
++		u16 encoded_length;
++		u64 encoded_word;
++		void *src;
++
++		/* Refuse unsupported backing geometry before any I/O is issued. */
++		if (!swap.val || !mc16_swap_encode(swp_type(swap), swp_offset(swap),
++						   packed ? off : 0, m->length,
++						   packed, &encoded_word,
++						   &encoded_length)) {
++			ret = -ERANGE;
++			break;
++		}
++		src = zs_map_object(memcomp_pools[0], m->snapshot.word, ZS_MM_RO);
++		if (!src) {
++			ret = -EIO;
++			break;
++		}
++		m->offset = packed ? off : 0;
++		if (packed) {
++			memcpy(dst + off, src, m->length);
++			off += m->length;
++		} else {
++			ret = memcomp_decompress_payload(src, m->length, dst);
++			if (ret)
++				memcomp_debug_inc(&memcomp_writeback_decompress_error);
++		}
++		zs_unmap_object(memcomp_pools[0], m->snapshot.word);
++		if (ret)
++			break;
++	}
++	if (!ret && packed)
++		memset(dst + off, 0, PAGE_SIZE - off);
++	kunmap_local(dst);
++	if (ret) {
++		memcomp_drop_swapcache_folio(folio, false);
++		memcomp_slot_put(swap);
++		return ret;
++	}
++
++	folio_set_reclaim(folio);
++	__folio_mark_uptodate(folio);
++	mc16_writeback_submit(folio, &wbc);
++	atomic64_add(PAGE_SIZE, &memcomp_writeback_block_written_bytes);
++	s = &mc16_writeback_batch[mc16_writeback_batch_used++];
++	*s = (struct mc16_writeback_slot) {
++		.folio = folio, .swap = swap, .first = first,
++		.nr = nr, .packed = packed,
++	};
++	if (packed)
++		memcomp_debug_inc(&memcomp_writeback_packed_slots);
++	return 0;
++}
++
++static int mc16_writeback_close_open(void)
++{
++	unsigned int first = mc16_writeback_open_first;
++	unsigned int nr = mc16_writeback_members_used - first;
++	unsigned int i;
++	int ret = 0;
++
++	if (nr)
++		ret = mc16_writeback_write_slot(first, nr);
++	if (ret) {
++		for (i = first; i < first + nr; i++)
++			mc16_writeback_stage_abort(&mc16_writeback_members[i]);
++		mc16_writeback_members_used = first;
++	}
++	mc16_writeback_open_first = mc16_writeback_members_used;
++	mc16_writeback_open_bytes = 0;
++	return ret;
++}
++
++/*
++ * Outside T, consumes staged on success AND failure.  A failed close of the
++ * preceding open page also returns this newly claimed member to STORED.
++ * Caller must flush submitted slots even if this function returns an error.
++ */
++static inline int mc16_writeback_stage(struct mc16_writeback_member *staged)
++{
++	struct mc16_writeback_member *m;
++	unsigned int nr;
++	int ret;
++
++	lockdep_assert_held(&memcomp_writeback_lock);
++	if (!staged || !staged->ref.slot)
++		return -EINVAL;
++	if (WARN_ON_ONCE(mc16_writeback_batch_full())) {
++		ret = -ENOBUFS;
++		goto abort;
++	}
++	nr = mc16_writeback_members_used - mc16_writeback_open_first;
++	if (!memcomp_writeback_pack_fits(nr, mc16_writeback_open_bytes,
++					 staged->length)) {
++		ret = mc16_writeback_close_open();
++		if (ret)
++			goto abort;
++	}
++	m = &mc16_writeback_members[mc16_writeback_members_used++];
++	*m = *staged;
++	*staged = (struct mc16_writeback_member) { };
++	mc16_writeback_open_bytes += m->length;
++	if (m->length == PAGE_SIZE)
++		return mc16_writeback_close_open();
++	return 0;
++abort:
++	mc16_writeback_stage_abort(staged);
++	return ret;
++}
++
++/*
++ * Unplug before the wait sweep, resolve only after I/O, then return every
++ * unused reservation.  No staging guard or prefetched backing crosses W.
++ * Successful slots can settle even if a sibling slot failed; ret is the
++ * first close/I/O/settle error and freedp counts only committed payloads.
++ */
++static inline int mc16_writeback_batch_flush(unsigned long *freedp)
++{
++	unsigned int i;
++	int ret;
++
++	lockdep_assert_held(&memcomp_writeback_lock);
++	ret = mc16_writeback_close_open();
++	if (memcomp_writeback_plugged) {
++		swap_write_unplug(memcomp_writeback_plugged);
++		memcomp_writeback_plugged = NULL;
++	}
++	for (i = 0; i < mc16_writeback_batch_used; i++)
++		folio_wait_writeback(mc16_writeback_batch[i].folio);
++	for (i = 0; i < mc16_writeback_batch_used; i++) {
++		struct mc16_writeback_slot *s = &mc16_writeback_batch[i];
++		struct folio *folio = s->folio;
++		int error;
++
++		folio_lock(folio);
++		if (folio_test_dirty(folio)) {
++			unsigned int j;
++
++			memcomp_drop_swapcache_folio(folio, true);
++			memcomp_debug_inc(&memcomp_writeback_write_error);
++			atomic64_inc(&memcomp_writeback_write_errors);
++			for (j = s->first; j < s->first + s->nr; j++)
++				mc16_writeback_stage_abort(&mc16_writeback_members[j]);
++			memcomp_slot_put(s->swap);
++			error = -EIO;
++		} else {
++			error = mc16_writeback_resolve(s, freedp);
++			memcomp_drop_swapcache_folio(folio, false);
++		}
++		if (error && !ret)
++			ret = error;
++		*s = (struct mc16_writeback_slot) { };
++	}
++	mc16_writeback_batch_used = 0;
++	mc16_writeback_members_used = 0;
++	mc16_writeback_open_first = 0;
++	mc16_writeback_open_bytes = 0;
++	memcomp_writeback_slots_return();
++	return ret;
++}
++
++/*
++ * Minimal KUnit seams above are folio_alloc, submit and backing_dup.  An
++ * allocator stub returns a locked folio plus one owned backing reference;
++ * a submit stub must unlock and complete writeback (dirty for failed I/O).
++ * Real compression/zsmalloc and the existing memcomp_slot_* tally model can
++ * cover raw/packed images, decoded-length boundaries, owner normalization
++ * between stage and settle, allocation/dup/dirty-I/O/settle failures and
++ * unused-slot refund.  Keep W and both T scopes out of fatal assertions;
++ * drain staged temporaries and flush in the test task before releasing W.
++ */
++#endif /* CONFIG_SWAP */
++#endif /* _MM_MEMCOMP_WRITEBACK_BATCH_H */
+--- /dev/null
++++ b/mm/memcomp/drain.h
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_MEMCOMP_DRAIN_H
++#define _MM_MEMCOMP_DRAIN_H
++
++#ifdef CONFIG_SWAP
++/* Include after the mc16 batch and the existing writeback pressure helpers. */
++
++/* Caller owns W in its nofs/noreclaim scope; every return drains staging. */
++static inline unsigned long
++mc16_writeback_drain_queue(int nid, struct memcomp_lru *fifo,
++			   unsigned long limit, unsigned long *freedp,
++			   int *write_retp, bool *attemptedp)
++{
++	unsigned long scanned = 0;
++
++	lockdep_assert_held(&memcomp_writeback_lock);
++	while (scanned < limit) {
++		struct mc16_writeback_member staged = { };
++		struct memcomp_ref ref;
++		unsigned int budget, before;
++		bool found;
++		int ret;
++
++		/* Leave headroom before claiming ownership under T. */
++		if (mc16_writeback_batch_full()) {
++			ret = mc16_writeback_batch_flush(freedp);
++			if (ret) {
++				if (ret == -ENOSPC)
++					memcomp_reclaim_writeback_stop(nid);
++				if (!*write_retp)
++					*write_retp = ret;
++				break;
++			}
++		}
++		budget = min_t(unsigned long, limit - scanned, UINT_MAX);
++		before = budget;
++		found = mc16_fifo_select(fifo, &budget, &ref);
++		scanned += before - budget;
++		if (!found) {
++			/* A limit wider than u32 may need another bounded slice. */
++			if (!budget && scanned < limit) {
++				cond_resched();
++				continue;
++			}
++			break;
++		}
++
++		/* No L or X survives the selector; reuse this one T for claim. */
++		mutex_lock(memcomp_lock_of(ref.token));
++		if (mc16_fifo_second_chance_locked(&ref))
++			ret = -EAGAIN;
++		else
++			ret = mc16_writeback_stage_locked(&ref, &staged);
++		mutex_unlock(memcomp_lock_of(ref.token));
++		if (!ret) {
++			*attemptedp = true;
++			ret = mc16_writeback_stage(&staged);
++		}
++		/* stage consumes its own guard; this is the selector's guard. */
++		mc16_ref_put(&ref);
++		if (ret && ret != -EAGAIN) {
++			if (!*write_retp)
++				*write_retp = ret;
++			if (ret == -ENOSPC)
++				memcomp_reclaim_writeback_stop(nid);
++			break;
++		}
++		cond_resched();
++	}
++
++	/* Also refund prefetched reservations after an allocation failure. */
++	{
++		int ret = mc16_writeback_batch_flush(freedp);
++
++		if (ret && !*write_retp)
++			*write_retp = ret;
++		if (ret == -ENOSPC)
++			memcomp_reclaim_writeback_stop(nid);
++	}
++	return scanned;
++}
++#endif /* CONFIG_SWAP */
++#endif /* _MM_MEMCOMP_DRAIN_H */
+--- /dev/null
++++ b/mm/memcomp/swapoff.h
+@@ -0,0 +1,186 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_MEMCOMP_SWAPOFF_H
++#define _MM_MEMCOMP_SWAPOFF_H
++#ifdef CONFIG_SWAP
++
++struct mc16_swapoff_tail {
++	swp_entry_t swap;
++	u32 old_bytes;
++	u32 new_bytes;
++};
++
++/*
++ * The caller holds a slot guard throughout preparation, commit and the tail.
++ * No record pointer escapes T. The new payload stays caller-owned on failure.
++ * expected_word/length identify the complete old encoded backing snapshot.
++ */
++static inline int
++mc16_swapoff_commit(struct memcomp_ref *ref, u64 expected_word,
++		    u16 expected_length, struct mc16_payload *payload,
++		    gfp_t gfp, struct mc16_swapoff_tail *tail)
++{
++	struct obj_cgroup *objcg = ref->cluster->key->objcg;
++	struct mc16_swap_fields old;
++	struct mc16_view view;
++	unsigned int state;
++	u32 charged = 0;
++	u16 length;
++	int ret = 0;
++
++	state = payload->bytes ? MC16_STORED : MC16_SAMEFILL;
++	if (payload->charge || (payload->bytes && !payload->word) ||
++	    !mc16_payload_length_encode(state, payload->bytes, &length) ||
++	    !mc16_swap_decode(expected_word, expected_length, &old) ||
++	    !swp_entry(old.type, old.swap_offset).val)
++		return -EINVAL;
++	if (objcg && payload->bytes) {
++		ret = memcomp_objcg_charge(objcg, gfp, payload->bytes);
++		if (ret)
++			return ret;
++		charged = payload->bytes;
++	}
++	mutex_lock(memcomp_lock_of(ref->token));
++	if (!mc16_view_locked(ref, &view) || !mc16_flags_valid(*view.flags)) {
++		ret = -EIO;
++	} else if (mc16_flags_state(*view.flags) == MC16_SWAPPED &&
++	    *view.word == expected_word && *view.length == expected_length) {
++		*tail = (struct mc16_swapoff_tail) {
++			.swap = swp_entry(old.type, old.swap_offset),
++			.old_bytes = old.length, .new_bytes = payload->bytes,
++		};
++		*view.word = payload->word;
++		*view.length = length;
++		*view.flags = (*view.flags & ~MC16_STATE_MASK) | state;
++		if (view.member)
++			view.member->payload_charge = charged;
++		mc16_payload_account(MC16_SWAPPED, old.length, state, payload->bytes);
++		mc16_fifo_transition(ref, MC16_SWAPPED, state);
++		*payload = (struct mc16_payload) { };
++		ret = 1;
++	}
++	mutex_unlock(memcomp_lock_of(ref->token));
++	if (ret != 1)
++		memcomp_objcg_uncharge(objcg, charged);
++	return ret;
++}
++
++/* Match swapoff's two ordinary backing puts; swap core drains its cache. */
++static inline void mc16_swapoff_finish(struct mc16_swapoff_tail *tail)
++{
++	if (!tail->swap.val)
++		return;
++	memcomp_slot_put(tail->swap);
++	memcomp_debug_long_dec(&memcomp_swapped_entries);
++	if (tail->new_bytes != tail->old_bytes) {
++		memcomp_compressed_bytes_add(tail->new_bytes);
++		memcomp_compressed_bytes_sub(tail->old_bytes);
++	}
++	*tail = (struct mc16_swapoff_tail) { };
++}
++
++/* A guarded restore actor; W and periodic yield belong to the outer walker. */
++static inline int
++mc16_swapoff_entry(struct memcomp_ref *ref, unsigned int type,
++		   const struct memcomp_swapoff_ops *ops)
++{
++	struct mc16_swapoff_tail tail = { };
++	struct mc16_payload payload = { };
++	struct mc16_swap_fields fields;
++	struct mc16_view view;
++	unsigned long handle = 0;
++	unsigned int bytes = 0;
++	swp_entry_t swap;
++	u64 word;
++	u16 length;
++	u8 pool = 0;
++	void *buf;
++	int ret;
++
++	mutex_lock(memcomp_lock_of(ref->token));
++	if (!mc16_view_locked(ref, &view) || !mc16_flags_valid(*view.flags)) {
++		ret = -EIO;
++		goto out_unlock;
++	}
++	if (mc16_flags_state(*view.flags) != MC16_SWAPPED) {
++		ret = 0;
++		goto out_unlock;
++	}
++	word = *view.word;
++	length = *view.length;
++	if (!mc16_swap_decode(word, length, &fields)) {
++		ret = -EIO;
++		goto out_unlock;
++	}
++	swap = swp_entry(fields.type, fields.swap_offset);
++	if (!swap.val) {
++		ret = -EIO;
++		goto out_unlock;
++	}
++	ret = memcomp_slot_dup(swap);
++	mutex_unlock(memcomp_lock_of(ref->token));
++	if (ret)
++		return ret;
++	if (fields.type != type) {
++		ret = 0;
++		goto out_read_ref;
++	}
++	if (ops->interrupted(ops->ctx)) {
++		ret = -EINTR;
++		goto out_read_ref;
++	}
++	buf = kmalloc(PAGE_SIZE, GFP_NOFS | __GFP_NOWARN);
++	if (!buf) {
++		ret = -ENOMEM;
++		goto out_read_ref;
++	}
++	ret = ops->read_page(swap, buf);
++	if (ret) {
++		kfree(buf);
++		goto out_failed;
++	}
++	memcomp_debug_inc(&memcomp_swapoff_read_io);
++	if (fields.packed) {
++		void *page = kmalloc(PAGE_SIZE, GFP_NOFS | __GFP_NOWARN);
++
++		ret = page ? memcomp_decode_slot(buf, true, fields.byte_offset,
++						fields.length, page) : -ENOMEM;
++		kfree(buf);
++		buf = page;
++		if (ret) {
++			kfree(buf);
++			goto out_failed;
++		}
++	}
++	ret = ops->alloc_payload(buf, &bytes, &handle, &pool, ops->ctx);
++	kfree(buf);
++	if (ret)
++		goto out_failed;
++	payload = (struct mc16_payload) { .word = handle, .bytes = bytes };
++	ret = pool ? -EINVAL :
++		mc16_swapoff_commit(ref, word, length, &payload,
++				    GFP_NOIO | __GFP_NOWARN, &tail);
++	if (ret <= 0) {
++		if (bytes)
++			ops->free_payload(pool, handle, ops->ctx);
++		if (ret < 0)
++			goto out_failed;
++		goto out_read_ref;
++	}
++	/* Consume the read pin separately from the old slot-owned reference. */
++	memcomp_slot_put(swap);
++	mc16_swapoff_finish(&tail);
++	memcomp_debug_inc(&memcomp_swapoff_entries);
++	return 1;
++out_failed:
++	memcomp_debug_inc(&memcomp_swapoff_fail);
++out_read_ref:
++	memcomp_slot_put(swap);
++	return ret;
++out_unlock:
++	if (ret < 0)
++		memcomp_debug_inc(&memcomp_swapoff_fail);
++	mutex_unlock(memcomp_lock_of(ref->token));
++	return ret;
++}
++#endif /* CONFIG_SWAP */
++#endif /* _MM_MEMCOMP_SWAPOFF_H */
+--- /dev/null
++++ b/mm/memcomp/swapoff_walk.h
+@@ -0,0 +1,122 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_MEMCOMP_SWAPOFF_WALK_H
++#define _MM_MEMCOMP_SWAPOFF_WALK_H
++
++#include "scan.h"
++
++#ifdef CONFIG_SWAP
++#define MC16_SWAPOFF_SCAN_BATCH 32U
++
++/*
++ * All required ops and ctx remain valid until the walk returns. flush returns
++ * zero or -errno and settles all staging under W. restore borrows ref; it
++ * owns state/type validation and must return with all actor-local resources
++ * released, without consuming or retaining the scanner's guard.
++ *
++ * interrupted may be NULL to use signal_pending(current). The optional test
++ * observers borrow their arguments only for the call: scanned runs under W,
++ * unlocked runs with no W and no scanner/actor guard. Neither may retain a
++ * slot, cluster, record or backing snapshot across W. Production bindings
++ * (mc16_swapoff_entry and the slot batch flush) are supplied by the caller.
++ */
++struct mc16_swapoff_walk_ops {
++	struct mutex *lock; /* Shared writeback mutex W. */
++	int (*flush)(void *ctx);
++	int (*restore)(struct memcomp_ref *ref, unsigned int type, void *ctx);
++	bool (*interrupted)(void *ctx);
++	void (*scanned)(u64 cursor, unsigned int used,
++			enum mc16_scan_result result,
++			const struct memcomp_ref *ref, void *ctx);
++	void (*unlocked)(void *ctx);
++	void *ctx;
++};
++
++static inline bool
++mc16_swapoff_walk_interrupted(const struct mc16_swapoff_walk_ops *ops)
++{
++	return ops->interrupted ? ops->interrupted(ops->ctx) :
++		signal_pending(current);
++}
++
++/*
++ * Caller cancels any W-taking drain work before entry. The same W serializes
++ * every flush and restore. Only a u64 forward cursor survives a batch unlock;
++ * no saved registry, new lookup or T acquisition is needed.
++ * The 32-position bound inherits scan.h's XA_RETRY_ENTRY retry exception and
++ * is not a fixed scheduling/latency bound. A full slice yields even when EOF
++ * is discovered only by the next scan; a known end never needs another flush.
++ */
++static inline int
++mc16_swapoff_walk(unsigned int type, const struct mc16_swapoff_walk_ops *ops)
++{
++	unsigned int nofs_flag, noreclaim_flag, scanned = 0;
++	u64 cursor = 0;
++	int ret;
++
++	nofs_flag = memalloc_nofs_save();
++	noreclaim_flag = memalloc_noreclaim_save();
++	mutex_lock(ops->lock);
++	ret = ops->flush(ops->ctx);
++	if (ret)
++		goto out_unlock;
++	for (;;) {
++		struct memcomp_ref ref = { };
++		enum mc16_scan_result result;
++		unsigned int used;
++
++		if (mc16_swapoff_walk_interrupted(ops)) {
++			ret = -EINTR;
++			break;
++		}
++		result = mc16_scan_next(&cursor,
++					MC16_SWAPOFF_SCAN_BATCH - scanned, &ref, &used);
++		scanned += used;
++		if (ops->scanned)
++			ops->scanned(cursor, used, result, &ref, ops->ctx);
++		/* As in the old walk, an empty EOF ends before another signal check. */
++		if (result == MC16_SCAN_END && !used)
++			break;
++		if (mc16_swapoff_walk_interrupted(ops)) {
++			if (ref.slot)
++				mc16_ref_put(&ref);
++			ret = -EINTR;
++			break;
++		}
++		if (result == MC16_SCAN_GUARD) {
++			ret = ops->restore(&ref, type, ops->ctx);
++			mc16_ref_put(&ref);
++			if (ret < 0)
++				break;
++			/* Counts restored by the actor must not reach try_to_unuse. */
++			ret = 0;
++		}
++		if (mc16_swapoff_walk_interrupted(ops)) {
++			ret = -EINTR;
++			break;
++		}
++		if (result == MC16_SCAN_END || cursor == MC16_SCAN_END_CURSOR)
++			break;
++		if (scanned == MC16_SWAPOFF_SCAN_BATCH) {
++			/* ref is empty; no scanner or actor resource survives W. */
++			mutex_unlock(ops->lock);
++			if (ops->unlocked)
++				ops->unlocked(ops->ctx);
++			cond_resched();
++			mutex_lock(ops->lock);
++			/* A writer may have retired slots and staged new writes. */
++			ret = ops->flush(ops->ctx);
++			if (ret)
++				break;
++			scanned = 0;
++		} else {
++			cond_resched();
++		}
++	}
++out_unlock:
++	mutex_unlock(ops->lock);
++	memalloc_noreclaim_restore(noreclaim_flag);
++	memalloc_nofs_restore(nofs_flag);
++	return ret;
++}
++#endif /* CONFIG_SWAP */
++#endif /* _MM_MEMCOMP_SWAPOFF_WALK_H */
