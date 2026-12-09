@@ -111,10 +111,9 @@ if [ "${KSU_IN_TREE}" = "true" ] && [ "${USE_KPM:-true}" = "true" ]; then
 fi
 if [ "${QEMU_WB_DEVICES:-false}" = "true" ]; then
 	# The QEMU writeback scenarios that need a real block device: virtio-blk
-	# (blkdebug error injection, ext4 swapfile) and ext4 itself.  The vendor
-	# defconfig has both as modules, and a module cannot be loaded by the
-	# freestanding /init, so they have to be built in - for these two QEMU
-	# runs only.
+	# in, for blkdebug error injection and for the ext4 swapfile.  The vendor
+	# defconfig leaves it as a module and a module cannot be loaded by the
+	# freestanding /init, so it is built in for these two QEMU runs only.
 	WB_FRAGMENT="${REPO_ROOT}/config/vendor-memcomp-qemu-wb.config"
 	require_file "${WB_FRAGMENT}" "the QEMU writeback block device configuration"
 	FRAGMENTS+=("${WB_FRAGMENT}")
