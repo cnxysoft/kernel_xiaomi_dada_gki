@@ -22,7 +22,7 @@
 # Three patches are always applied to that clone, in this order:
 #   patches/kernelpatch-lkm/sukisu_shim.patch      the SukiSU supercall bridge
 #   patches/kernelpatch-lkm/0002-kpm-only-init.patch
-#   patches/kernelpatch/0002-stage-panic.patch     the M4 stage panic probe
+#   patches/kernelpatch/0002-stage-panic.patch     the M4 load abort probe
 # The second one is not optional on a device with a built-in root manager: the
 # upstream LKM entry also takes over su (sys_call_table[45] -> APatch
 # supercall, sys_call_table[__NR_execve] -> sucompat, /data manager scan,
@@ -30,13 +30,17 @@
 # those hooks replace the working su channel instead of composing with it, so
 # this .ko ships the KPM loader and hook engine only.
 #
-# The third one is the M4 debugging aid: it adds the kp_abort_stage module
-# parameter and a numbered mark per step of kp_load_module(), so a hang inside
-# the KPM loader can be attributed to one stage.  The device boots with
-# console=ttynull and has no pstore/ramoops, so a freeze leaves nothing in the
-# ring buffer - but a panic is recorded: printk.always_kmsg_dump plus
-# mtdoops/block2mtd write it to /dev/block/by-name/oops.  Default 0 keeps the
-# probe off, N in 1..8 panics right after stage N of a load.
+# The third one is the M4 debugging aid: it adds two module parameters and a
+# numbered mark per step of kp_load_module(), so a hang inside the KPM loader can
+# be attributed to one stage.  The device boots with console=ttynull, has no
+# pstore/ramoops, and does not record panics on /dev/block/by-name/oops either
+# (a real sysrq-trigger panic left no new oops record), so "hung" and "panicked"
+# cannot be told apart.  The probe therefore returns instead of dying:
+# kp_abort_stage=N with kp_abort_action=2 makes the load fail with -EINTR and
+# "aborted at stage N" right after stage N (action 1 keeps the panic() variant,
+# the default 0 leaves the loader untouched).  Every stage leaves through the
+# cleanup label that owns its resources, and scripts/66_check_kpm_stage_probe.py
+# verifies that statically while this script runs.
 #
 # Inputs (environment):
 #   WORK        build root                  (default: /home/runner/gki-work)
@@ -47,7 +51,7 @@
 #   KP_REF      commit to pin               (default: 48c21d793958...)
 #   KP_LKM_OUT  output directory            (default: <workspace>/artifacts/kernelpatch/<tag>)
 #   KP_TAG      build tag used in the path  (default: <kernel release>-kp<sha8>)
-#   KP_STAGE_PATCH  the M4 stage panic patch (default: patches/kernelpatch/0002-stage-panic.patch)
+#   KP_STAGE_PATCH  the M4 load abort probe patch (default: patches/kernelpatch/0002-stage-panic.patch)
 #
 # Outputs:
 #   <KP_LKM_OUT>/kernelpatch.ko
@@ -220,34 +224,52 @@ for sym in kp_sucompat_hook_init hook_rename_lsm kp_manager_init kp_su_load_conf
 done
 log "  KPM-only init: supercall/su/manager/rename stages compiled out"
 
-# ---------------------------------------------------- M4 stage panic probe
-# The device boots with console=ttynull and has no pstore/ramoops, so a hang
-# inside kp_load_module() is invisible: the watchdog reboots after ~30 s and
-# nothing is left behind.  A panic is different - printk.always_kmsg_dump plus
-# mtdoops/block2mtd put the oops record on /dev/block/by-name/oops, so a
-# deliberate panic at a numbered load stage turns the invisible hang into
-# evidence.  The patch adds the kp_abort_stage module parameter (default 0 =
-# off, N in 1..8 panics right after stage N) and one "stage N <what> ok" log line
-# per stage.  It only touches lkm/kpm/module.c, so it is independent of the
-# optional vendor symbol patch further down.
+# ---------------------------------------------------- M4 load abort probe
+# A hang inside kp_load_module() cannot be observed from the outside on this
+# device: console=ttynull, no pstore/ramoops, and /dev/block/by-name/oops gets no
+# record even for a real sysrq-trigger panic (panic=-1 hangs instead of dumping),
+# so a freeze and a panic end the same way, with a watchdog reboot and no log.
+#
+# The patch makes the loader return on request instead of dying: kp_abort_stage=N
+# picks a stage, kp_abort_action says what to do when that stage completes
+# (0 = nothing, 1 = panic(), 2 = return -EINTR with "aborted at stage N" in the
+# load error and a pr_emerg line).  Both are 0644 module parameters, so a bisect
+# run needs two sysfs writes and no re-insmod.
+#
+# Stage numbers, names and the cleanup label each stage must leave through live
+# in one X-macro table in lkm/kpm/module.c; the checker below verifies the call
+# sites against that table (and compiles the table with the host compiler), which
+# is what keeps a stage from freeing on its own and double freeing.  The patch
+# only touches lkm/kpm/module.c, so it is independent of the optional vendor
+# symbol patch further down.
 KP_STAGE_PATCH="${KP_STAGE_PATCH:-${REPO_ROOT}/patches/kernelpatch/0002-stage-panic.patch}"
-require_file "${KP_STAGE_PATCH}" "the M4 stage panic patch"
+require_file "${KP_STAGE_PATCH}" "the M4 load abort probe patch"
 log "applying ${KP_STAGE_PATCH##*/}"
 git -C "${KP_SRC}" apply "${KP_STAGE_PATCH}" \
 	|| die "cannot apply ${KP_STAGE_PATCH} to ${KP_SRC}"
-grep -q 'module_param_named(kp_abort_stage' "${KP_SRC}/lkm/kpm/module.c" \
-	|| die "the stage panic patch did not add the kp_abort_stage module parameter"
+grep -q 'module_param_named(kp_abort_stage, kp_abort_stage, int, 0644)' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage probe patch did not add the kp_abort_stage module parameter"
+grep -q 'module_param_named(kp_abort_action, kp_abort_action, int, 0644)' "${KP_SRC}/lkm/kpm/module.c" \
+	|| die "the stage probe patch did not add the kp_abort_action module parameter"
 grep -q 'KPLKM_STAGE_%d_%s' "${KP_SRC}/lkm/kpm/module.c" \
-	|| die "the stage panic patch did not add the panic() formatter"
-# One definition plus the nine call sites (stage 0..8) below.
+	|| die "the stage probe patch did not keep the panic() formatter"
+# One definition plus the nine call sites (stage 0..8).
 [ "$(grep -c 'kp_stage_mark(' "${KP_SRC}/lkm/kpm/module.c")" = "10" ] \
 	|| die "unexpected number of kp_stage_mark() sites in lkm/kpm/module.c"
-for st in 0:enter_load 1:elf_header_check 2:setup_load_info 3:move_module \
-	4:set_memory_x 5:clear_bti_gp 6:icache_flush 7:before_init 8:init_returned; do
-	grep -q "kp_stage_mark(${st%%:*}, \"${st#*:}\")" "${KP_SRC}/lkm/kpm/module.c" \
-		|| die "stage ${st%%:*} mark is missing or renamed in lkm/kpm/module.c"
-done
-log "  M4 stage probe: kp_abort_stage 0=off, 1..8=panic after that load stage"
+# The real check: table <-> call site <-> cleanup label agreement, stage order,
+# stage 7 before kp_loading_mod is published, stage 8 in the init-exit path, and
+# exactly one cleanup site (so no stage can double free or leak module_alloc).
+STAGE_CHECK="${REPO_ROOT}/scripts/66_check_kpm_stage_probe.py"
+require_file "${STAGE_CHECK}" "the KPM stage probe checker"
+if command -v gcc >/dev/null 2>&1; then
+	python3 "${STAGE_CHECK}" --cc gcc "${KP_SRC}/lkm/kpm/module.c" \
+		|| die "the KPM stage probe is inconsistent (see the checker output above)"
+else
+	python3 "${STAGE_CHECK}" "${KP_SRC}/lkm/kpm/module.c" \
+		|| die "the KPM stage probe is inconsistent (see the checker output above)"
+fi
+log "  M4 abort probe: kp_abort_stage 0=off/1..8, kp_abort_action 0=off 1=panic 2=-EINTR"
+log "  M4 abort probe: stage -> cleanup checked (out 0..2, free 3..7, exit 8)"
 
 # --------------------------------------------------- kernel module support
 # modpost needs the kernel's Module.symvers to link an external module.  It is
@@ -402,12 +424,20 @@ grep -q 'kpm-only: su hooks skipped' "${STRINGS_OUT}" \
 	|| die "${KO} is missing the KPM-only init marker (0002-kpm-only-init.patch not applied?)"
 log "  KernelPatch strings/module description present"
 log "  KPM-only init marker present (su/supercall/manager hooks compiled out)"
-# The stage probe has to be loadable on the device, i.e. its parameter has to be
-# in .modinfo (that is what `modinfo kernelpatch.ko` prints), not just in the
+# The stage probe has to be loadable on the device, i.e. its parameters have to
+# be in .modinfo (that is what `modinfo kernelpatch.ko` prints), not just in the
 # source tree.  MODULE_PARM_DESC emits the "parm=<name>:<desc>" string.
 grep -q 'parm=kp_abort_stage' "${STRINGS_OUT}" \
 	|| die "${KO} has no kp_abort_stage module parameter (0002-stage-panic.patch not applied?)"
-log "  M4 stage probe parameter present (kp_abort_stage)"
+grep -q 'parm=kp_abort_action' "${STRINGS_OUT}" \
+	|| die "${KO} has no kp_abort_action module parameter (0002-stage-panic.patch not applied?)"
+# -EINTR action: both the log line and the userspace message have to be there,
+# otherwise the abort is not distinguishable from a real load error.
+grep -q 'aborted at stage %d (simulated)' "${STRINGS_OUT}" \
+	|| die "${KO} has no 'aborted at stage N (simulated)' log line"
+grep -q 'aborted at stage %d' "${STRINGS_OUT}" \
+	|| die "${KO} has no 'aborted at stage N' load error message"
+log "  M4 abort probe parameters present (kp_abort_stage, kp_abort_action, -EINTR path)"
 
 # ------------------------------------------------------------ collect it
 if [ -z "${KP_TAG:-}" ]; then
@@ -439,7 +469,7 @@ fi
 	echo "altinstructions: none"
 	echo "symbol compat:   ${COMPAT_NOTE}"
 	echo "kpm only:        yes (supercall/su/manager/rename init skipped; KP_LKM_KPM_ONLY=1)"
-	echo "stage probe:     kp_abort_stage (module param; 0=off, 1..8=panic after that load stage)"
+	echo "abort probe:     kp_abort_stage=1..8 + kp_abort_action=0/1/2 (action 2 = return -EINTR after that stage)"
 } >"${KP_LKM_OUT}/kernelpatch.txt"
 
 log "kernelpatch.ko: ${KP_LKM_OUT}/kernelpatch.ko"
@@ -460,7 +490,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo "| sha256 | \`${SHA256}\` |"
 		echo "| symbol compat | ${COMPAT_NOTE} |"
 		echo "| KPM-only init | yes (no supercall/su/manager/rename hooks) |"
-		echo "| M4 stage probe | \`kp_abort_stage\` (0=off, 1..8=panic after that load stage) |"
+		echo "| M4 abort probe | \`kp_abort_stage\` + \`kp_abort_action\` (stage 1..8; action 0=off, 1=panic, 2=-EINTR) |"
 	} >>"${GITHUB_STEP_SUMMARY}"
 fi
 

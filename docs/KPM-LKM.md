@@ -192,7 +192,7 @@ WORK=/home/runner/gki-work bash scripts/65_build_kp_lkm.sh
 | **M1** | 构建级：CI 编出 `kernelpatch.ko` 并静态验收 | vermagic == `$KOUT/include/config/kernel.release`（含 `aarch64`）；`nm` 有 `hook_wrap`/`hook_install`/`kp_kpm_load_sc`/`kp_bypass_kcfi`/`kernelpatch_init`/`kp_resolve_symbol`/`kp_patch_text`；无 `.altinstructions`；`modinfo` 描述是 `KernelPatch LKM`；无未解析符号（modpost 通过） | 本分支 |
 | **M2** | 让 SukiSU KPM 前端真的能调 KP | `patches/vendor/0008-*` 的 `sukisu_kpm_bridge` 改走 KP 的 inline hook（而不是现在的 `find_kernel_symbol_exact("__arm64_sys_truncate")` 探测）；`hook_wrap1` 是 `kernel/include/hook.h` 里的 `static inline`，M2 的 shim 必须用真实链式 hook API | 已完成（`patches/kernelpatch-lkm/sukisu_shim.*`，已合 main `17e4dad`） |
 | **M3** | 真机加载 | 设备上 `insmod kernelpatch.ko` 成功，`dmesg` 出现 `kernelpatch-lkm: KernelPatch LKM ready`；`/proc/kallsyms` 里有 `hook_wrap`；`lsmod` 可见；卸载干净（`rmmod` 后无残留 hook） | 已完成（2026-12-09 main 内核实测，见 §11） |
-| **M4** | KPM 端到端 | SukiSU 管理器安装并加载一个 `.kpm`（如 `kpm` 的 hello 包），KPM 的 `kpatch` 回调被调用；`ioctl` 返回成功而非 `-EOPNOTSUPP` | 进行中：首次真实 `.kpm`（4008 B）装载时内核冻住约 30 s 后看门狗重启、无日志，已加 stage panic 调试补丁定位（§12） |
+| **M4** | KPM 端到端 | SukiSU 管理器安装并加载一个 `.kpm`（如 `kpm` 的 hello 包），KPM 的 `kpatch` 回调被调用；`ioctl` 返回成功而非 `-EOPNOTSUPP` | 进行中：首次真实 `.kpm`（4008 B）装载时内核冻住约 30 s 后看门狗重启、无日志；panic 也算不出证据（真机 panic 不落 oops 分区），已加 abort 探针（`kp_abort_stage` + `kp_abort_action=2` 返回 `-EINTR`）逐阶段二分，见 §12 |
 
 ## 7. 风险清单
 
@@ -387,92 +387,144 @@ shim、还原 ini hook 链，然后返回，不会去动别人的表项，所以
 在开机后 `insmod`（vermagic 不匹配会直接失败，所以必须跟内核同一次构建的 ko）。
 
 
-## 12. M4 调试：stage panic（`0002-stage-panic.patch`）
+## 12. M4 调试：KPM 装载 abort 探针（`0002-stage-panic.patch`）
 
-**为什么有这一节**：M4 第一次在真机上装一个真实 `.kpm`（`kpm_hello.kpm`，4008 B，
-ABI v2）时，`ksud kpm load` 之后内核**冻住约 30 s，看门狗重启**，什么都没有留下。
-这台 dada 是 `console=ttynull`，pstore/ramoops 为空，重启后 ring buffer 也丢了，
-所以「卡在哪一段」完全没有证据。但 cmdline 里有
-`printk.always_kmsg_dump=1` + `mtdoops`/`block2mtd`，`/dev/block/by-name/oops`
-（`sda24`）里能读到历史 oops 记录 —— 也就是说：**只要真的 panic，dump 就一定会落盘**。
-这个补丁就是把「不可见的挂起」变成「带阶段号的 panic」。
+> 文件名是历史遗留（最初只有 `panic()` 版本），现在的主用法是**提前返回**：
+> `kp_abort_action=2` 让 loader 在指定阶段之后返回 `-EINTR`，不再重启设备。
+
+**为什么不用 panic**：M4 第一次在真机上装真实 `.kpm`（`kpm_hello.kpm`，4008 B，
+ABI v2）时，`ksud kpm load` 之后内核冻住约 30 s，看门狗重启，什么都没留下。这台
+dada 是 `console=ttynull`，pstore/ramoops 为空。原本以为
+`printk.always_kmsg_dump=1` + `mtdoops`/`block2mtd` 会把 panic 落到
+`/dev/block/by-name/oops`（`sda24`），但真机实测：**用 `sysrq-trigger` 制造一次真正
+的 panic，oops 分区没有任何新记录**（只有 407–411 区段的旧记录）；`panic=-1` 时内核
+是挂住等看门狗，dump 路径不可靠。结论：**「panic 后重启」和「挂住后重启」在设备上
+不可区分**，panic 拿不到信息。所以改成**提前返回**：把「挂住」变成「看得见的错误
+返回」，设备不用重启就能一个阶段一个阶段地二分。
 
 **补丁内容**（`patches/kernelpatch/0002-stage-panic.patch`，只改
-`lkm/kpm/module.c`，+38 行，不碰 `lkm/Kbuild`，所以和
+`lkm/kpm/module.c`，+128/−5，不碰 `lkm/Kbuild`，所以和
 `patches/kernelpatch/0001-vendor-symbol-compat.patch` 不冲突、也不依赖它）：
 
-- 模块参数（默认 0 = 关闭，**生产用法就是默认值**）：
+- 两个模块参数（都是 `0644`，可直接写 sysfs，不用重装 ko）：
+
+  | 参数 | 含义 |
+  |---|---|
+  | `kp_abort_action` | `0` = 不干预（默认，行为与 M2.1 完全一致）；`1` = 到点 `panic()`（留给有可靠 dump 的内核）；`2` = 到点**直接 `return -EINTR`** |
+  | `kp_abort_stage` | `0` = 关闭；`1..8` = 在第 N 个阶段点**完成后** abort |
+
+- 统一打点函数（返回 0 = 继续；返回 `-EINTR` = 调用方走本阶段资源归属的清理标签）：
 
   ```c
-  static int kp_abort_stage;
-  module_param_named(kp_abort_stage, kp_abort_stage, int, 0644);
-  MODULE_PARM_DESC(kp_abort_stage, "panic() at KPM load stage N (...); 0 = disabled");
-  ```
-
-- 统一打点函数：`kp_abort_stage == N` 且 `N > 0` 时 `panic()`，否则只打一行
-  `pr_info`：
-
-  ```c
-  static void kp_stage_mark(int n, const char *what)
+  static int kp_stage_mark(int n, struct kp_load_info *info)
   {
-          if (n > 0 && READ_ONCE(kp_abort_stage) == n)
-                  panic("KPLKM_STAGE_%d_%s", n, what);
-          pr_info(KPLKM_TAG ": stage %d %s ok\n", n, what);
+          char message[KPM_LOAD_ERROR_MESSAGE_LEN];
+
+          if (n > 0 && READ_ONCE(kp_abort_stage) == n) {
+                  switch (READ_ONCE(kp_abort_action)) {
+                  case 1:
+                          panic("KPLKM_STAGE_%d_%s", n, kp_stage_names[n]);
+                          break;
+                  case 2:
+                          snprintf(message, sizeof(message), "aborted at stage %d", n);
+                          set_load_error(info, message);
+                          pr_emerg(KPLKM_TAG ": aborted at stage %d (simulated)\n", n);
+                          return -EINTR;
+                  default:
+                          break;
+                  }
+          }
+          pr_info(KPLKM_TAG ": stage %d %s ok\n", n, kp_stage_names[n]);
+          return 0;
   }
   ```
 
-  0 号阶段是「刚进 loader」，永远不做 panic 点，否则 `kp_abort_stage=0` 这个
-  「关闭」值就没法表示关闭了。
+  `-EINTR` 之后调用方**不自己 free**，而是跳到该阶段资源归属的标签，最终都汇到
+  `kp_load_module()` 里唯一的清理点。逐阶段的返回策略：
 
-**阶段表**（`kp_load_module()` 里的 9 个插桩点；`kp_stage_mark(` 一共 10 处 =
-1 个定义 + 9 个调用，构建脚本按这个数断言）：
+  | 阶段 | abort 目标 | 释放策略 | 为什么 |
+  |---|---|---|---|
+  | 0 进入 loader | 只打日志，永不 abort | 无分配 | `n > 0` 守卫保证 `kp_abort_stage=0` 仍是「关闭」 |
+  | 1 ELF 头校验后 | `goto out` | 无分配（`sechdrs` 指向调用方缓冲区） | 直接返回，无泄漏 |
+  | 2 section 解析后 | `goto out` | 同上 | 同上 |
+  | 3 `move_module()` 后 | `goto free` | `kvfree(mod->args)` + `kp_free_exec(mod->start)` + `kfree(mod)` | 本阶段起 `mod`/`mod->args`/`mod->start` 都已存在 |
+  | 4 `set_memory_x` 后 | `goto free` | 同上 | 可执行内存已分配，不能泄漏 |
+  | 5 `clear_bti_gp` 后 | `goto free` | 同上 | 同上 |
+  | 6 `icache_flush` 后 | `goto free` | 同上 | 同上 |
+  | 7 调 `init` 前 | `goto free` | 同上 | 标记点已挪到 `WRITE_ONCE(kp_loading_mod, mod)` **之前**，abort 时没有「正在 init」的指针要清 |
+  | 8 `init` 返回后 | 走「init 失败」路径 | 先 `kp_call_exit(mod->exit, reserved)`，再统一清理 | KPM 的 `init` 已经跑过，不能直接 free 镜像；按 init 失败处理（loader 本来就这么清理），且不会把 `set_load_error` 的 `"aborted at stage 8"` 覆盖成 `"module init failed"` |
 
-| N | 插桩位置 | panic 消息 | 卡住时的含义（最后一条 `stage N ... ok` 之后没动静，说明问题在 N→N+1 之间） |
+  `free` 标签是全函数唯一的清理点（`kfree(mod)` / `kvfree(mod->args)` /
+  `kp_free_exec(mod->start)` 各 1 处且都带 NULL 守卫），所以既不会 double free，
+  也不会漏 `module_alloc` 的内存。
+
+- **阶段表是一张 X-macro 表**，同时生成 enum（调用点不用裸数字）、日志名数组
+  `kp_stage_names[]`，以及给校验脚本读的「abort 目标」列：
+
+  ```c
+  #define KP_STAGE_TABLE(X)                                     \
+          X(KP_STAGE_ENTER, 0, "enter_load", out)               \
+          X(KP_STAGE_ELF, 1, "elf_header_check", out)           \
+          X(KP_STAGE_INFO, 2, "setup_load_info", out)           \
+          X(KP_STAGE_MOVE, 3, "move_module", free)              \
+          X(KP_STAGE_SET_X, 4, "set_memory_x", free)            \
+          X(KP_STAGE_BTI, 5, "clear_bti_gp", free)              \
+          X(KP_STAGE_ICACHE, 6, "icache_flush", free)           \
+          X(KP_STAGE_INIT, 7, "before_init", free)              \
+          X(KP_STAGE_RET, 8, "init_returned", exit)
+  ```
+
+**阶段语义与二分表**（`kp_abort_stage=N, kp_abort_action=2` 表示「第 N 个阶段点完成
+后立刻返回 `-EINTR`」。判定规则：**哪一步开始不再干净返回、而是挂住**）：
+
+| N | 插桩位置（完成后打点） | abort 后返回 | 该阶段返回时的资源状态 / 卡住的含义 |
 |---|---|---|---|
-| 0 | `kp_load_module()` 入口 | —（永不 panic） | 只用来在 dmesg 里确认 loader 真的被调到（shim/supercall 到 loader 的链路是通的） |
-| 1 | `elf_header_check()` 通过 | `KPLKM_STAGE_1_elf_header_check` | 0→1 = ELF 头校验（`kp_module_alloc`/`execmem` 缺失是干净返回 `-ENOSYS`，不会卡） |
-| 2 | `setup_load_info()` 通过 | `KPLKM_STAGE_2_setup_load_info` | 1→2 = section 头/函数表解析 |
-| 3 | `move_module()` 通过 | `KPLKM_STAGE_3_move_module` | 2→3 = 段布局、`layout_symtab`、分配并复制可执行内存 |
-| 4 | `set_memory_x()` 之后 | `KPLKM_STAGE_4_set_memory_x` | 3→4 = `simplify_symbols()`（kallsyms 解析）/ `apply_relocations()`（重定位，最可疑） |
-| 5 | `kp_clear_bti_gp()` 之后 | `KPLKM_STAGE_5_clear_bti_gp` | 4→5 = `set_memory_x()` 改写 PTE |
-| 6 | `kp_flush_kpm_icache()` 之后 | `KPLKM_STAGE_6_icache_flush` | 5→6 = BTI/GP 清零（改 PTE 后再 icache 同步） |
-| 7 | **调用 KPM `init` 之前** | `KPLKM_STAGE_7_before_init` | 6→7 = 只剩两条 `pr_emerg`/`WRITE_ONCE`，几乎不可能卡；**panic 7 的语义是「KPM 代码一行都没跑」** |
-| 8 | KPM `init` 返回之后 | `KPLKM_STAGE_8_init_returned` | **panic 8 的语义是「进了 KPM，`init` 正常返回了」**；7→8 之间冻住/重启 = 问题在 `.kpm` 自己的代码里 |
+| 0 | `kp_load_module()` 入口 | —（永不 abort） | 只确认 loader 被调到（shim/supercall → loader 链路通） |
+| 1 | `elf_header_check()` 通过 | `-EINTR`（out） | 无分配；0→1 卡住 = ELF 头校验 |
+| 2 | `setup_load_info()` 通过 | `-EINTR`（out） | 无分配；1→2 卡住 = section 表/函数表解析 |
+| 3 | `move_module()` 通过 | `-EINTR`（free） | `mod`/`mod->args`/`mod->start` 已分配；2→3 卡住 = 段布局、`layout_symtab`、分配并复制可执行内存 |
+| 4 | `set_memory_x()` 之后 | `-EINTR`（free） | 可执行内存已存在；3→4 卡住 = `simplify_symbols()`（kallsyms 解析）/ `apply_relocations()`（重定位，最可疑） |
+| 5 | `kp_clear_bti_gp()` 之后 | `-EINTR`（free） | 4→5 卡住 = `set_memory_x()` 改写 PTE |
+| 6 | `kp_flush_kpm_icache()` 之后 | `-EINTR`（free） | 5→6 卡住 = BTI/GP 清零 + icache 同步 |
+| 7 | **调用 KPM `init` 之前** | `-EINTR`（free） | 6→7 只剩两条 `pr_emerg`/`WRITE_ONCE`；**stage 7 返回 = KPM 代码一行都没跑** |
+| 8 | KPM `init` **成功**返回后 | `-EINTR` + 走 init 失败路径（先 `exit` 再 free） | **stage 8 返回 = 进了 KPM、`init` 正常返回**；7→8 之间挂住/重启 = 问题在 `.kpm` 自己的代码里 |
 
-**用法（设备侧）**：
+`kp_stage_mark(` 一共 10 处 = 1 个定义 + 9 个调用，构建脚本按这个数断言。
+
+**用法（设备侧，不重启设备）**：
 
 ```sh
-# 1) 装调试版 ko，指定要在哪个阶段 panic（例：7 = 还没进 KPM 代码）
-insmod /data/local/tmp/kernelpatch.ko kp_abort_stage=7
+# 0) 装调试版 ko（默认参数 = 探针关闭）
+insmod /data/local/tmp/kernelpatch.ko
 
-# 2) 触发一次同一份 .kpm 的装载：会 panic，设备随即重启
+# 1) 设定：到 stage 8 就返回 -EINTR（不 panic、不重启）
+echo 8 > /sys/module/kernelpatch/parameters/kp_abort_stage
+echo 2 > /sys/module/kernelpatch/parameters/kp_abort_action
+
+# 2) 触发同一份 .kpm 的装载
 ksud kpm load /data/local/tmp/kpm_hello.kpm
+#    -> 返回失败，错误信息 "aborted at stage 8"
+
+# 3) 看两边证据
+dmesg | grep -E "kernelpatch-lkm: (stage|aborted)"
+#    kernelpatch-lkm: stage 7 before_init ok
+#    kernelpatch-lkm: aborted at stage 8 (simulated)
 ```
 
-重启后把 oops 分区读出来找阶段号：
+`ksud` 拿到的错误信息来自 KP 的 `reserved`（`struct kpm_load_result`）回传，同时
+`set_load_error()` 里写的也是同一条字符串，所以用户态和 dmesg 能对上。
 
-```sh
-su -c 'dd if=/dev/block/by-name/oops bs=1M 2>/dev/null | strings | grep -n "KPLKM_STAGE_"'
-```
+**二分流程**（每步只要两条 `echo`，不重装 ko、不重启）：
 
-会看到类似 `Kernel panic - not syncing: KPLKM_STAGE_7_before_init`（block2mtd 的
-oops 区里也可能混着历史记录，只认 `KPLKM_STAGE_` 前缀；`_7_before_init` 这种后缀
-就是阶段名）。改 `kp_abort_stage=N` 重装一次 ko 再试，就是一次「设备重启换一个
-二分点」的阶段二分。
+| 目的 | 设置 | 期望结果 | 读法 |
+|---|---|---|---|
+| 确认探针生效 | `stage=8 action=2` | `-EINTR` + `aborted at stage 8 (simulated)` | 能看到这条 = loader 走到了 8 并干净返回 |
+| 找「开始不干净」的点 | 从 8 往下依次 `stage=7,6,5,...`，`action=2` | 第一次**不再**返回 `aborted at stage N`、而是挂住/重启的点 = 问题阶段 | 最后一条 `stage M ... ok` 说明卡在 M→M+1 |
+| 复现原始故障 | `stage=0 action=0` | 与 M2.1 一致（挂住） | 对照用 |
+| 备用：有可靠 dump 的内核 | `stage=N action=1` | `panic("KPLKM_STAGE_N_<name>")` | 本机不可用（见上） |
 
-**小技巧**：`kp_abort_stage` 的权限是 `0644`，装载后也可以直接写
-`/sys/module/kernelpatch/parameters/kp_abort_stage`，所以二分阶段时**不必每次重装
-ko**：
-
-```sh
-echo 7 > /sys/module/kernelpatch/parameters/kp_abort_stage   # 下次 load 在 stage 7 panic
-cat /sys/module/kernelpatch/parameters/kp_abort_stage        # 确认当前值
-```
-
-值是在 `kp_load_module()` 执行时读的，改完再 `ksud kpm load` 就生效。
-
-**不 panic 的读法**（`kp_abort_stage` 默认 0，行为和 M2.1 完全一致，只多 9 行
-`pr_info`）：正常装载时 `dmesg` 里是一串连续的
+**不 abort 的读法**（默认 `action=0`，行为和 M2.1 完全一致，只多 9 行 `pr_info`）：
+正常装载时 `dmesg` 里是一串连续的
 
 ```text
 kernelpatch-lkm: stage 0 enter_load ok
@@ -487,24 +539,28 @@ kernelpatch-lkm: stage 8 init_returned ok
 ```
 
 最后一条 `stage N ... ok` 就是已完成到的点。但注意：**整机冻住时 ring buffer 不会
-被写出去**，所以「挂起」场景只能靠上面 panic 版拿证据；`stage ... ok` 这串用于
-确认「根本没走到 loader」或者「装载其实是成功的、卡在别处」。
+被写出去**，所以「挂起」场景要靠上面 `action=2` 的返回拿到证据；`stage ... ok` 这串
+用于确认「根本没走到 loader」或「装载其实是成功的、卡在别处」。
 
 **构建侧断言**（`scripts/65_build_kp_lkm.sh`，应用补丁后立刻检查、失败即 `die`）：
 
-- `module_param_named(kp_abort_stage` 与 `KPLKM_STAGE_%d_%s` 都在
-  `lkm/kpm/module.c`；
-- `kp_stage_mark(` 恰好 10 处，且 9 个 `kp_stage_mark(N, "name")` 逐个匹配（防止
-  阶段表被改名/漏插）；
-- 编出来的 `kernelpatch.ko` 的字符串表里必须有 `parm=kp_abort_stage`（即
-  `.modinfo` 里有这个参数，`modinfo kernelpatch.ko | grep kp_abort_stage` 能直接
-  看到）；
-- `kernelpatch.txt` 记一行 `stage probe: ...`，Step Summary 多一行
-  `| M4 stage probe | ... |`；
+- 两个 `module_param_named(..., int, 0644)`（`kp_abort_stage`、`kp_abort_action`）和
+  `KPLKM_STAGE_%d_%s` 都在 `lkm/kpm/module.c`；
+- `kp_stage_mark(` 恰好 10 处；
+- `scripts/66_check_kpm_stage_probe.py` 做真正的结构校验：阶段表与调用点/清理标签
+  一一对应、阶段顺序单调、stage 7 在 `WRITE_ONCE(kp_loading_mod, mod)` 之前、
+  stage 8 在 `kp_call_init()` 之后并经 `kp_call_exit()` 收尾、全函数只有一处
+  `kfree(mod)`/`kvfree(mod->args)`/`kp_free_exec(mod->start)`；带 `--cc` 时还会用
+  本机 gcc/clang 把 X-macro 表编译一遍，断言 9 个阶段的名字和编号；
+- 编出来的 `kernelpatch.ko` 字符串表里必须有 `parm=kp_abort_stage` 和
+  `parm=kp_abort_action`（即 `modinfo kernelpatch.ko` 的两行 `parm:`），以及
+  `aborted at stage %d (simulated)` 与 `aborted at stage %d` 两条字符串；
+- `kernelpatch.txt` 记一行 `abort probe: ...`，Step Summary 多一行
+  `| M4 abort probe | ... |`；
 - 可用 `KP_STAGE_PATCH=<path>` 换补丁文件（默认
   `patches/kernelpatch/0002-stage-panic.patch`）。
 
-**风险**：`kp_abort_stage=N>0` 是**故意 panic**，会重启设备（只用于调试）；
-默认 0 时唯一的副作用是 9 行 `pr_info`。`panic()` 在上游是 `EXPORT_SYMBOL`
-（`kernel/panic.c`，6.6 里第 456 行），所以模块可以调，modpost 不会报
-`undefined!`。
+**风险**：默认 `action=0` 时唯一副作用是 9 行 `pr_info`；`action=1` 会故意 panic
+重启设备（只用于调试）；`action=2` 只让这一次 load 失败（返回 `-EINTR`，镜像按上表
+释放或按 init 失败清理），不会留下无法卸载的钩子。`panic()` 在上游是
+`EXPORT_SYMBOL`（`kernel/panic.c`，6.6 里第 456 行），modpost 不会报 `undefined!`。
