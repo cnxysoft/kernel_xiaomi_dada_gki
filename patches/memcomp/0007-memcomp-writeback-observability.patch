@@ -1,0 +1,242 @@
+Report payload age histograms and reserve writeback counters.
+
+CONFIG_WORKINGSET is not part of this port, so a refault distance measured in
+LRU generations cannot be reported.  Stamp every cluster with its creation
+time and expose payload read and release age histograms in user_events, so
+the reuse distance of compressed payloads becomes observable.  Also add the
+writeback counters and their sysfs file now, all zero until S1 enables them.
+
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -429,6 +429,31 @@
+ static atomic64_t memcomp_user_refault_pages = ATOMIC64_INIT(0);
+ /* Compressed bytes represented by live memcomp entries. */
+ static atomic64_t memcomp_compressed_bytes = ATOMIC64_INIT(0);
++
++/*
++ * Payload age histograms.  A payload is stamped with the creation time of the
++ * cluster that holds it, so its age is the time since that stamp.  This is a
++ * cluster-granular approximation of the time the payload spent in the pool,
++ * an observability aid only: no reclaim or store decision reads it.  Bucket i
++ * covers [2^i s, 2^(i+1) s) and the last bucket holds everything older.
++ */
++#define MEMCOMP_AGE_BUCKETS 8
++
++/* Compressed payloads decompressed back into a page, by payload age. */
++static atomic64_t memcomp_user_payload_reads = ATOMIC64_INIT(0);
++static atomic64_t memcomp_user_payload_reads_age[MEMCOMP_AGE_BUCKETS];
++/* Compressed payloads dropped from the pool for good, by payload age. */
++static atomic64_t memcomp_user_payload_releases = ATOMIC64_INIT(0);
++static atomic64_t memcomp_user_payload_releases_age[MEMCOMP_AGE_BUCKETS];
++
++/*
++ * Writeback accounting.  This port has no writeback path yet, so all three
++ * counters stay at zero; S1 fills them in.  They are reported anyway so that
++ * a reading of zero means "nothing was migrated", not "nothing is counted".
++ */
++static atomic64_t memcomp_writeback_migrated_payload_bytes = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_block_written_bytes = ATOMIC64_INIT(0);
++static atomic64_t memcomp_writeback_pool_bytes_freed = ATOMIC64_INIT(0);
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ /* Keep debug-only selection diagnostics off a globally contended cacheline. */
+ enum memcomp_placement_stat {
+@@ -795,6 +820,37 @@
+ #else /* !CONFIG_SWAP */
+ 
+ #endif /* CONFIG_SWAP */
++
++/*
++ * Age accounting helpers.  Both run in atomic context (a final slot put may
++ * happen under the PTL), so they only touch jiffies and per-counter atomics.
++ */
++static inline unsigned int memcomp_age_bucket(unsigned long epoch)
++{
++	unsigned long age = jiffies - epoch;
++	unsigned int bucket;
++
++	for (bucket = 0; bucket + 1 < MEMCOMP_AGE_BUCKETS; bucket++)
++		if (age < msecs_to_jiffies(MEMCOMP_AGE_UNIT_MS << bucket))
++			break;
++	return bucket;
++}
++
++/* The caller holds T and is about to decompress the payload. */
++static inline void memcomp_user_payload_read(struct memcomp_ref *ref)
++{
++	atomic64_inc(&memcomp_user_payload_reads);
++	atomic64_inc(&memcomp_user_payload_reads_age[
++		memcomp_age_bucket(mc16_cluster_epoch(ref->cluster))]);
++}
++
++/* The caller owns the last reference and releases the payload below it. */
++static inline void memcomp_user_payload_release(struct memcomp_ref *ref)
++{
++	atomic64_inc(&memcomp_user_payload_releases);
++	atomic64_inc(&memcomp_user_payload_releases_age[
++		memcomp_age_bucket(mc16_cluster_epoch(ref->cluster))]);
++}
+ 
+ #include "memcomp/access.h"
+ #include "memcomp/fifo.h"
+@@ -4001,21 +4057,69 @@
+ }
+ #endif
+ 
++static ssize_t memcomp_age_histogram_show(char *buf, int len,
++					  const char *name,
++					  atomic64_t *histogram)
++{
++	unsigned int i;
++
++	len += sysfs_emit_at(buf, len, "%s", name);
++	for (i = 0; i < MEMCOMP_AGE_BUCKETS; i++)
++		len += sysfs_emit_at(buf, len, " %llu",
++				     (u64)atomic64_read(&histogram[i]));
++	len += sysfs_emit_at(buf, len, "\n");
++	return len;
++}
++
+ static ssize_t user_events_show(struct kobject *kobj,
+ 				struct kobj_attribute *attr, char *buf)
+ {
++	ssize_t len;
++
++	len = sysfs_emit(buf,
++			 "evictions %llu\n"
++			 "evicted_pages %llu\n"
++			 "refaults %llu\n"
++			 "refault_pages %llu\n"
++			 "payload_reads %llu\n",
++			 (u64)atomic64_read(&memcomp_user_evictions),
++			 (u64)atomic64_read(&memcomp_user_evictions_pages),
++			 (u64)atomic64_read(&memcomp_user_refaults),
++			 (u64)atomic64_read(&memcomp_user_refault_pages),
++			 (u64)atomic64_read(&memcomp_user_payload_reads));
++	len = memcomp_age_histogram_show(buf, len, "payload_reads_age",
++					 memcomp_user_payload_reads_age);
++	len += sysfs_emit_at(buf, len, "payload_releases %llu\n",
++			     (u64)atomic64_read(&memcomp_user_payload_releases));
++	len = memcomp_age_histogram_show(buf, len, "payload_releases_age",
++					 memcomp_user_payload_releases_age);
++	return len;
++}
++
++static struct kobj_attribute user_events_attr = __ATTR_RO(user_events);
++
++/*
++ * The writeback backend is not part of this port yet.  Keep the interface -
++ * and its three counters - in place so that a reader can already tell an
++ * untouched tree (zeros, state unavailable) from an enabled one.
++ */
++static ssize_t writeback_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
+ 	return sysfs_emit(buf,
+-			  "evictions %llu\n"
+-			  "evicted_pages %llu\n"
+-			  "refaults %llu\n"
+-			  "refault_pages %llu\n",
+-			  (u64)atomic64_read(&memcomp_user_evictions),
+-			  (u64)atomic64_read(&memcomp_user_evictions_pages),
+-			  (u64)atomic64_read(&memcomp_user_refaults),
+-			  (u64)atomic64_read(&memcomp_user_refault_pages));
+-}
+-
+-static struct kobj_attribute user_events_attr = __ATTR_RO(user_events);
++			  "state unavailable\n"
++			  "migrated_payload_bytes %llu\n"
++			  "block_written_bytes %llu\n"
++			  "pool_bytes_freed %llu\n",
++			  (u64)atomic64_read(
++				  &memcomp_writeback_migrated_payload_bytes),
++			  (u64)atomic64_read(
++				  &memcomp_writeback_block_written_bytes),
++			  (u64)atomic64_read(
++				  &memcomp_writeback_pool_bytes_freed));
++}
++
++static struct kobj_attribute writeback_attr = __ATTR_RO(writeback);
+ static struct kobj_attribute stat_attr = __ATTR_RO(stat);
+ static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+@@ -4034,6 +4138,7 @@
+ 	&stat_attr.attr,
+ 	&compressor_attr.attr,
+ 	&user_events_attr.attr,
++	&writeback_attr.attr,
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ 	&placement_events_attr.attr,
+ 	&events_attr.attr,
+--- a/mm/memcomp/storage.h
++++ b/mm/memcomp/storage.h
+@@ -23,6 +23,7 @@
+ #include <linux/err.h>
+ #include <linux/atomic.h>
+ #include <linux/hashtable.h>
++#include <linux/jiffies.h>
+ #include <linux/log2.h>
+ #include <linux/memcontrol.h>
+ #include <linux/mm.h>
+@@ -65,6 +66,31 @@
+ 	u8 segment_live[MC16_SEGMENTS];
+ 	u8 reserved[8];
+ };
++
++static_assert(sizeof(unsigned long) ==
++	      sizeof(((struct mc16_cluster *)0)->reserved));
++
++/*
++ * Creation stamp of a cluster, kept in the otherwise unused reserved tail.
++ * CONFIG_WORKINGSET is not part of this port, so a refault distance measured
++ * in LRU generations cannot be reported; the payload age histograms measure
++ * the time a payload spent in the pool from this trick - a cluster-granular
++ * epoch instead.  Only the observability code reads it, never a decision.
++ */
++static inline void mc16_cluster_epoch_set(struct mc16_cluster *cluster,
++					  unsigned long epoch)
++{
++	memcpy(cluster->reserved, &epoch, sizeof(epoch));
++}
++
++static inline unsigned long
++mc16_cluster_epoch(const struct mc16_cluster *cluster)
++{
++	unsigned long epoch;
++
++	memcpy(&epoch, cluster->reserved, sizeof(epoch));
++	return epoch;
++}
+ 
+ enum mc16_key_kind {
+ 	MC16_KEY_ANON,
+@@ -864,6 +890,7 @@
+ 		replaced = cluster && !cluster->live_slots ? cluster : NULL;
+ 		cluster = spare_cluster;
+ 		cluster->id = private_id;
++		mc16_cluster_epoch_set(cluster, jiffies);
+ 		cluster->key = key;
+ 		old = __xa_store(&mc16_clusters, private_id, cluster,
+ 				 GFP_NOWAIT | __GFP_NOWARN);
+--- a/mm/memcomp/load.h
++++ b/mm/memcomp/load.h
+@@ -52,6 +52,8 @@
+ 	}
+ 	ret = memcomp_decompress_payload(src, bytes, dst);
+ 	zs_unmap_object(memcomp_pools[0], word);
++	if (!ret)
++		memcomp_user_payload_read(ref);
+ out:
+ 	mutex_unlock(memcomp_lock_of(ref->token));
+ 	return ret;
+--- a/mm/memcomp/access.h
++++ b/mm/memcomp/access.h
+@@ -105,6 +105,9 @@
+ 		if (WARN_ON_ONCE(!mc16_length_decode(*view.length, &charge)))
+ 			return;
+ 	}
++	if (state == MC16_STORED || state == MC16_WRITEBACK ||
++	    state == MC16_SWAPPED)
++		memcomp_user_payload_release(ref);
+ 	if (state == MC16_STORED || state == MC16_WRITEBACK) {
+ 		memcomp_zs_free(0, *view.word);
+ 	} else if (state == MC16_SWAPPED) {
