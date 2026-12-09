@@ -463,3 +463,31 @@ description=P2/P3/P4: UXN redirect + maps hide + VMA-less ghost + fs-hide (statf
 - 装载是否成功、失败在哪个阶段，只能以设备 dmesg 为准。
 
 已知的加载器前置检查（`lkm/kpm/module.c`）：缺 `.kpm.init` 或 `.kpm.exit` 直接 `-ENOEXEC`；缺 `.kpm.info` 或 name/version 也拒绝；同名模块 `-EEXIST`。所以社区样本在「进 init 之前」就会因为符号缺失失败，不会走到执行阶段——这一点和我们的探针模块（无 UND 符号）不同，正好用来区分「加载器挂死」与「模块自身 init 挂死」。
+
+### 12.4 我们的 LKM 导出哪些符号
+
+装载外部模块前先看符号面。pin 的 `lkm/kpm/symbols.c` 里 `kp_kpm_symbols[]` 共 62 项，KPM 的 UND 符号先查这张表、再回落到内核 `kallsyms_lookup_name`；两边都没有就报 `unknown symbol: <name>` 并返回 `-ENOENT`，失败点在 `simplify_symbols`（`module.c:473`），此时 `init` 还没被调用。表内容按用途：
+
+| 类别 | 符号 |
+|---|---|
+| 用户拷贝 | `compat_copy_to_user`、`compat_strncpy_from_user` |
+| 进程/内核常量 | `current_uid`、`kver`、`kpver`、`thread_size`、`thread_info_in_task`、`sp_el0_is_current`、`sp_el0_is_thread_info`、`task_in_thread_info_offset`、`task_struct_offset`、`stack_in_task_offset`、`stack_end_offset`、`mm_struct_offset`、`has_config_compat`、`has_syscall_wrapper` |
+| 打印/符号 | `printk`、`kallsyms_lookup_name`、`kallsyms_on_each_symbol`、`pgtable_entry` |
+| `kf_*` 字符串/内存 | `sprintf`、`snprintf`、`vsnprintf`、`strcpy`、`strncpy`、`strncat`、`strcat`、`strcmp`、`strncmp`、`strlen`、`strnlen`、`strchr`、`strrchr`、`strstr`、`memset`、`memcpy`、`memmove`、`memcmp`、`memchr`、`kstrdup`、`kmemdup`、`kasprintf`（全部以 `kf_` 前缀导出） |
+| hook | `hook_wrap`、`hook_unwrap_remove`、`hook_chain_add`/`hook_chain_remove`、`hook_prepare`、`hook_install`/`hook_uninstall`、`hook`、`unhook`、`hotpatch_nosync` |
+| syscall 助手 | `hook_syscalln`/`unhook_syscalln`/`hook_compat_syscalln`/`unhook_compat_syscalln`、`syscalln_addr`、`syscalln_name_addr`、`_task_pt_reg` |
+| su 策略 | `is_su_allow_uid`、`get_ap_mod_exclude`、`set_ap_mod_exclude` |
+
+对照 §12.2 的 UND 列表：
+
+- `pftm10-kprobe.kpm` 需要的 `printk`/`kpver`/`kallsyms_lookup_name`/`current_uid`/`compat_copy_to_user`/`kf_snprintf`/`kf_strcmp`/`kf_strlen`/`kf_strncmp` **全部在表内**，预期能过重定位、真正跑进 `init`，是「外部模块能装载」的正样本；
+- `shpte.kpm` 另外需要 `fp_wrap_syscalln`/`fp_unwrap_syscalln`（KP 的 fphook 路径，LKM 没有编进去），这张表里没有 → 预期 `unknown symbol: fp_wrap_syscalln` + `-ENOENT`，在 `init` 之前干净失败，是「缺符号不挂死」的对照；
+- 两者的 `.kpm.info`/`.kpm.init`/`.kpm.exit`/`.kpm.ctl0` 段都齐全，不会撞上 §12.3 的前置检查。
+
+设备侧定位挂死用这两行打点（`pr_emerg`，`KPLKM_TAG` = `kernelpatch-lkm`）：进入 `init` 前打印
+
+```text
+kernelpatch-lkm: KPM [<name>] entering init=<fn> image=<base> size=<n>
+```
+
+`init` 返回后打印 `KPM [<name>] init returned <rc>`；在这之前还有 `layout done`、`moved to`、`symbols resolved`、`relocations applied`、`icache flushed` 五条 `logkfe`。挂死落在哪一条之后，就对应到加载器的哪一段。
