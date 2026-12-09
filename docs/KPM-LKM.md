@@ -325,6 +325,21 @@ SukiSU 的：`kp_sucompat_hook_init()` 接管 `__NR_execve`（`su` 被重定向�
 - `kernelpatch.txt` 记一行 `kpm only: yes (…)`，Step Summary 多一行
   `| KPM-only init | yes (no supercall/su/manager/rename hooks) |`。
 
+**离线验证（不需要设备）**：`kernelpatch.ko` 是 ET_REL，跨目标文件的调用仍以
+`R_AARCH64_CALL26` 重定位留在 `.rela.init.text` / `.rela.exit.text` 里，所以直接读
+重定位表就能列出 `kernelpatch_init()` / `cleanup_module()` 的**真实调用点**：
+
+| .ko | 接管阶段的调用点 | |
+|---|---|---|
+| M2 `d1d4ce44`（1571864 B） | **8 个**：init 里 `kp_su_load_config`、`kp_supercall_install`、`kp_sucompat_hook_init`、`kp_manager_init`、`hook_rename_lsm`；exit 里 `kp_sucompat_hook_exit`、`hook_rename_lsm_exit`、`kp_supercall_uninstall` | 就是掉 root 的那一版 |
+| KPM-only `9ad6b7cf`（1571240 B） | **0 个**；只剩 `kp_hook_runtime_init`、`kp_bypass_kcfi`、`kp_kpm_init`、`sukisu_shim_init` / `sukisu_shim_exit` | 本次 |
+
+注意：新的 `.ko` 的 `.rodata` 里仍能找到 `trusted manager not found yet`、
+`sucompat: execve hook installed`、`security_inode_rename` 这些字符串——它们是
+**链接进来但不可达**的死代码（对象还在，调用点没了），不要用 `strings` 判断是否
+接管；以重定位表、或真机 dmesg 里**没有**那几行 log（而只有
+`kpm-only: su hooks skipped`）为准。
+
 **为什么这样就不会再接管 su**：`insmod` 后 `kernelpatch_init()` 里所有修改执行流
 的分支都被编译掉了，模块只往内核里加 **inline hook 表项**（`hook_install`
 换目标函数头，不改 `sys_call_table`）和 KPM 符号表；唯一的全局副作用是
