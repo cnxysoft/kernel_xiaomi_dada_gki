@@ -63,14 +63,6 @@ Move memcomp entries in UFFDIO_MOVE and procfs.
  
  	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
  				src_addr, src_addr + len);
-@@ -1317,6 +1350,7 @@
- 		 */
- 		if (!src_folio) {
- 			struct folio *folio;
-+			struct page *page;
- 			bool locked;
- 
- 			/*
 @@ -1396,6 +1430,65 @@
  		struct folio *folio = NULL;
  
