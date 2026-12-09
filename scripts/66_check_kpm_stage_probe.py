@@ -21,6 +21,9 @@ relies on:
     kp_call_init() returned;
   * the loader keeps exactly one cleanup site, so no stage can double free or
     leak module_alloc memory;
+  * the statement that follows a stage guard is indented one level, so clang's
+    -Wmisleading-indentation (which the kernel builds with -Werror) cannot
+    fire on code that only *looks* like it belongs to the guard;
   * with --cc, the X-macro table really expands to those nine stages (the table
     is compiled by the host compiler and the names/numbers are asserted).
 
@@ -193,6 +196,43 @@ def check_cleanup(body):
           "mod->start is freed without its NULL guard")
 
 
+def check_indentation(body):
+    """A stage guard is an unbraced `if`, so the statement after its `goto`
+    must not sit at the body indentation: clang warns about that
+    (-Wmisleading-indentation) and the LKM is built with -Werror.  The kernel
+    patch fixed exactly this once: an upstream statement indented two tabs deep
+    followed the new guard and the build failed."""
+    lines = body.split("\n")
+    guard = re.compile(r'^\tif \(\(rc = kp_stage_mark\(KP_STAGE_\w+, info\)\)\)$')
+    body_line = re.compile(r'^\t\tgoto (?:free|out);$')
+    for index, line in enumerate(lines):
+        if not guard.match(line):
+            continue
+        if index + 1 >= len(lines) or not body_line.match(lines[index + 1]):
+            continue
+        follow = index + 2
+        while follow < len(lines):
+            stripped = lines[follow].strip()
+            # Blank lines, whole-line comments and their continuations do not
+            # take part in the misleading-indentation decision.
+            if (stripped == "" or stripped.startswith("/*")
+                    or stripped.startswith("*") or stripped.startswith("*/")):
+                follow += 1
+                continue
+            break
+        if follow >= len(lines):
+            continue
+        stripped = lines[follow].strip()
+        if stripped.startswith("}") or stripped.endswith(":"):
+            continue
+        indent = len(lines[follow]) - len(lines[follow].lstrip("\t"))
+        check(indent == 1,
+              "the statement after the stage guard at %r is indented %d tab(s); "
+              "clang -Wmisleading-indentation rejects that (the guard's body is "
+              "indented two tabs) - found %r"
+              % (lines[index].strip(), indent, stripped))
+
+
 def extract_table(src):
     start = src.find("#define KP_STAGE_TABLE(X)")
     if start < 0:
@@ -285,6 +325,7 @@ def main():
     marks = check_call_sites(body, base) if body else []
     if body:
         check_cleanup(body)
+        check_indentation(body)
     if args.cc:
         check_cc(src, args.cc)
 

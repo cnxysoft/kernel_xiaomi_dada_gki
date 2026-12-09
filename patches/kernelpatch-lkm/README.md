@@ -50,7 +50,7 @@ APatch 45 号 handler、KSU 自己的 syscall hook 都不冲突。
 | `sukisu_shim.h` | 103 | 协议常量 / op 枚举 / init-exit 原型。落位 `lkm/kpm/sukisu_shim.h` |
 | `sukisu_shim.patch` | 765 | 对 `lkm/Kbuild`、`lkm/core/init.c`、`lkm/kpm/module.c` 的最小 diff + 两个新文件 |
 | `0002-kpm-only-init.patch` | 86 | 对 `lkm/core/init.c` 的 diff：`KP_LKM_KPM_ONLY` 默认 1 时跳过 supercall / su / manager / rename 初始化（§11） |
-| `../kernelpatch/0002-stage-panic.patch` | 198 | 对 `lkm/kpm/module.c` 的 diff：M4 调试用的阶段探针（`kp_abort_stage` + `kp_abort_action`：0=不干预 / 1=panic() / 2=返回 `-EINTR`），阶段表是 X-macro，清理标签由 `scripts/66_check_kpm_stage_probe.py` 校验（`docs/KPM-LKM.md` §12） |
+| `../kernelpatch/0002-stage-panic.patch` | 201 | 对 `lkm/kpm/module.c` 的 diff：M4 调试用的阶段探针（`kp_abort_stage` + `kp_abort_action`：0=不干预 / 1=panic() / 2=返回 `-EINTR`），阶段表是 X-macro，清理标签由 `scripts/66_check_kpm_stage_probe.py` 校验（`docs/KPM-LKM.md` §12） |
 | `README.md` | 本文件 | 应用方式、ABI、差异说明 |
 | `selftest_shim.md` | — | 上机 / CI 验收步骤 |
 | `selftest_shim.sh` | — | 上述步骤里可自动化的部分（`bash -n` 通过） |

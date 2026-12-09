@@ -551,7 +551,9 @@ kernelpatch-lkm: stage 8 init_returned ok
   一一对应、阶段顺序单调、stage 7 在 `WRITE_ONCE(kp_loading_mod, mod)` 之前、
   stage 8 在 `kp_call_init()` 之后并经 `kp_call_exit()` 收尾、全函数只有一处
   `kfree(mod)`/`kvfree(mod->args)`/`kp_free_exec(mod->start)`；带 `--cc` 时还会用
-  本机 gcc/clang 把 X-macro 表编译一遍，断言 9 个阶段的名字和编号；
+  本机 gcc/clang 把 X-macro 表编译一遍，断言 9 个阶段的名字和编号；另外还查
+  「stage guard 之后的第一条语句只能缩进一层」——clang 在 `-Werror` 下会以
+  `-Wmisleading-indentation` 拒绝看起来像 guard body 的缩进（见下面的踩坑记录）；
 - 编出来的 `kernelpatch.ko` 字符串表里必须有 `parm=kp_abort_stage` 和
   `parm=kp_abort_action`（即 `modinfo kernelpatch.ko` 的两行 `parm:`），以及
   `aborted at stage %d (simulated)` 与 `aborted at stage %d` 两条字符串；
@@ -559,6 +561,20 @@ kernelpatch-lkm: stage 8 init_returned ok
   `| M4 abort probe | ... |`；
 - 可用 `KP_STAGE_PATCH=<path>` 换补丁文件（默认
   `patches/kernelpatch/0002-stage-panic.patch`）。
+
+**踩坑记录**：run 48296181315（`2870960`）在 `make` 阶段失败：
+
+```text
+/home/runner/gki-work/kernelpatch/src/lkm/kpm/module.c:994:3: error: misleading
+indentation; statement is not part of the previous 'if'
+[-Werror,-Wmisleading-indentation]
+```
+
+上游那行 `kp_clear_bti_gp((unsigned long)mod->start, mod->size);`（连同它上面的注释）
+本来就是两个 tab 缩进；新加的 `if ((rc = kp_stage_mark(KP_STAGE_SET_X, info)))` 一插
+到它前面，这行看上去就成了 stage guard 的 body。补丁里已把该语句和注释改回一个 tab
+（顺带修正了上游的缩进瑕疵），并把这条规则加进 `scripts/66_check_kpm_stage_probe.py`，
+本地就能复现这条 clang 报错、不用等 13 分钟 CI。
 
 **风险**：默认 `action=0` 时唯一副作用是 9 行 `pr_info`；`action=1` 会故意 panic
 重启设备（只用于调试）；`action=2` 只让这一次 load 失败（返回 `-EINTR`，镜像按上表

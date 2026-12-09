@@ -1,5 +1,5 @@
 diff --git a/lkm/kpm/module.c b/lkm/kpm/module.c
-index ef81783..9d778a0 100644
+index ef81783..735dfc9 100644
 --- a/lkm/kpm/module.c
 +++ b/lkm/kpm/module.c
 @@ -804,6 +804,97 @@ int kp_kpm_safe_kallsyms_on_each_symbol(kp_kallsyms_cb_t fn, void *data)
@@ -140,9 +140,12 @@ index ef81783..9d778a0 100644
 +		goto free;
  
  	/* Disable BTI on the KPM pages: the module is bare-metal compiled
- 		 * without bti c landing pads, and every BLR from KPM code to the
- 		 * LKM / kernel faults on GKI BTI-enabled kernels. */
- 		kp_clear_bti_gp((unsigned long)mod->start, mod->size);
+-		 * without bti c landing pads, and every BLR from KPM code to the
+-		 * LKM / kernel faults on GKI BTI-enabled kernels. */
+-		kp_clear_bti_gp((unsigned long)mod->start, mod->size);
++	 * without bti c landing pads, and every BLR from KPM code to the
++	 * LKM / kernel faults on GKI BTI-enabled kernels. */
++	kp_clear_bti_gp((unsigned long)mod->start, mod->size);
 +	if ((rc = kp_stage_mark(KP_STAGE_BTI, info)))
 +		goto free;
  	kp_flush_kpm_icache(mod->start, mod->size);
