@@ -21,7 +21,9 @@
 MODDIR=/data/adb/modules/mem_control
 [ -d "$MODDIR" ] || MODDIR=$(cd "${0%/*}/.." 2>/dev/null && pwd)
 
-STATE_DIR=/data/adb/mem_control
+# The state directory can be overridden only so the offline self test can run
+# against a temporary directory; on the device the default is always used.
+STATE_DIR=${MEMCTL_STATE_DIR:-/data/adb/mem_control}
 CFG="$STATE_DIR/config.env"
 LOG="$STATE_DIR/mem_control.log"
 
@@ -62,8 +64,11 @@ SWAPPINESS_ENABLED=1
 SWAPPINESS=150
 SWAPPINESS_LOCK=0
 # Selected zram compressor.  Empty means "leave the kernel default alone".
-# It is only written in the boot path while the device is still empty: that
-# path never resets zram, because a reset drops the whole swap content.
+# The boot path only writes it while the device is still empty.  The single
+# exception is post-fs-data (early-boot): it may rebuild zram once, inside its
+# first 240 seconds, when the saved setup does not match the device yet - the
+# secondary compressor can only be registered on an empty device, and that is
+# the only window in which the device is certainly still empty.
 ZRAM_ALGO_SEL=""
 # Selected zstd compression level.  Empty means "leave the kernel default alone".
 ZSTD_LEVEL=""
@@ -141,45 +146,206 @@ load_cfg() {
 	# A config written by an older release has no line for a new key, and
 	# an empty value must never replace the built-in default: an empty
 	# number makes the status JSON invalid, and the next save would freeze
-	# it.  Only a present, non-empty value wins.
-	_t=$(cfg_get ENABLED); [ -n "$_t" ] && ENABLED=$_t
-	_t=$(cfg_get WSF); [ -n "$_t" ] && WSF=$_t
-	_t=$(cfg_get SWAPPINESS_ENABLED); [ -n "$_t" ] && SWAPPINESS_ENABLED=$_t
-	_t=$(cfg_get SWAPPINESS); [ -n "$_t" ] && SWAPPINESS=$_t
-	_t=$(cfg_get SWAPPINESS_LOCK); [ -n "$_t" ] && SWAPPINESS_LOCK=$_t
-	_t=$(cfg_get ZRAM_ALGO); [ -n "$_t" ] && ZRAM_ALGO_SEL=$_t
-	_t=$(cfg_get ZSTD_LEVEL); [ -n "$_t" ] && ZSTD_LEVEL=$_t
-	_t=$(cfg_get ZRAM_ALGO2); [ -n "$_t" ] && ZRAM_ALGO2_SEL=$_t
-	_t=$(cfg_get ZRAM_ALGO2_PRIO); [ -n "$_t" ] && ZRAM_ALGO2_PRIO=$_t
-	_t=$(cfg_get RECOMP_IDLE); [ -n "$_t" ] && RECOMP_IDLE=$_t
-	_t=$(cfg_get RECOMP_THRESH); [ -n "$_t" ] && RECOMP_THRESH=$_t
-	_t=$(cfg_get RECOMP_INTERVAL); [ -n "$_t" ] && RECOMP_INTERVAL=$_t
+	# it.  Only a present, non-empty value wins, and every numeric key is
+	# range checked: one corrupted value must not break the JSON output (the
+	# UI would then fail on every command) or the daemon's sleep.
+	_t=$(cfg_get ENABLED)
+	if [ -n "$_t" ]; then
+		if cfg_bool "$_t"; then ENABLED=$_t; else log "config: invalid ENABLED=$_t, keeping $ENABLED"; fi
+	fi
+	_t=$(cfg_get WSF)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 10 500; then WSF=$_t; else log "config: invalid WSF=$_t, keeping $WSF"; fi
+	fi
+	_t=$(cfg_get SWAPPINESS_ENABLED)
+	if [ -n "$_t" ]; then
+		if cfg_bool "$_t"; then SWAPPINESS_ENABLED=$_t; else log "config: invalid SWAPPINESS_ENABLED=$_t, keeping $SWAPPINESS_ENABLED"; fi
+	fi
+	_t=$(cfg_get SWAPPINESS)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 0 200; then SWAPPINESS=$_t; else log "config: invalid SWAPPINESS=$_t, keeping $SWAPPINESS"; fi
+	fi
+	_t=$(cfg_get SWAPPINESS_LOCK)
+	if [ -n "$_t" ]; then
+		if cfg_bool "$_t"; then SWAPPINESS_LOCK=$_t; else log "config: invalid SWAPPINESS_LOCK=$_t, keeping $SWAPPINESS_LOCK"; fi
+	fi
+	_t=$(cfg_get ZRAM_ALGO)
+	if [ -n "$_t" ]; then
+		if cfg_algo_name "$_t"; then ZRAM_ALGO_SEL=$_t; else log "config: invalid ZRAM_ALGO=$_t, keeping ${ZRAM_ALGO_SEL:-<empty>}"; fi
+	fi
+	_t=$(cfg_get ZSTD_LEVEL)
+	if [ -n "$_t" ]; then
+		if cfg_zstd_level "$_t"; then ZSTD_LEVEL=$_t; else log "config: invalid ZSTD_LEVEL=$_t, keeping ${ZSTD_LEVEL:-<empty>}"; fi
+	fi
+	_t=$(cfg_get ZRAM_ALGO2)
+	if [ -n "$_t" ]; then
+		if cfg_algo_name "$_t"; then ZRAM_ALGO2_SEL=$_t; else log "config: invalid ZRAM_ALGO2=$_t, keeping ${ZRAM_ALGO2_SEL:-<empty>}"; fi
+	fi
+	_t=$(cfg_get ZRAM_ALGO2_PRIO)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 1 3; then ZRAM_ALGO2_PRIO=$_t; else log "config: invalid ZRAM_ALGO2_PRIO=$_t, keeping $ZRAM_ALGO2_PRIO"; fi
+	fi
+	_t=$(cfg_get RECOMP_IDLE)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 60 86400; then RECOMP_IDLE=$_t; else log "config: invalid RECOMP_IDLE=$_t, keeping $RECOMP_IDLE"; fi
+	fi
+	_t=$(cfg_get RECOMP_THRESH)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 0 1073741824; then RECOMP_THRESH=$_t; else log "config: invalid RECOMP_THRESH=$_t, keeping $RECOMP_THRESH"; fi
+	fi
+	_t=$(cfg_get RECOMP_INTERVAL)
+	if [ -n "$_t" ]; then
+		if cfg_uint "$_t" 60 86400; then RECOMP_INTERVAL=$_t; else log "config: invalid RECOMP_INTERVAL=$_t, keeping $RECOMP_INTERVAL"; fi
+	fi
 	_t=$(cfg_get KERNEL_ID); [ -n "$_t" ] && KERNEL_ID=$_t
 	return 0
 }
 
+# Write the config atomically and report failures: a half written file or a
+# silent failure means the next boot silently falls back to the defaults.
+# The temporary file is created next to the target so mv stays a rename.
 save_cfg() {
 	mkdir -p "$STATE_DIR" 2>/dev/null
+	_tmp="$CFG.tmp.$$"
+	_bad=0
 	# Quote every value: the kernel id contains a pipe and a hash, which would
 	# otherwise be parsed as shell syntax when the file is sourced again.
-	{
-		echo "ENABLED='$ENABLED'"
-		echo "WSF='$WSF'"
-		echo "SWAPPINESS_ENABLED='$SWAPPINESS_ENABLED'"
-		echo "SWAPPINESS='$SWAPPINESS'"
-		echo "SWAPPINESS_LOCK='$SWAPPINESS_LOCK'"
-		echo "ZRAM_ALGO='$ZRAM_ALGO_SEL'"
-		echo "ZSTD_LEVEL='$ZSTD_LEVEL'"
-		echo "ZRAM_ALGO2='$ZRAM_ALGO2_SEL'"
-		echo "ZRAM_ALGO2_PRIO='$ZRAM_ALGO2_PRIO'"
-		echo "RECOMP_IDLE='$RECOMP_IDLE'"
-		echo "RECOMP_THRESH='$RECOMP_THRESH'"
-		echo "RECOMP_INTERVAL='$RECOMP_INTERVAL'"
-		echo "KERNEL_ID='$KERNEL_ID'"
-	} > "$CFG" 2>/dev/null
-	chmod 644 "$CFG" 2>/dev/null
+	if ! {
+		echo "ENABLED='$ENABLED'" || _bad=1
+		echo "WSF='$WSF'" || _bad=1
+		echo "SWAPPINESS_ENABLED='$SWAPPINESS_ENABLED'" || _bad=1
+		echo "SWAPPINESS='$SWAPPINESS'" || _bad=1
+		echo "SWAPPINESS_LOCK='$SWAPPINESS_LOCK'" || _bad=1
+		echo "ZRAM_ALGO='$ZRAM_ALGO_SEL'" || _bad=1
+		echo "ZSTD_LEVEL='$ZSTD_LEVEL'" || _bad=1
+		echo "ZRAM_ALGO2='$ZRAM_ALGO2_SEL'" || _bad=1
+		echo "ZRAM_ALGO2_PRIO='$ZRAM_ALGO2_PRIO'" || _bad=1
+		echo "RECOMP_IDLE='$RECOMP_IDLE'" || _bad=1
+		echo "RECOMP_THRESH='$RECOMP_THRESH'" || _bad=1
+		echo "RECOMP_INTERVAL='$RECOMP_INTERVAL'" || _bad=1
+		echo "KERNEL_ID='$KERNEL_ID'" || _bad=1
+	} >"$_tmp" 2>/dev/null; then
+		_bad=1
+	fi
+	if [ "$_bad" = "0" ]; then
+		chmod 644 "$_tmp" 2>/dev/null
+		mv -f "$_tmp" "$CFG" 2>/dev/null || _bad=1
+	fi
+	if [ "$_bad" != "0" ]; then
+		rm -f "$_tmp" 2>/dev/null || true
+		return 1
+	fi
 	return 0
 }
+
+# ------------------------------------------------------------------- lock
+
+# Only one command may touch zram or write the config at a time: two WebUI
+# sessions (or a WebUI command and the boot path) interleaving swapoff ->
+# reset -> disksize -> mkswap -> swapon leave the device in a state that
+# matches neither caller.  mkdir is the atomic test; the owner file inside
+# carries the pid and the boot id so a lock left behind by a crashed or
+# rebooted process is recognised as stale instead of deadlocking everything.
+LOCK_DIR="$STATE_DIR/lock"
+LOCK_HELD=0
+
+# 1 when the owner file still belongs to a live memctl of this boot.
+lock_owner_alive() {
+	[ -f "$1/owner" ] || return 1
+	_pid=$(sed -n '1p' "$1/owner" 2>/dev/null)
+	_bid=$(sed -n '2p' "$1/owner" 2>/dev/null)
+	case "$_pid" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$_bid" = "$(boot_id)" ] || return 1
+	kill -0 "$_pid" 2>/dev/null || return 1
+	_cmd=$(tr '\0' ' ' <"/proc/$_pid/cmdline" 2>/dev/null)
+	case "$_cmd" in *memctl.sh*) return 0 ;; esac
+	return 1
+}
+
+# 1 when nobody owns the lock any more.  A missing owner file may be the
+# short window between mkdir and its write, so give the creator a moment.
+lock_is_stale() {
+	lock_owner_alive "$1" && return 1
+	if [ ! -f "$1/owner" ]; then
+		sleep 1
+		[ -f "$1/owner" ] && lock_owner_alive "$1" && return 1
+	fi
+	return 0
+}
+
+lock_acquire() {
+	# A command that already owns the lock (boot -> early-boot -> cfg-set,
+	# daemon restart inside zram-config) must not deadlock against itself.
+	[ "$LOCK_HELD" = "1" ] && return 0
+	mkdir -p "$STATE_DIR" 2>/dev/null
+	_try=0
+	while :; do
+		if mkdir "$LOCK_DIR" 2>/dev/null; then
+			printf '%s\n%s\n' "$$" "$(boot_id)" >"$LOCK_DIR/owner" 2>/dev/null || :
+			LOCK_HELD=1
+			trap 'lock_release' EXIT INT TERM
+			return 0
+		fi
+		if lock_is_stale "$LOCK_DIR"; then
+			log "lock: removing the stale lock in $LOCK_DIR"
+			rm -rf "$LOCK_DIR" 2>/dev/null || true
+			_try=$((_try + 1))
+			[ "$_try" -lt 3 ] || fail "another memctl is running (the stale lock cannot be cleared)"
+			continue
+		fi
+		fail "another memctl is running, try again later"
+	done
+}
+
+lock_release() {
+	[ "$LOCK_HELD" = "1" ] || return 0
+	LOCK_HELD=0
+	trap - 0 1 2 15 2>/dev/null || true
+	_owner=$(sed -n '1p' "$LOCK_DIR/owner" 2>/dev/null)
+	if [ "$_owner" = "$$" ]; then
+		rm -f "$LOCK_DIR/owner" 2>/dev/null || true
+		rmdir "$LOCK_DIR" 2>/dev/null || true
+	fi
+	return 0
+}
+
+# ------------------------------------------------------- config validation
+
+# $1 value, $2 min, $3 max (empty = no bound).  The length guard keeps a
+# hostile value away from the shell's integer arithmetic (32 bit on some
+# Android shells): 1073741824 is the largest value we ever accept.
+cfg_uint() {
+	is_uint "$1" || return 1
+	[ "${#1}" -le 10 ] || return 1
+	[ -z "${2:-}" ] || [ "$1" -ge "$2" ] || return 1
+	[ -z "${3:-}" ] || [ "$1" -le "$3" ] || return 1
+	return 0
+}
+
+cfg_bool() {
+	case "$1" in
+	0 | 1) return 0 ;;
+	esac
+	return 1
+}
+
+cfg_algo_name() {
+	case "$1" in
+	'' | *[!a-z0-9_-]*) return 1 ;;
+	esac
+	return 0
+}
+
+# -2 / -1 / 1..19, the levels the kernel accepts.
+cfg_zstd_level() {
+	case "$1" in
+	-2 | -1) return 0 ;;
+	1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10) return 0 ;;
+	11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19) return 0 ;;
+	esac
+	return 1
+}
+
 
 # Identity of the running kernel build: the release plus the build stamp the
 # compiler puts into /proc/version.  Flashing a new boot image changes it.
@@ -210,8 +376,12 @@ cfg_reset_to_defaults() {
 	RECOMP_THRESH=2048
 	RECOMP_INTERVAL=1800
 	KERNEL_ID=$(kernel_id)
-	save_cfg
+	if ! save_cfg; then
+		log "config: could not persist the reset configuration ($CFG)"
+		return 1
+	fi
 	log "config: the kernel changed (${_old} -> ${KERNEL_ID}), settings reset to the defaults"
+	return 0
 }
 
 # ------------------------------------------------------- mount namespace
@@ -982,10 +1152,12 @@ cmd_apply() {
 	_swp=${3:-$SWAPPINESS}
 	_swp_lock=${4:-$SWAPPINESS_LOCK}
 
-	if ! is_uint "$_wsf" || [ "$_wsf" -lt 10 ] || [ "$_wsf" -gt 500 ]; then
+	# The length guards keep a hostile value away from the shell's integer
+	# arithmetic before it is compared.
+	if ! is_uint "$_wsf" || [ "${#_wsf}" -gt 3 ] || [ "$_wsf" -lt 10 ] || [ "$_wsf" -gt 500 ]; then
 		fail "watermark_scale_factor must be between 10 and 500"
 	fi
-	if ! is_uint "$_swp" || [ "$_swp" -gt 200 ]; then
+	if ! is_uint "$_swp" || [ "${#_swp}" -gt 3 ] || [ "$_swp" -gt 200 ]; then
 		fail "swappiness must be between 0 and 200"
 	fi
 	[ "$_swp_en" = "1" ] || _swp_en=0
@@ -999,7 +1171,9 @@ cmd_apply() {
 
 	# Save first: the applied value has to survive even when the lock itself
 	# fails half way.
-	save_cfg
+	if ! save_cfg; then
+		fail "cannot write $CFG: the settings were not saved"
+	fi
 
 	if ! apply_lock; then
 		fail "could not lock watermark_scale_factor"
@@ -1061,7 +1235,9 @@ cmd_unlock() {
 	SWAPPINESS=$SWAPPINESS_DEFAULT
 	SWAPPINESS_LOCK=0
 	ENABLED=0
-	save_cfg
+	if ! save_cfg; then
+		fail "cannot write $CFG: the lock was released but the boot path may re-apply it"
+	fi
 	log "unlock ok: restored wsf=$_restore and swappiness=$SWAPPINESS_DEFAULT, released the WSF/swappiness lock"
 
 	cmd_status
@@ -1261,8 +1437,9 @@ cmd_zstd_apply() {
 		fail "invalid zstd compression level"
 	fi
 	# The kernel clamps the level to what zstd accepts; -1 and -2 are the
-	# documented fast modes, 1..19 the regular ones.
-	if [ "$_level" -lt -2 ] || [ "$_level" -gt 19 ] || [ "$_level" = "0" ]; then
+	# documented fast modes, 1..19 the regular ones.  "00" and other spellings
+	# of zero are rejected as well, only the exact strings count.
+	if ! cfg_zstd_level "$_level"; then
 		fail "zstd level must be -1, -2 or between 1 and 19"
 	fi
 	if ! zstd_present; then
@@ -1281,7 +1458,9 @@ cmd_zstd_apply() {
 
 	ZSTD_LEVEL=$_level
 	# A saved level is the persistent state; ENABLED only gates the WSF lock.
-	save_cfg
+	if ! save_cfg; then
+		fail "the zstd level was set but $CFG could not be written"
+	fi
 	log "zstd: level set to $_level"
 	cmd_status
 }
@@ -1308,27 +1487,24 @@ cmd_cfg_set() {
 		ZRAM_ALGO2_SEL=$_val
 		;;
 	zram_algo2_prio)
-		is_uint "$_val" && [ "$_val" -ge 1 ] && [ "$_val" -le 3 ] || fail "the secondary priority must be 1, 2 or 3"
+		cfg_uint "$_val" 1 3 || fail "the secondary priority must be 1, 2 or 3"
 		ZRAM_ALGO2_PRIO=$_val
 		;;
 	recomp_idle)
-		is_uint "$_val" && [ "$_val" -ge 60 ] || fail "the idle threshold must be at least 60 seconds"
+		cfg_uint "$_val" 60 86400 || fail "the idle threshold must be between 60 and 86400 seconds"
 		RECOMP_IDLE=$_val
 		;;
 	recomp_thresh)
-		is_uint "$_val" || fail "invalid recompression threshold"
+		cfg_uint "$_val" 0 1073741824 || fail "invalid recompression threshold"
 		RECOMP_THRESH=$_val
 		;;
 	recomp_interval)
-		is_uint "$_val" && [ "$_val" -ge 60 ] || fail "the interval must be at least 60 seconds"
+		cfg_uint "$_val" 60 86400 || fail "the interval must be between 60 and 86400 seconds"
 		RECOMP_INTERVAL=$_val
 		;;
 	zstd_level)
 		if [ -n "$_val" ]; then
-			is_int "$_val" || fail "invalid zstd compression level"
-			if [ "$_val" -lt -2 ] || [ "$_val" -gt 19 ] || [ "$_val" = "0" ]; then
-				fail "zstd level must be -1, -2 or between 1 and 19"
-			fi
+			cfg_zstd_level "$_val" || fail "zstd level must be -1, -2 or between 1 and 19"
 		fi
 		ZSTD_LEVEL=$_val
 		;;
@@ -1340,6 +1516,15 @@ cmd_cfg_set() {
 	save_cfg || fail "cannot write $CFG"
 	log "cfg: $_key=$_val"
 	cmd_status
+}
+
+# "stop": stop the cold-page recompression daemon without touching any saved
+# setting.  uninstall.sh uses this so a removed module cannot leave it behind.
+cmd_stop() {
+	load_cfg
+	stop_daemon
+	log "stop: the recompression daemon is stopped"
+	printf '{"ok":true,"daemon_running":false}\n'
 }
 
 # ------------------------------------------------------------------- boot
