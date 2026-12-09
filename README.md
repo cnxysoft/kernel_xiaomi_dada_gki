@@ -97,6 +97,17 @@
 > 枚举出名为 **`KPM`** 的处理器、`do_kpm` 的内核地址可解析、
 > KPM 调用**确实到达了实现**（返回 `-EOPNOTSUPP`，因为设备上没有
 > **KernelPatch (KP)** —— 上游设计如此）。详见 [docs/KPM.md](docs/KPM.md)。
+>
+> 同一天还把管理器的「扩展功能」页打通了：`0008` 只给 extension 接口塞了
+> 一张**一个条目**的静态表（只有 KPM），所以管理器枚举出来六项全是
+> `supported=0`，整页显示「不支持」。`patches/vendor/0010-*.patch` 把这张表
+> 换成 **SukiSU-Nova 的 handler 注册表**，并注册了树里能兑现的三个扩展：
+> **`susfs`**（存根，告诉管理器「SUSFS 在工作」）、**`umount_paths`**
+> （只补管理器要的 `LIST`，增删仍走旧 ioctl）、**`version_spoof`**
+> （`GET`/`SET`/`RESET`，并接上 `GET_INFO` 与新增的 `GET_FULL_VERSION`）。
+> `cpu_spoof` 与 `dynamic_manager` 这次**不注册**，但框架以后加一行就行。
+> 支持矩阵、每个扩展的 caps/操作、怎么新增扩展、与上游差异，全部见
+> [docs/EXTENSIONS.md](docs/EXTENSIONS.md)。
 
 ---
 
@@ -110,6 +121,7 @@
 | **root 实现** | ✅ 树**自带**的 KernelSU（官方 KernelSU 内核 + SukiSU supercall 布局 + 小米 selinux hide） | ✅ 上游 `SukiSU-Nova/SukiSU-Nova` `builtin` 分支，固定 `6c5603f0` |
 | **SUSFS**（root 隐藏） | ✅ 树自带的 **v2.3.0** | ✅ `gitlab.com/simonpunk/susfs4ksu` `gki-android15-6.6`，固定 `8224c73` |
 | **KPM** | ✅ **移植**进树自带实现（`patches/vendor/0008-*.patch`），含 SukiSU-Nova 的统一 extension ioctl 与 UAPI 6 | ✅ 上游 SukiSU-Nova 自带 |
+| **扩展功能**（管理器「扩展」页） | ✅ **注册表**（`patches/vendor/0010-*.patch`）：注册 `susfs` / `umount_paths` / `version_spoof`；`cpu_spoof`、`dynamic_manager` 留给后续补丁。见 [docs/EXTENSIONS.md](docs/EXTENSIONS.md) | ✅ 上游自带六个 handler |
 | **纯 lz4kd zram** | ✅ 默认开（zram 编进内核，默认压缩器 `lz4kd`） | ✅ 默认开 |
 | **zstd 负压缩等级** | ✅ 默认开（补丁 `0002` 只把写死的 level 3 换成带 clamp 的 module param，**默认行为与原厂一致**） | ✅ 默认开 |
 | **WSF 防降级锁** | ⚠️ 实验性、默认关（见下表） | ⚠️ 实验性、默认关（见下表） |
@@ -358,6 +370,7 @@ patches/0002-...zstd-negative.patch  zstd 负压缩等级
 patches/0003-...wsf-antidowngrade.patch  WSF 防降级锁（实验性，默认不编译）
 patches/vendor/0008-...kpm.patch     厂商底座：KPM + 统一 extension ioctl + UAPI 6
 patches/vendor/0009-...manager.patch  厂商底座：按签名加冕管理器 + 正确的管理器包名
+patches/vendor/0010-...extensions.patch 厂商底座：extension handler 注册表 + susfs / umount_paths / version_spoof
 config/vendor*.config                厂商底座各特性的配置片段
 scripts/00_fetch_kernel.sh           下载并校验内核源码（厂商树 6.6.144 / ACK 6.6.118）
 scripts/10_toolchain.sh              下载官方 clang r510928
@@ -383,6 +396,7 @@ scripts/ksu_supercall_probe.c        真机探针：直接调 KernelSU supercall
 scripts/build_ksu_probe.sh           编译上面那支探针（freestanding arm64）
 docs/KMI.md                          模块兼容性与 KMI 说明（含真机启动失败排查记录）
 docs/KPM.md                          KPM 移植、统一 extension ioctl 与 UAPI 6 说明
+docs/EXTENSIONS.md                   扩展功能框架与 susfs / umount_paths / version_spoof 说明
 docs/FLASHING.md                     刷机、备份、回退与验证清单
 docs/BOOT_FROM_PARTITION_ROOTCAUSE.md  boot 分区 AVB footer 根因、对照矩阵与刷入配方
 docs/WSF.md                          WSF 防降级锁说明

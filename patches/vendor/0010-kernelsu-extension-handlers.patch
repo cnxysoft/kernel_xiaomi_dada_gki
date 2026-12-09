@@ -1,0 +1,1346 @@
+Give the vendor KernelSU a unified extension registry and three handlers
+
+0008 ported the KPM feature and the unified extension ioctl (UAPI 6) into
+the vendor tree, but its extension layer is a single static table: KPM is
+the only id that exists, ENUM lists one entry, and every other id answers
+-EOPNOTSUPP.  The manager (SukiSU-Nova 3.0.0) enumerates that table and
+therefore paints the whole extension page as unsupported, even though this
+tree has a working SUSFS, an umount list and a get_info path that could
+answer.
+
+This patch replaces the table with the registry SukiSU-Nova uses: a
+struct ksu_extension_handler (id, name, caps, min_api_version, get/set
+callbacks, io callback, wipe callback) that is looked up by id, so that
+adding an extension is one register call plus one Kbuild line and no
+change to the ABI or to the dispatcher.  The registry, the validation
+rules and the semantics of ABI/ENUM/GET/SET/IO/WIPE follow the upstream
+implementation (kernel/extension/extension.c) so that the manager cannot
+tell the two apart.  Ids that have no handler stay unregistered: ENUM does
+not list them and every operation on them answers -EOPNOTSUPP.
+
+Three handlers are registered next to KPM:
+
+  - susfs (id 4): a stub with the reboot capability whose GET answers 0.
+    The tree's SUSFS implementation (include/linux/susfs.h, fs/susfs.c) is
+    not touched; the manager only learns that the kernel has SUSFS, all
+    configuration keeps going through the legacy SUSFS interface.
+
+  - umount_paths (id 2): KSU_EXTENSION_IO with KSU_UMOUNT_IO_OP_LIST walks
+    the existing mount_list/mount_list_lock under the read lock and answers
+    the "Mount Point<TAB>Flags" text the manager parses.  ADD and DEL are
+    deliberately left to the legacy KSU_IOCTL_ADD_TRY_UMOUNT ioctl; this
+    handler does not duplicate do_add_try_umount(), and does not register a
+    wipe callback either.
+
+  - version_spoof (id 5): GET/SET/RESET of the working version, the UAPI
+    version and the full version string, plus a wipe callback, all backed by
+    a small mutex protected state.  Nothing is persisted: a reboot drops the
+    overrides.  The dispatcher applies the overrides to a stack copy of the
+    GET_INFO/GET_INFO_LEGACY answers (ksu_version_spoof_apply_info()) and to
+    the new KSU_IOCTL_GET_FULL_VERSION string, which reports
+    KSU_VERSION_FULL - a compile time string Kbuild now derives from
+    KSU_VERSION - so the manager sees a spoofed version everywhere it looks.
+
+cpu_spoof (id 1) and dynamic_manager (id 3) stay unregistered on purpose:
+both need work outside the extension layer (a per-UID cpufreq/sched spoof
+respectively a manager switch that has to survive a reboot), and the point
+of this patch is that a later patch adds them with one register call.
+
+The extension state is initialised from kernelsu_init() and torn down from
+kernelsu_exit(), so the handlers are registered before any manager can ask
+for them.
+
+Verified against the vendor tree (3aTup0k/android_kernel_qcom_sm8750,
+lineage-23.2): git apply of 0008, 0009 and then this patch, in that order,
+produces no offset or fuzz, and the resulting drivers/kernelsu tree only
+uses symbols that already exist in the vendor tree (mount_list,
+mount_list_lock, struct mount_entry, do_kpm, KSU_VERSION,
+KERNEL_SU_UAPI_VERSION).  See docs/EXTENSIONS.md for the support matrix and
+for the list of vendor symbols this patch relies on.
+
+diff --git a/drivers/kernelsu/Kbuild b/drivers/kernelsu/Kbuild
+index b1d997f3..fa46834a 100644
+--- a/drivers/kernelsu/Kbuild
++++ b/drivers/kernelsu/Kbuild
+@@ -31,6 +31,9 @@ kernelsu-objs += selinux/rules.o
+ kernelsu-objs += selinux/sepolicy.o
+ 
+ kernelsu-objs += extension/extension.o
++kernelsu-objs += extension/susfs_extension.o
++kernelsu-objs += extension/umount_paths.o
++kernelsu-objs += extension/version_spoof.o
+ 
+ ifdef CONFIG_KPM
+ kernelsu-objs += kpm/kpm.o
+@@ -125,6 +128,14 @@ KSU_VERSION ?= 32680
+ ccflags-y += -DKSU_VERSION=$(KSU_VERSION)
+ endif
+ 
++# The full version string reported through KSU_IOCTL_GET_FULL_VERSION.  The
++# git derived form upstream builds is not available in the sandboxed kernel
++# builds this tree is used for, so it defaults to a deterministic string that a
++# CI invocation can override with KSU_VERSION_FULL=... on the make command line.
++KSU_VERSION_FULL ?= v$(KSU_VERSION)-unknown@unknown
++$(info -- KernelSU full version: $(KSU_VERSION_FULL))
++ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
++
+ KSU_NEW_DCACHE_FLUSH := $(shell grep -q __flush_dcache_area $(srctree)/arch/arm64/include/asm/cacheflush.h ; echo $$?)
+ $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
+ 
+diff --git a/drivers/kernelsu/core/init.c b/drivers/kernelsu/core/init.c
+index 998fbf77..976b4a39 100644
+--- a/drivers/kernelsu/core/init.c
++++ b/drivers/kernelsu/core/init.c
+@@ -27,6 +27,7 @@
+ #include "feature/shell_su_adb_only.h"
+ #include "hook/setuid_hook.h"
+ #include "feature/sucompat.h"
++#include "extension/extension.h"
+ 
+ 
+ // workaround for A12-5.10 kernel
+@@ -109,6 +110,8 @@ int __init kernelsu_init(void)
+ 
+     ksu_supercalls_init();
+ 
++    ksu_extension_init();
++
+     ksu_sucompat_init();
+ 
+     ksu_setuid_hook_init();
+@@ -136,6 +139,8 @@ void __exit kernelsu_exit(void)
+ {
+     ksu_supercalls_exit();
+ 
++    ksu_extension_exit();
++
+     ksu_ksud_exit();
+ 
+     // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
+diff --git a/drivers/kernelsu/extension/extension.c b/drivers/kernelsu/extension/extension.c
+index 3e5cc21d..3cfa26dc 100644
+--- a/drivers/kernelsu/extension/extension.c
++++ b/drivers/kernelsu/extension/extension.c
+@@ -1,26 +1,41 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * The unified extension ioctl (KSU_IOCTL_EXTENSION).
++ * The unified extension ioctl (KSU_IOCTL_EXTENSION) and the registry behind it.
+  *
+- * The vendor tree ships a KernelSU core that predates the extension
+- * subsystem, so the dispatcher is written here from scratch against the
+- * ABI of SukiSU-Nova (uapi/extension.h).  It only registers the KPM
+- * handler; every other extension id answers -EOPNOTSUPP, which is what
+- * a handler-less id must answer anyway.
++ * SukiSU-Nova draws the extension ABI as a small registry: every extension
++ * owns one u32 id (uapi/extension.h) plus the callbacks it implements, and the
++ * manager discovers them with KSU_EXTENSION_ENUM, probes them with
++ * KSU_EXTENSION_GET and then talks to them through KSU_EXTENSION_IO.  The
++ * vendor tree predates that subsystem, so the dispatcher and the registry live
++ * here and the extensions themselves get one translation unit each:
++ *
++ *   extension/extension.c        this file: registry, ABI/ENUM/GET/SET/IO/WIPE
++ *   extension/extension.c        kpm       (forwards to kpm/kpm.c)
++ *   extension/umount_paths.c     umount_paths
++ *   extension/susfs_extension.c  susfs
++ *   extension/version_spoof.c    version_spoof
++ *
++ * Adding an extension means: a file that exports a
++ * `const struct ksu_extension_handler`, one more
++ * ksu_register_extension_handler() call in ksu_extension_register_all() below,
++ * and one Kbuild entry.  Neither ksu_extension_ioctl() nor the ABI changes.
+  *
+  * The manager probes the kernel in this order:
+  *   1. KSU_EXTENSION_ABI   - "which ABI do you speak"
+  *   2. KSU_EXTENSION_ENUM  - "which handlers do you have"
+  *   3. KSU_EXTENSION_GET   - "is this one supported"
+  *   4. KSU_EXTENSION_IO    - the actual work
+- * All four are implemented here, so a current manager finds the KPM
+- * page and an older one still finds the legacy KSU_IOCTL_KPM.
+  */
+ #include <linux/errno.h>
+ #include <linux/kernel.h>
++#include <linux/mutex.h>
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+ 
++#include "extension/extension.h"
++#include "extension/susfs_extension.h"
++#include "extension/umount_paths.h"
++#include "extension/version_spoof.h"
+ #include "uapi/extension.h"
+ #include "uapi/supercall.h"
+ 
+@@ -28,117 +43,400 @@
+ extern int do_kpm(void __user *arg);
+ #endif
+ 
+-struct ksu_extension_entry {
+-	__u32 id;
+-	const char *name;
+-	__u32 caps;
+-	__u32 min_api_version;
++/* Registered handlers, indexed by extension id.  KSU_EXTENSION_MAX is small
++ * (six ids), so an array indexed by id is simpler and faster than a list. */
++static const struct ksu_extension_handler *extension_handlers[KSU_EXTENSION_MAX];
++static DEFINE_MUTEX(extension_mutex);
++
++/* A caller that does not send an api_version is an ABI-1 one: treat it as
++ * version 1 rather than as "no version", so handlers with min_api_version == 0
++ * keep answering it. */
++static bool extension_api_allowed(const struct ksu_extension_handler *handler,
++				  u32 caller_api_version)
++{
++	u32 caller = caller_api_version ? caller_api_version : 1;
++
++	return !handler->min_api_version || caller >= handler->min_api_version;
++}
++
++static const struct ksu_extension_handler *extension_find(u32 extension_id)
++{
++	if (extension_id >= KSU_EXTENSION_MAX)
++		return NULL;
++
++	return extension_handlers[extension_id];
++}
++
++static int extension_handler_validate(const struct ksu_extension_handler *handler)
++{
++	const char *name = handler->name ? handler->name : "unknown";
++	bool has_setter = handler->ops && handler->ops->set;
++	bool declares_toggle = !!(handler->caps & KSU_EXTENSION_FLAG_STICKY);
++
++	/* Bit 0 and the FORCED bit are owned by the framework, not by a
++	 * handler: the dispatcher ORs SUPPORTED in and no handler can pin
++	 * itself. */
++	if (handler->caps & (KSU_FEATURE_FLAG_SUPPORTED | KSU_EXTENSION_FLAG_FORCED)) {
++		pr_err("extension: %s: caps must not carry SUPPORTED/FORCED\n", name);
++		return -EINVAL;
++	}
++
++	/* A handler that claims sticky state has to be able to write it. */
++	if (declares_toggle != has_setter) {
++		pr_err("extension: %s: STICKY cap=%d but ops->set=%d\n", name,
++		       declares_toggle, has_setter);
++		return -EINVAL;
++	}
++
++	if ((handler->caps & KSU_EXTENSION_FLAG_PERSIST) && !has_setter) {
++		pr_err("extension: %s: PERSIST requires STICKY\n", name);
++		return -EINVAL;
++	}
++
++	if (handler->min_api_version > KSU_EXTENSION_API_VERSION) {
++		pr_err("extension: %s: min_api_version %u exceeds ABI %u\n", name,
++		       handler->min_api_version, KSU_EXTENSION_API_VERSION);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++int ksu_register_extension_handler(const struct ksu_extension_handler *handler)
++{
++	if (!handler)
++		return -EINVAL;
++
++	if (handler->extension_id >= KSU_EXTENSION_MAX)
++		return -EINVAL;
++
++	/* A handler with neither a value nor an io callback could never answer
++	 * anything, so it would only ever report itself as supported. */
++	if (!handler->ops && !handler->io_handler)
++		return -EINVAL;
++
++	if (extension_handler_validate(handler))
++		return -EINVAL;
++
++	mutex_lock(&extension_mutex);
++
++	if (extension_handlers[handler->extension_id])
++		pr_warn("extension: handler for %u already registered, overwriting\n",
++			handler->extension_id);
++
++	extension_handlers[handler->extension_id] = handler;
++
++	pr_info("extension: registered handler for %s (id=%u, caps=0x%x, min_api=%u)\n",
++		handler->name ? handler->name : "unknown", handler->extension_id,
++		handler->caps, handler->min_api_version);
++
++	mutex_unlock(&extension_mutex);
++	return 0;
++}
++
++void ksu_unregister_extension_handler(u32 extension_id)
++{
++	if (extension_id >= KSU_EXTENSION_MAX)
++		return;
++
++	mutex_lock(&extension_mutex);
++	extension_handlers[extension_id] = NULL;
++	mutex_unlock(&extension_mutex);
++}
++
++int ksu_extension_get(u32 extension_id, u32 caller_api_version, u64 *value,
++		      u32 *caps)
++{
++	const struct ksu_extension_handler *handler;
++	int ret = 0;
++
++	if (!value || !caps)
++		return -EINVAL;
++
++	*caps = 0;
++	*value = 0;
++
++	mutex_lock(&extension_mutex);
++
++	handler = extension_find(extension_id);
++	if (!handler || !extension_api_allowed(handler, caller_api_version)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	/* Bit 0 tells userspace that this id is handled at all; the caps of
++	 * the handler say which operations are meaningful. */
++	*caps = KSU_FEATURE_FLAG_SUPPORTED | handler->caps;
++	if (handler->ops && handler->ops->get)
++		ret = handler->ops->get(extension_id, value);
++	if (ret)
++		*caps = 0;
++
++out:
++	mutex_unlock(&extension_mutex);
++	return ret;
++}
++
++int ksu_extension_set(u32 extension_id, u32 caller_api_version, u64 value)
++{
++	const struct ksu_extension_handler *handler;
++	int ret;
++
++	mutex_lock(&extension_mutex);
++
++	handler = extension_find(extension_id);
++	if (!handler || !extension_api_allowed(handler, caller_api_version) ||
++	    !handler->ops || !handler->ops->set) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	ret = handler->ops->set(extension_id, value);
++
++out:
++	mutex_unlock(&extension_mutex);
++	return ret;
++}
++
++int ksu_extension_io(u32 extension_id, u32 caller_api_version, void __user *arg)
++{
++	const struct ksu_extension_handler *handler;
++	int ret;
++
++	mutex_lock(&extension_mutex);
++
++	handler = extension_find(extension_id);
++	if (!handler || !extension_api_allowed(handler, caller_api_version) ||
++	    !handler->io_handler) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	ret = handler->io_handler(extension_id, arg);
++
++out:
++	mutex_unlock(&extension_mutex);
++	return ret;
++}
++
++int ksu_extension_wipe(u32 extension_id, u32 caller_api_version)
++{
++	const struct ksu_extension_handler *handler;
++	int ret;
++
++	mutex_lock(&extension_mutex);
++
++	handler = extension_find(extension_id);
++	if (!handler || !extension_api_allowed(handler, caller_api_version) ||
++	    !handler->wipe) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	ret = handler->wipe(extension_id);
++
++out:
++	mutex_unlock(&extension_mutex);
++	return ret;
++}
++
++int ksu_extension_enumerate(u32 index, struct ksu_extension_desc *desc)
++{
++	u32 extension_id, seen = 0;
++	int ret = -ENOENT;
++
++	if (!desc)
++		return -EINVAL;
++
++	mutex_lock(&extension_mutex);
++
++	for (extension_id = 0; extension_id < KSU_EXTENSION_MAX; extension_id++) {
++		const struct ksu_extension_handler *handler =
++			extension_handlers[extension_id];
++
++		if (!handler)
++			continue;
++
++		if (seen++ != index)
++			continue;
++
++		memset(desc, 0, sizeof(*desc));
++		desc->id = handler->extension_id;
++		desc->caps = KSU_FEATURE_FLAG_SUPPORTED | handler->caps;
++		desc->min_api_version = handler->min_api_version;
++		desc->forced = 0;
++		strscpy(desc->name, handler->name ? handler->name : "unknown",
++			sizeof(desc->name));
++		ret = 0;
++		break;
++	}
++
++	mutex_unlock(&extension_mutex);
++	return ret;
++}
++
++#ifdef CONFIG_KPM
++/*
++ * KPM keeps the shape 0008 gave it: KSU_EXTENSION_IO is forwarded verbatim to
++ * the in-tree KPM bridge and KSU_EXTENSION_GET only advertises that CONFIG_KPM
++ * is on.  A future patch can add a get callback that probes the bridge ABI
++ * without touching this file.
++ */
++static int ksu_extension_kpm_io(u32 extension_id, void __user *arg)
++{
++	(void)extension_id;
++
++	return do_kpm(arg);
++}
++
++static const struct ksu_extension_handler ksu_extension_kpm_handler = {
++	.extension_id = KSU_EXTENSION_KPM,
++	.name = "KPM",
++	.caps = 0,
++	.min_api_version = 0,
++	.ops = NULL,
++	.io_handler = ksu_extension_kpm_io,
++	.wipe = NULL,
+ };
++#endif /* CONFIG_KPM */
++
++/*
++ * The registration order only matters for KSU_EXTENSION_ENUM: indices are
++ * handed out in id order, so userspace sees the ids ascending whatever the
++ * order here is.
++ */
++static int ksu_extension_register_all(void)
++{
++	int ret;
+ 
+-static const struct ksu_extension_entry ksu_extension_table[] = {
+ #ifdef CONFIG_KPM
+-	{
+-		.id = KSU_EXTENSION_KPM,
+-		.name = "KPM",
+-		.caps = KSU_FEATURE_FLAG_SUPPORTED,
+-		.min_api_version = 0,
+-	},
++	ret = ksu_register_extension_handler(&ksu_extension_kpm_handler);
++	if (ret)
++		return ret;
+ #endif
+-};
+ 
+-static const struct ksu_extension_entry *ksu_extension_find(__u32 id)
++	ret = ksu_register_extension_handler(&ksu_extension_umount_paths_handler);
++	if (ret)
++		return ret;
++
++	ret = ksu_register_extension_handler(&ksu_extension_susfs_handler);
++	if (ret)
++		return ret;
++
++	ret = ksu_register_extension_handler(&ksu_extension_version_spoof_handler);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++void ksu_extension_init(void)
+ {
+-	size_t i;
++	int ret = ksu_extension_register_all();
+ 
+-	for (i = 0; i < ARRAY_SIZE(ksu_extension_table); i++) {
+-		if (ksu_extension_table[i].id == id)
+-			return &ksu_extension_table[i];
++	if (ret) {
++		pr_err("extension: registering the handlers failed: %d\n", ret);
++		return;
+ 	}
+-	return NULL;
++
++	pr_info("extension: subsystem initialised\n");
++}
++
++void ksu_extension_exit(void)
++{
++	ksu_unregister_extension_handler(KSU_EXTENSION_VERSION_SPOOF);
++	ksu_unregister_extension_handler(KSU_EXTENSION_SUSFS);
++	ksu_unregister_extension_handler(KSU_EXTENSION_UMOUNT_PATHS);
++#ifdef CONFIG_KPM
++	ksu_unregister_extension_handler(KSU_EXTENSION_KPM);
++#endif
+ }
+ 
+ int ksu_extension_ioctl(void __user *arg)
+ {
+ 	struct ksu_extension_cmd cmd;
+-	const struct ksu_extension_entry *entry;
+-	int ret = 0;
++	u32 caps;
++	u64 value;
++	int ret;
+ 
+ 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
+ 		return -EFAULT;
+ 
+ 	switch (cmd.op) {
+ 	case KSU_EXTENSION_ABI:
+-		// The probe id is out of the id range, so a kernel that
+-		// predates the probe rejects the call instead of
+-		// misreading it as a regular GET.
++		/* The probe id is outside the id range, so a kernel that
++		 * predates the probe rejects the call instead of misreading it
++		 * as a regular GET. */
+ 		if (cmd.id != KSU_EXTENSION_ABI_PROBE_ID)
+ 			return -EINVAL;
++
+ 		cmd.api_version = KSU_EXTENSION_API_VERSION;
+ 		cmd.supported = KSU_FEATURE_FLAG_SUPPORTED;
+-		goto reply;
++		break;
+ 
+ 	case KSU_EXTENSION_ENUM: {
+ 		struct ksu_extension_desc desc;
+ 
+ 		if (cmd.id != KSU_EXTENSION_ABI_PROBE_ID)
+ 			return -EINVAL;
+-		if (cmd.value >= ARRAY_SIZE(ksu_extension_table))
+-			return -ENOENT;
+-
+-		entry = &ksu_extension_table[cmd.value];
+-		memset(&desc, 0, sizeof(desc));
+-		desc.id = entry->id;
+-		desc.caps = entry->caps;
+-		desc.min_api_version = entry->min_api_version;
+-		desc.forced = 0;
+-		strscpy(desc.name, entry->name, sizeof(desc.name));
+-		if (copy_to_user(u64_to_user_ptr(cmd.user_ptr), &desc, sizeof(desc)))
++		if (!cmd.user_ptr || cmd.value >> 32)
++			return -EINVAL;
++
++		ret = ksu_extension_enumerate((u32)cmd.value, &desc);
++		if (ret)
++			return ret;
++		if (copy_to_user(u64_to_user_ptr(cmd.user_ptr), &desc,
++				 sizeof(desc)))
+ 			return -EFAULT;
+ 
+-		cmd.id = entry->id;
+-		cmd.supported = entry->caps;
++		cmd.id = desc.id;
++		cmd.supported = desc.caps;
++		cmd.value = 0;
+ 		cmd.api_version = KSU_EXTENSION_API_VERSION;
+-		goto reply;
+-	}
+-
+-	case KSU_EXTENSION_GET:
+-	case KSU_EXTENSION_SET:
+-	case KSU_EXTENSION_IO:
+-	case KSU_EXTENSION_WIPE:
+ 		break;
+-
+-	default:
+-		return -EINVAL;
+ 	}
+ 
+-	entry = ksu_extension_find(cmd.id);
+-	if (!entry)
+-		return -EOPNOTSUPP;
+-
+-	switch (cmd.op) {
+ 	case KSU_EXTENSION_GET:
+-		cmd.supported = entry->caps;
++		ret = ksu_extension_get(cmd.id, cmd.api_version, &value, &caps);
++		if (ret)
++			return ret;
++
++		cmd.value = value;
++		cmd.supported = caps;
++		cmd.api_version = KSU_EXTENSION_API_VERSION;
+ 		break;
+ 
+ 	case KSU_EXTENSION_SET:
+-	case KSU_EXTENSION_WIPE:
+-		// KPM has no sticky state and nothing to wipe.
+-		ret = -EOPNOTSUPP;
++		ret = ksu_extension_set(cmd.id, cmd.api_version, cmd.value);
++		if (ret)
++			return ret;
++
++		/* Round-trip the post-set state, as upstream does: a manager
++		 * that just wrote value=1 wants to see "supported" back.  A
++		 * failing GET only means there is no get callback, so it must
++		 * not fail the write. */
++		caps = 0;
++		value = 0;
++		(void)ksu_extension_get(cmd.id, KSU_EXTENSION_API_VERSION, &value,
++					&caps);
++		cmd.value = value;
++		cmd.supported = caps;
++		cmd.api_version = KSU_EXTENSION_API_VERSION;
+ 		break;
+ 
+ 	case KSU_EXTENSION_IO:
+-#ifdef CONFIG_KPM
+-		if (cmd.id == KSU_EXTENSION_KPM) {
+-			ret = do_kpm(u64_to_user_ptr(cmd.user_ptr));
+-			break;
+-		}
+-#endif
+-		ret = -EOPNOTSUPP;
+-		break;
++		return ksu_extension_io(cmd.id, cmd.api_version,
++					u64_to_user_ptr(cmd.user_ptr));
++
++	case KSU_EXTENSION_WIPE:
++		return ksu_extension_wipe(cmd.id, cmd.api_version);
++
++	default:
++		return -EINVAL;
+ 	}
+ 
+-reply:
+ 	if (copy_to_user(arg, &cmd, sizeof(cmd)))
+ 		return -EFAULT;
+-	return ret;
++
++	return 0;
+ }
+diff --git a/drivers/kernelsu/extension/extension.h b/drivers/kernelsu/extension/extension.h
+index 669a5447..e6c03c19 100644
+--- a/drivers/kernelsu/extension/extension.h
++++ b/drivers/kernelsu/extension/extension.h
+@@ -5,8 +5,64 @@
+ #include <linux/types.h>
+ #include <linux/uaccess.h>
+ 
+-/* The unified extension ioctl of SukiSU-Nova.  Only the KPM handler is
+- * registered, the other extension ids answer -EOPNOTSUPP. */
++#include "uapi/extension.h"
++
++/*
++ * The extension registry.
++ *
++ * Every extension owns one u32 id (enum ksu_extension_id of uapi/extension.h)
++ * and is described by one struct ksu_extension_handler.  A handler only fills
++ * in the callbacks it implements: an operation whose callback is NULL answers
++ * -EOPNOTSUPP, exactly like an operation for an id that was never registered.
++ *
++ * The registry is populated once from ksu_extension_init(); registering at
++ * runtime exists so that a new extension is a single extra call (plus its own
++ * translation unit and one Kbuild line), not so that the tree grows a module
++ * loader.
++ */
++
++/* Value-flavoured callbacks: KSU_EXTENSION_GET / KSU_EXTENSION_SET. */
++struct ksu_extension_handler_ops {
++	int (*get)(u32 extension_id, u64 *value);
++	int (*set)(u32 extension_id, u64 value);
++};
++
++/* IO-flavoured callback: KSU_EXTENSION_IO, receives cmd.user_ptr verbatim. */
++typedef int (*ksu_extension_io_fn)(u32 extension_id, void __user *arg);
++
++/* KSU_EXTENSION_WIPE: drop the runtime state of the extension. */
++typedef int (*ksu_extension_wipe_fn)(u32 extension_id);
++
++struct ksu_extension_handler {
++	u32 extension_id;
++	const char *name;
++	u32 caps;
++	u32 min_api_version;
++	const struct ksu_extension_handler_ops *ops;
++	ksu_extension_io_fn io_handler;
++	ksu_extension_wipe_fn wipe;
++};
++
++/* The unified extension ioctl (KSU_IOCTL_EXTENSION). */
+ int ksu_extension_ioctl(void __user *arg);
+ 
++/* Registry management.  Both are safe to call before ksu_extension_init(). */
++int ksu_register_extension_handler(const struct ksu_extension_handler *handler);
++void ksu_unregister_extension_handler(u32 extension_id);
++
++/*
++ * The operations behind KSU_EXTENSION_{GET,SET,IO,WIPE}.  They are exported so
++ * that the dispatcher (and, later, in-kernel users such as the version spoof
++ * of KSU_IOCTL_GET_INFO) can call them without building a ksu_extension_cmd.
++ */
++int ksu_extension_get(u32 extension_id, u32 caller_api_version, u64 *value,
++		      u32 *caps);
++int ksu_extension_set(u32 extension_id, u32 caller_api_version, u64 value);
++int ksu_extension_io(u32 extension_id, u32 caller_api_version, void __user *arg);
++int ksu_extension_wipe(u32 extension_id, u32 caller_api_version);
++int ksu_extension_enumerate(u32 index, struct ksu_extension_desc *desc);
++
++void ksu_extension_init(void);
++void ksu_extension_exit(void);
++
+ #endif /* __KSU_H_EXTENSION_EXTENSION */
+diff --git a/drivers/kernelsu/extension/susfs_extension.c b/drivers/kernelsu/extension/susfs_extension.c
+new file mode 100644
+index 00000000..475b2b6e
+--- /dev/null
++++ b/drivers/kernelsu/extension/susfs_extension.c
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The "susfs" extension entry.
++ *
++ * The vendor tree already carries a working SUSFS (include/linux/susfs.h and
++ * fs/susfs.c): the manager only has to learn that the kernel speaks SUSFS, all
++ * of the actual configuration keeps going through the legacy SUSFS interface.
++ * The handler therefore only answers KSU_EXTENSION_GET and advertises the
++ * KSU_EXTENSION_FLAG_REBOOT capability (its settings are written to a file and
++ * only take effect after the next boot); KSU_EXTENSION_SET, KSU_EXTENSION_IO
++ * and KSU_EXTENSION_WIPE have no callback and answer -EOPNOTSUPP.
++ *
++ * Nothing here touches the SUSFS implementation itself.
++ */
++#include <linux/errno.h>
++#include <linux/types.h>
++
++#include "extension/susfs_extension.h"
++#include "uapi/extension.h"
++
++static int ksu_extension_susfs_get(u32 extension_id, u64 *value)
++{
++	(void)extension_id;
++
++	/* 0 means "the kernel handles the SUSFS side itself": the vendor tree
++	 * has no SUSFS state that userspace would need to mirror. */
++	*value = 0;
++	return 0;
++}
++
++static const struct ksu_extension_handler_ops ksu_extension_susfs_ops = {
++	.get = ksu_extension_susfs_get,
++	.set = NULL,
++};
++
++const struct ksu_extension_handler ksu_extension_susfs_handler = {
++	.extension_id = KSU_EXTENSION_SUSFS,
++	.name = "susfs",
++	.caps = KSU_EXTENSION_FLAG_REBOOT,
++	.min_api_version = 0,
++	.ops = &ksu_extension_susfs_ops,
++	.io_handler = NULL,
++	.wipe = NULL,
++};
+diff --git a/drivers/kernelsu/extension/susfs_extension.h b/drivers/kernelsu/extension/susfs_extension.h
+new file mode 100644
+index 00000000..77c40718
+--- /dev/null
++++ b/drivers/kernelsu/extension/susfs_extension.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_SUSFS
++#define __KSU_H_EXTENSION_SUSFS
++
++#include "extension/extension.h"
++
++/* The "susfs" extension entry, registered by ksu_extension_init(). */
++extern const struct ksu_extension_handler ksu_extension_susfs_handler;
++
++#endif /* __KSU_H_EXTENSION_SUSFS */
+diff --git a/drivers/kernelsu/extension/umount_paths.c b/drivers/kernelsu/extension/umount_paths.c
+new file mode 100644
+index 00000000..3a0858a8
+--- /dev/null
++++ b/drivers/kernelsu/extension/umount_paths.c
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The "umount_paths" extension entry.
++ *
++ * The vendor tree already implements the umount list itself: feature/
++ * kernel_umount.c owns mount_list/mount_list_lock and the legacy
++ * KSU_IOCTL_ADD_TRY_UMOUNT ioctl mutates it (WIPE/ADD/DEL).  The manager only
++ * needs a way to *read* the list through the extension ABI, so this handler
++ * implements KSU_UMOUNT_IO_OP_LIST and nothing else:
++ *
++ *   - ADD and DEL keep going through the legacy ioctl; implementing them here
++ *     too would duplicate do_add_try_umount() for no gain.
++ *   - WIPE has no callback either (KSU_EXTENSION_WIPE answers
++ *     -EOPNOTSUPP); the manager wipes through the legacy ioctl as before.
++ *
++ * The kernel SUSFS implementation is not touched by any of this.
++ */
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include "extension/umount_paths.h"
++#include "feature/kernel_umount.h"
++#include "uapi/extension.h"
++
++/* One line per entry: the path (up to 256 bytes, see add_try_umount()), a
++ * tab and the flags. */
++#define EXT_UMOUNT_ENTRY_OVERHEAD 32
++
++/* Ceiling for the userspace provided buffer: the list is a debug aid, a 1 MiB
++ * answer is already far beyond anything usable. */
++#define EXT_UMOUNT_MAX_SIZE (1024 * 1024)
++
++#define EXT_UMOUNT_HEADER "Mount Point\tFlags\n----------\t-----\n"
++
++static int ksu_extension_umount_paths_list(const struct ksu_list_try_umount_cmd *cmd)
++{
++	struct mount_entry *entry;
++	size_t size, len;
++	char *buf;
++	bool truncated = false;
++	int ret = 0;
++
++	if (!cmd->arg || !cmd->buf_size)
++		return -EINVAL;
++
++	/* The buffer is userspace's: size ourselves by what it offered, but
++	 * cap it so a large buf_size cannot turn an ioctl into an order-10
++	 * allocation. */
++	size = cmd->buf_size;
++	if (size > EXT_UMOUNT_MAX_SIZE)
++		return -EINVAL;
++	if (size < sizeof(EXT_UMOUNT_HEADER))
++		return -EINVAL;
++
++	buf = kvmalloc(size, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	/* scnprintf() returns what it wanted to write; the header is
++	 * unconditional because size >= sizeof(header) above. */
++	len = scnprintf(buf, size, EXT_UMOUNT_HEADER);
++
++	down_read(&mount_list_lock);
++	list_for_each_entry(entry, &mount_list, list) {
++		size_t needed;
++
++		if (!entry->umountable)
++			continue;
++
++		needed = strlen(entry->umountable) + EXT_UMOUNT_ENTRY_OVERHEAD;
++
++		/* Only ever emit whole lines and always keep room for the
++		 * trailing NUL, so the buffer userspace reads back is a valid
++		 * string even when the answer did not fit. */
++		if (len + needed > size - 1) {
++			truncated = true;
++			break;
++		}
++
++		len += scnprintf(buf + len, size - len, "%s\t%u\n",
++				 entry->umountable, entry->flags);
++	}
++	up_read(&mount_list_lock);
++
++	buf[len] = '\0';
++
++	if (truncated)
++		pr_debug("extension: umount list truncated to %zu bytes\n", len);
++
++	if (copy_to_user(u64_to_user_ptr(cmd->arg), buf, len + 1))
++		ret = -EFAULT;
++
++	kvfree(buf);
++	return ret;
++}
++
++static int ksu_extension_umount_paths_io(u32 extension_id, void __user *arg)
++{
++	struct ksu_extension_umount_cmd cmd;
++
++	(void)extension_id;
++
++	if (copy_from_user(&cmd, arg, sizeof(cmd)))
++		return -EFAULT;
++
++	switch (cmd.op) {
++	case KSU_UMOUNT_IO_OP_LIST:
++		return ksu_extension_umount_paths_list(&cmd.payload.list);
++
++	case KSU_UMOUNT_IO_OP_ADD:
++	case KSU_UMOUNT_IO_OP_DEL:
++		/* Deliberately not implemented: the legacy
++		 * KSU_IOCTL_ADD_TRY_UMOUNT ioctl already does this, and two
++		 * writers to mount_list would be one too many. */
++		return -EOPNOTSUPP;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++const struct ksu_extension_handler ksu_extension_umount_paths_handler = {
++	.extension_id = KSU_EXTENSION_UMOUNT_PATHS,
++	.name = "umount_paths",
++	.caps = 0,
++	.min_api_version = 0,
++	.ops = NULL,
++	.io_handler = ksu_extension_umount_paths_io,
++	.wipe = NULL,
++};
+diff --git a/drivers/kernelsu/extension/umount_paths.h b/drivers/kernelsu/extension/umount_paths.h
+new file mode 100644
+index 00000000..7e03a99e
+--- /dev/null
++++ b/drivers/kernelsu/extension/umount_paths.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_UMOUNT_PATHS
++#define __KSU_H_EXTENSION_UMOUNT_PATHS
++
++#include "extension/extension.h"
++
++/* The "umount_paths" extension entry, registered by ksu_extension_init(). */
++extern const struct ksu_extension_handler ksu_extension_umount_paths_handler;
++
++#endif /* __KSU_H_EXTENSION_UMOUNT_PATHS */
+diff --git a/drivers/kernelsu/extension/version_spoof.c b/drivers/kernelsu/extension/version_spoof.c
+new file mode 100644
+index 00000000..7672dba4
+--- /dev/null
++++ b/drivers/kernelsu/extension/version_spoof.c
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The "version_spoof" extension entry.
++ *
++ * KernelSU reports its own version through KSU_IOCTL_GET_INFO,
++ * KSU_IOCTL_GET_INFO_LEGACY and (through the extension ABI) the full version
++ * string that KSU_IOCTL_GET_FULL_VERSION returns.  This extension lets the
++ * manager override those answers without rebuilding the kernel, which is what
++ * "spoof my kernel version to 3.0.0" needs.
++ *
++ * Overrides are deliberately isolated from the build constants: nothing here
++ * writes KERNEL_SU_VERSION or KSU_VERSION_FULL, the dispatcher calls the
++ * apply_* helpers on a stack copy right before copy_to_user().
++ *
++ * The state lives in memory only: a reboot (or KSU_EXTENSION_WIPE) drops every
++ * override, which is why the handler has no PERSIST capability.
++ */
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include "extension/version_spoof.h"
++#include "ksu.h"
++#include "uapi/extension.h"
++
++struct version_spoof_state {
++	u32 mask;
++	u32 working_version;
++	u32 uapi_version;
++	char full_version[sizeof(((struct ksu_version_spoof_cmd *)0)->full_version)];
++};
++
++static DEFINE_MUTEX(version_spoof_lock);
++static struct version_spoof_state version_spoof;
++
++static int version_spoof_apply(const struct ksu_version_spoof_cmd *cmd)
++{
++	/* Only the bits this ABI defines may be written; a manager that
++	 * speaks a newer mask has to say so through min_api_version. */
++	if (cmd->mask & ~KSU_VERSION_SPOOF_MASK_ALL)
++		return -EINVAL;
++
++	/* A full version string without a terminator cannot be reported
++	 * through the 255 byte answer, so refuse it instead of truncating. */
++	if ((cmd->mask & KSU_VERSION_SPOOF_FULL_VERSION) &&
++	    !memchr(cmd->full_version, '\0', sizeof(cmd->full_version)))
++		return -EINVAL;
++
++	mutex_lock(&version_spoof_lock);
++
++	/* The mask is replaced as a whole, as upstream does: a SET that only
++	 * names the working version clears the full-version override. */
++	version_spoof.mask = cmd->mask;
++	version_spoof.working_version = cmd->working_version;
++	version_spoof.uapi_version = cmd->uapi_version;
++	memset(version_spoof.full_version, 0, sizeof(version_spoof.full_version));
++	if (cmd->mask & KSU_VERSION_SPOOF_FULL_VERSION)
++		strscpy(version_spoof.full_version, cmd->full_version,
++			sizeof(version_spoof.full_version));
++
++	mutex_unlock(&version_spoof_lock);
++	return 0;
++}
++
++int ksu_extension_version_spoof_io(u32 extension_id, void __user *arg)
++{
++	struct ksu_version_spoof_cmd cmd = { 0 };
++	int ret = 0;
++
++	(void)extension_id;
++
++	if (!arg)
++		return -EFAULT;
++	if (copy_from_user(&cmd, arg, sizeof(cmd)))
++		return -EFAULT;
++
++	switch (cmd.op) {
++	case KSU_VERSION_SPOOF_IO_GET:
++		mutex_lock(&version_spoof_lock);
++		cmd.mask = version_spoof.mask;
++		cmd.working_version = version_spoof.mask & KSU_VERSION_SPOOF_WORKING_VERSION
++					      ? version_spoof.working_version
++					      : KERNEL_SU_VERSION;
++		cmd.uapi_version = version_spoof.mask & KSU_VERSION_SPOOF_UAPI_VERSION
++					   ? version_spoof.uapi_version
++					   : KERNEL_SU_UAPI_VERSION;
++		if (version_spoof.mask & KSU_VERSION_SPOOF_FULL_VERSION)
++			strscpy(cmd.full_version, version_spoof.full_version,
++				sizeof(cmd.full_version));
++		else
++			strscpy(cmd.full_version, KSU_VERSION_FULL,
++				sizeof(cmd.full_version));
++		cmd.default_working_version = KERNEL_SU_VERSION;
++		cmd.default_uapi_version = KERNEL_SU_UAPI_VERSION;
++		strscpy(cmd.default_full_version, KSU_VERSION_FULL,
++			sizeof(cmd.default_full_version));
++		mutex_unlock(&version_spoof_lock);
++
++		if (copy_to_user(arg, &cmd, sizeof(cmd)))
++			return -EFAULT;
++		break;
++
++	case KSU_VERSION_SPOOF_IO_SET:
++		ret = version_spoof_apply(&cmd);
++		break;
++
++	case KSU_VERSION_SPOOF_IO_RESET:
++		mutex_lock(&version_spoof_lock);
++		memset(&version_spoof, 0, sizeof(version_spoof));
++		mutex_unlock(&version_spoof_lock);
++		break;
++
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	return ret;
++}
++
++int ksu_extension_version_spoof_wipe(u32 extension_id)
++{
++	(void)extension_id;
++
++	mutex_lock(&version_spoof_lock);
++	memset(&version_spoof, 0, sizeof(version_spoof));
++	mutex_unlock(&version_spoof_lock);
++	return 0;
++}
++
++void ksu_version_spoof_apply_info(struct ksu_get_info_cmd *cmd)
++{
++	mutex_lock(&version_spoof_lock);
++	if (version_spoof.mask & KSU_VERSION_SPOOF_WORKING_VERSION)
++		cmd->version = version_spoof.working_version;
++	if (version_spoof.mask & KSU_VERSION_SPOOF_UAPI_VERSION)
++		cmd->uapi_version = version_spoof.uapi_version;
++	mutex_unlock(&version_spoof_lock);
++}
++
++void ksu_version_spoof_apply_info_legacy(struct ksu_get_info_legacy_cmd *cmd)
++{
++	mutex_lock(&version_spoof_lock);
++	if (version_spoof.mask & KSU_VERSION_SPOOF_WORKING_VERSION)
++		cmd->version = version_spoof.working_version;
++	mutex_unlock(&version_spoof_lock);
++}
++
++void ksu_version_spoof_apply_full_version(char *buf, size_t size)
++{
++	mutex_lock(&version_spoof_lock);
++	if (version_spoof.mask & KSU_VERSION_SPOOF_FULL_VERSION)
++		strscpy(buf, version_spoof.full_version, size);
++	mutex_unlock(&version_spoof_lock);
++}
++
++const struct ksu_extension_handler ksu_extension_version_spoof_handler = {
++	.extension_id = KSU_EXTENSION_VERSION_SPOOF,
++	.name = "version_spoof",
++	.caps = 0,
++	.min_api_version = 0,
++	.ops = NULL,
++	.io_handler = ksu_extension_version_spoof_io,
++	.wipe = ksu_extension_version_spoof_wipe,
++};
+diff --git a/drivers/kernelsu/extension/version_spoof.h b/drivers/kernelsu/extension/version_spoof.h
+new file mode 100644
+index 00000000..01e5614c
+--- /dev/null
++++ b/drivers/kernelsu/extension/version_spoof.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_H_EXTENSION_VERSION_SPOOF
++#define __KSU_H_EXTENSION_VERSION_SPOOF
++
++#include <linux/types.h>
++#include <linux/uaccess.h>
++
++#include "extension/extension.h"
++#include "uapi/supercall.h"
++
++/* The "version_spoof" extension entry, registered by ksu_extension_init(). */
++extern const struct ksu_extension_handler ksu_extension_version_spoof_handler;
++
++/* KSU_VERSION_SPOOF_IO_GET/SET/RESET, called from the extension dispatcher. */
++int ksu_extension_version_spoof_io(u32 extension_id, void __user *arg);
++
++/* KSU_EXTENSION_WIPE, called from the extension dispatcher. */
++int ksu_extension_version_spoof_wipe(u32 extension_id);
++
++/* Overwrite the answer of KSU_IOCTL_GET_INFO / GET_INFO_LEGACY before it is
++ * copied out, and the string of KSU_IOCTL_GET_FULL_VERSION.  They are no-ops
++ * until userspace sets an override. */
++void ksu_version_spoof_apply_info(struct ksu_get_info_cmd *cmd);
++void ksu_version_spoof_apply_info_legacy(struct ksu_get_info_legacy_cmd *cmd);
++void ksu_version_spoof_apply_full_version(char *buf, size_t size);
++
++#endif /* __KSU_H_EXTENSION_VERSION_SPOOF */
+diff --git a/drivers/kernelsu/include/ksu.h b/drivers/kernelsu/include/ksu.h
+index 7f2870a8..d0af2a19 100644
+--- a/drivers/kernelsu/include/ksu.h
++++ b/drivers/kernelsu/include/ksu.h
+@@ -7,6 +7,13 @@
+ 
+ #define KERNEL_SU_VERSION KSU_VERSION
+ 
++/* The human readable version of this build, reported through
++ * KSU_IOCTL_GET_FULL_VERSION: "v<version>-<sha>@<branch>".  Kbuild defines it
++ * from git; keep a fallback so that a build outside a git tree still links. */
++#ifndef KSU_VERSION_FULL
++#define KSU_VERSION_FULL "unknown"
++#endif
++
+ extern struct cred *ksu_cred;
+ extern bool allow_shell;
+ extern struct selinux_policy *backup_sepolicy;
+diff --git a/drivers/kernelsu/supercall/dispatch.c b/drivers/kernelsu/supercall/dispatch.c
+index cf92b178..75e6ddd1 100644
+--- a/drivers/kernelsu/supercall/dispatch.c
++++ b/drivers/kernelsu/supercall/dispatch.c
+@@ -10,6 +10,7 @@
+ #include "uapi/supercall.h"
+ #include "uapi/extension.h"
+ #include "extension/extension.h"
++#include "extension/version_spoof.h"
+ #include "../infra/symbol_resolver.h"
+ #include "supercall/internal.h"
+ #include "arch.h" // IWYU pragma: keep
+@@ -170,6 +171,7 @@ static int do_get_info(void __user *arg)
+ #endif
+     cmd.features = KSU_FEATURE_MAX;
+     cmd.uapi_version = KERNEL_SU_UAPI_VERSION;
++    ksu_version_spoof_apply_info(&cmd);
+ 
+     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
+         pr_err("get_version: copy_to_user failed\n");
+@@ -194,6 +196,7 @@ static int do_get_info_legacy(void __user *arg)
+     cmd.flags |= KSU_GET_INFO_FLAG_PR_BUILD;
+ #endif
+     cmd.features = KSU_FEATURE_MAX;
++    ksu_version_spoof_apply_info_legacy(&cmd);
+ 
+     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
+         pr_err("get_version: copy_to_user failed\n");
+@@ -203,6 +206,24 @@ static int do_get_info_legacy(void __user *arg)
+     return 0;
+ }
+ 
++// KSU_IOCTL_GET_FULL_VERSION: the human readable version of this build.  Both
++// the build constant and the version_spoof override feed the answer, so the
++// manager sees a spoofed string here as well as in the numeric version.
++static int do_get_full_version(void __user *arg)
++{
++    struct ksu_get_full_version_cmd cmd = { 0 };
++
++    strscpy(cmd.version_full, KSU_VERSION_FULL, sizeof(cmd.version_full));
++    ksu_version_spoof_apply_full_version(cmd.version_full, sizeof(cmd.version_full));
++
++    if (copy_to_user(arg, &cmd, sizeof(cmd))) {
++        pr_err("get_full_version: copy_to_user failed\n");
++        return -EFAULT;
++    }
++
++    return 0;
++}
++
+ static int do_report_event(void __user *arg)
+ {
+     static bool services_started = false;
+@@ -895,6 +916,12 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
+         .handler = do_get_info_legacy,
+         .perm_check = always_allow
+     },
++    {
++        .cmd = KSU_IOCTL_GET_FULL_VERSION,
++        .name = "GET_FULL_VERSION",
++        .handler = do_get_full_version,
++        .perm_check = always_allow
++    },
+     {
+         .cmd = KSU_IOCTL_REPORT_EVENT,
+         .name = "REPORT_EVENT",
+diff --git a/drivers/uapi/extension.h b/drivers/uapi/extension.h
+index 764700e8..5b262cc0 100644
+--- a/drivers/uapi/extension.h
++++ b/drivers/uapi/extension.h
+@@ -4,10 +4,14 @@
+  *
+  * The vendor tree ships a KernelSU core that predates the extension
+  * subsystem, so this header carries the ABI verbatim from
+- * SukiSU-Nova/SukiSU-Nova (uapi/extension.h).  Only the parts that
+- * the KPM feature needs are kept; the other extension ids stay
+- * reserved so that a future port can fill them in without moving the
+- * ids around.
++ * SukiSU-Nova/SukiSU-Nova (uapi/extension.h).  The extension ids and
++ * the dispatcher are shared by every handler; the per-extension
++ * payloads below are defined next to the ids, in one place, so that a
++ * handler never invents a private layout of its own.
++ *
++ * Extension ids without a handler (cpu_spoof, dynamic_manager) are
++ * reserved: a future patch registers them without moving the ids of
++ * the handlers that already speak this ABI.
+  *
+  * The layout of struct ksu_extension_cmd is the ABI-2 one: the
+  * "reserved" slot of ABI 1 became "api_version", so the struct is 32
+@@ -19,6 +23,8 @@
+ #include <linux/ioctl.h>
+ #include <linux/types.h>
+ 
++#include "uapi/supercall.h"
++
+ /* The extension ids, as in enum ksu_extension_id upstream. */
+ enum ksu_extension_id {
+ 	KSU_EXTENSION_KPM = 0,
+@@ -75,6 +81,29 @@ struct ksu_extension_cmd {
+ 	__u64 user_ptr;    /* opaque user pointer, in (for KSU_EXTENSION_IO) */
+ };
+ 
++/* ------------------------------------------------------- umount_paths */
++/* KSU_EXTENSION_IO payload for the umount_paths extension.  The legacy
++ * KSU_IOCTL_ADD_TRY_UMOUNT ioctl keeps handling WIPE/ADD/DEL; the
++ * extension only lists the paths, which is why only the LIST payload
++ * carries a buffer. */
++#define KSU_UMOUNT_IO_OP_ADD 1u
++#define KSU_UMOUNT_IO_OP_DEL 2u
++#define KSU_UMOUNT_IO_OP_LIST 3u
++
++struct ksu_list_try_umount_cmd {
++	__aligned_u64 arg; /* user buffer, out */
++	__u32 buf_size;    /* size of that buffer, in */
++};
++
++struct ksu_extension_umount_cmd {
++	__u32 op; /* KSU_UMOUNT_IO_OP_* */
++	__u32 reserved;
++	union {
++		struct ksu_add_try_umount_cmd add;
++		struct ksu_list_try_umount_cmd list;
++	} payload;
++};
++
+ /* --------------------------------------------------------------- KPM */
+ /* The KPM control opcodes, as in uapi/extension.h upstream. */
+ #define SUKISU_KPM_LOAD 1u
+@@ -100,6 +129,34 @@ struct ksu_kpm_load_event_cmd {
+ 	__aligned_u64 event;
+ };
+ 
++/* ------------------------------------------------------ version_spoof */
++/* KSU_EXTENSION_IO payload for the version_spoof extension. */
++#define KSU_VERSION_SPOOF_IO_GET 1u
++#define KSU_VERSION_SPOOF_IO_SET 2u
++#define KSU_VERSION_SPOOF_IO_RESET 3u
++
++/* Which fields a SET carries (and, in the GET answer, which fields are
++ * currently overridden). */
++#define KSU_VERSION_SPOOF_WORKING_VERSION (1u << 0)
++#define KSU_VERSION_SPOOF_FULL_VERSION (1u << 1)
++#define KSU_VERSION_SPOOF_UAPI_VERSION (1u << 2)
++#define KSU_VERSION_SPOOF_MASK_ALL                                          \
++	(KSU_VERSION_SPOOF_WORKING_VERSION | KSU_VERSION_SPOOF_FULL_VERSION | \
++	 KSU_VERSION_SPOOF_UAPI_VERSION)
++
++struct ksu_version_spoof_cmd {
++	__u32 op; /* KSU_VERSION_SPOOF_IO_* */
++	__u32 mask; /* KSU_VERSION_SPOOF_* bits, in/out */
++	__u32 working_version;
++	__u32 uapi_version;
++	char full_version[255];
++	/* Defaults of this build, filled in by GET so userspace can offer
++	 * "reset to default" without knowing the kernel version. */
++	__u32 default_working_version;
++	__u32 default_uapi_version;
++	char default_full_version[255];
++};
++
+ /* IOCTL command: one ioctl, extension handlers are enumerated above. */
+ static const __u32 KSU_IOCTL_EXTENSION =
+ 	_IOC(_IOC_READ | _IOC_WRITE, 'K', 300, sizeof(struct ksu_extension_cmd));
+diff --git a/drivers/uapi/supercall.h b/drivers/uapi/supercall.h
+index 25a535ae..3dc48744 100644
+--- a/drivers/uapi/supercall.h
++++ b/drivers/uapi/supercall.h
+@@ -44,6 +44,13 @@ struct ksu_get_info_legacy_cmd {
+     __u32 features; /* Output: max feature ID supported */
+ };
+ 
++/* The full version string of this build (KSU_VERSION_FULL, e.g.
++ * "v3.0.0-abcdef12@lineage-23.2").  The 32 bit version field of
++ * ksu_get_info_cmd cannot carry it, so it has an ioctl of its own. */
++struct ksu_get_full_version_cmd {
++    char version_full[255]; /* Output: null-terminated version string */
++};
++
+ struct ksu_report_event_cmd {
+     __u32 event; /* Input: EVENT_POST_FS_DATA, EVENT_BOOT_COMPLETED, etc. */
+ };
+@@ -162,6 +169,7 @@ static const __u32 KSU_IOCTL_GRANT_ROOT = _IOC(_IOC_NONE, 'K', 1, 0);
+ static const __u32 KSU_IOCTL_GET_INFO = _IOR('K', 2, struct ksu_get_info_cmd);
+ /* deprecated */
+ static const __u32 KSU_IOCTL_GET_INFO_LEGACY = _IOC(_IOC_READ, 'K', 2, 0);
++static const __u32 KSU_IOCTL_GET_FULL_VERSION = _IOC(_IOC_READ, 'K', 100, 0);
+ static const __u32 KSU_IOCTL_REPORT_EVENT = _IOC(_IOC_WRITE, 'K', 3, 0);
+ static const __u32 KSU_IOCTL_SET_SEPOLICY = _IOC(_IOC_READ | _IOC_WRITE, 'K', 4, 0);
+ static const __u32 KSU_IOCTL_CHECK_SAFEMODE = _IOC(_IOC_READ, 'K', 5, 0);
