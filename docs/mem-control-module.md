@@ -12,8 +12,8 @@ v2.1.0 起模块**独占 zram 管理**：主压缩器（`comp_algorithm`）和�
 不再需要单独的 `zram-multicomp` 模块。
 
 - 模块 id：`mem_control`
-- 版本：`v2.1.2`（versionCode 212）
-- 安装包：`artifacts/mem_control-v2.1.2.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 版本：`v2.1.4`（versionCode 214）
+- 安装包：`artifacts/mem_control-v2.1.4.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
 - 持久化语义：**应用即持久化**，开机自动恢复当前配置，没有单独的「开机自动应用」开关。
   两类设置互相独立：WSF/swappiness 的锁由 `ENABLED` 控制，「取消固定」只解除它们；
   压缩器、冷页参数与 zstd 等级只要存过就在开机时恢复，清掉要用 zram 卡的
@@ -498,6 +498,14 @@ KERNEL_ID=''
 | 没改过设置，顶部却一直提示「已保存的压缩器组合与内核当前生效值不一致」 | 解锁后 `ZRAM_ALGO2` 为空，而内核当前二级仍是 `zstd`，UI 用 `(cfgSecondary \|\| "") !== secActive` 比较，空值永远判成不一致 | 只有存过主压缩器时才比较二级；空值表示「没要二级」，不算待应用 |
 | 点过「取消固定」后冷页 daemon 变成未运行 | `unlock` 清空 `ZRAM_ALGO`/`ZRAM_ALGO2`/`ZSTD_LEVEL` 并 `stop_daemon`，而 daemon 又依赖 `ENABLED=1` | 两类设置解耦：`unlock` 只解除 WSF/swappiness 锁；压缩器/等级由新的 `zram-reset` 清除；daemon 只看二级压缩器是否配置 |
 | 装好模块什么都没做，开机 WSF 就被固定成 150 | 默认配置 `ENABLED=1` | 默认 `ENABLED=0`，用户点「应用并固定」才置 1 |
+
+### v2.1.4（2026-12-09，小米 15 / 6.6.144-android15-8-4k）
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 「清除压缩器设置」不清 zstd 等级，卡片里还是旧值 | `cmd_zram_reset` 只清了保存键，没有写 `/sys/module/zstd/parameters/comp_level` | 重置时若 zstd 存在就写回默认 3 |
+| 「取消固定」后 swappiness 停在 150 这类提高值 | `unlock_lock` 只恢复 WSF，swappiness 只解绑不写回 | 恢复 `SWAPPINESS_DEFAULT=100`（内核/Android 默认），config 同步写 100 |
+| 「清除压缩器设置」按钮混在应用按钮旁边 | 破坏性操作与常规操作同排，误触代价大 | 移到卡片最底部，`btn-danger` 红色、整行宽，并加说明框 |
 
 ### v2.1.2（2026-12-09，小米 15 / 6.6.144-android15-8-4k）
 

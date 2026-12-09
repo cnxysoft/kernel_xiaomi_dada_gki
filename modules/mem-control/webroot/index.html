@@ -573,7 +573,14 @@
 
     <div class="actions" style="grid-template-columns:1fr;">
       <button class="btn btn-primary" id="btnZramApply" disabled>应用</button>
-      <button class="btn btn-secondary" id="btnZramReset" disabled>清除压缩器设置</button>
+    </div>
+
+    <div class="sect" style="margin-top:14px;">
+      <button class="btn btn-danger" id="btnZramReset" disabled style="width:100%;">清除压缩器设置（恢复内核默认）</button>
+      <div class="info-box" style="margin-top:10px;margin-bottom:0;">
+        这是压缩设置层面的「全部还原」：主压缩器回到内核默认、二级压缩器清空、冷页 daemon 停止、zstd 等级回到 3。
+        在线设备会被重建，<b>swap 内容会被丢弃</b>；WSF / swappiness 的固定不受影响。
+      </div>
     </div>
   </div>
 
@@ -641,7 +648,7 @@
   </div>
 
   <div class="foot">
-    Mem Control v2.1.0 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
+    Mem Control v2.1.4 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
     WSF 锁：写入静默成功、内核值保持锁定、随时可解锁 · 应用即持久化，取消即还原
   </div>
 </div>
@@ -880,6 +887,13 @@
     if (prioEl) {
       prioEl.disabled = !present || !secSupported || !secChoice;
       if (!prioEl.disabled) prioEl.value = String(pickedPrio);
+      if (!prioEl.dataset.wired) {
+        prioEl.dataset.wired = "1";
+        prioEl.addEventListener("change", () => {
+          pickedPrio = prioEl.value;
+          renderZram(lastState || {});
+        });
+      }
     }
 
     const badge = $("zramBadge");
@@ -1174,10 +1188,16 @@
   }
 
   async function doZramReset() {
+    const st0 = lastState || {};
+    const zr = st0.zram || {};
+    const usedMiB = (Number(zr.orig_data_size) || 0) / 1048576;
+    const initialized = Number(zr.initialized) === 1;
     const ok = window.confirm(
-      "清除已保存的压缩器设置？\n\n" +
-      "这会删除保存的主/二级压缩器与 zstd 等级，并停止冷页重压缩 daemon。\n\n" +
-      "当前正在运行的 zram 不受影响（继续用现有压缩器），下次开机会回到内核默认。\n\n" +
+      "清除压缩器设置并回到内核默认？\n\n" +
+      "主压缩器回到内核默认、二级压缩器清空，冷页重压缩 daemon 停止，zstd 等级回到 3，保存的设置一并删除。\n\n" +
+      (initialized
+        ? `这需要重建 zram，会丢弃当前 swap 内容（当前已存 ${usedMiB.toFixed(0)} MiB）。\n\n`
+        : "") +
       "WSF / swappiness 的固定不受影响。\n\n确定继续？"
     );
     if (!ok) return;
@@ -1190,7 +1210,8 @@
       pickedLevel = "";
       recompDirty = false;
       render(data, false);
-      toast("已清除压缩器设置，冷页 daemon 已停止");
+      const got = data.zram || {};
+      toast(`${initialized ? "已回到内核默认压缩器 " + (got.active || "?") + "（swap 内容已丢弃）" : "已清除压缩器设置"} · 二级已清空 · daemon 已停止 · zstd 等级已回到 3`);
     } catch (e) {
       toast("清除失败: " + e.message, true);
     } finally {
