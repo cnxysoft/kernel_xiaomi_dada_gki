@@ -415,35 +415,78 @@ zram_primary_active() {
 	printf '%s' "$ZRAM_ACTIVE"
 }
 
+# The priority of the active secondary slot.  recomp_algorithm marks the slot
+# under its "#N:" line, so N is the priority the kernel is actually using.
+zram_secondary_active_prio() {
+	_raw=$(zram_secondary_raw) || return 1
+	[ -n "$_raw" ] || return 1
+	printf '%s\n' "$_raw" | awk '
+		/^#[0-9]+:/ {
+			if (index($0, "[") > 0) {
+				line = $0
+				sub(/^#/, "", line)
+				sub(/:.*/, "", line)
+				print line
+				exit
+			}
+		}'
+	return 0
+}
+
 # 1 when the idle node exists, i.e. the kernel tracks page access times and
 # can recompress only the cold pages (CONFIG_ZRAM_TRACK_ENTRY_ACTIME).
 zram_idle_supported() {
 	[ -e "$ZRAM_IDLE_FILE" ]
 }
 
-# Best effort undo of a failed rebuild: put the old compressors, the old
-# size and (when it was on) swap back, so a refused switch does not leave
-# the system without swap until the next reboot.
+# Best effort undo of a failed rebuild: put the old compressors (and their
+# priority), the old size and (when it was on) swap back, so a refused switch
+# does not leave the system without swap until the next reboot.
+# $1 = disksize, $2 = 1 when swap was on, $3 = swap device, $4 = old priority.
 zram_recover() {
 	_disk=${1:-0}
 	_swap=${2:-0}
 	_swap_dev=${3:-}
+	_old_prio=${4:-1}
+	is_uint "$_old_prio" && [ "$_old_prio" -ge 1 ] && [ "$_old_prio" -le 3 ] || _old_prio=1
+	# Start from a clean, empty device: a compressor written by the failed
+	# attempt has to be cleared as well, including the case where the old
+	# primary was "kernel default" (there is no value to write back).
+	zram_reset >/dev/null 2>&1 || true
 	if [ -n "$_old_primary" ]; then
-		printf '%s\n' "$_old_primary" >"$ZRAM_ALGO_FILE" 2>/dev/null
+		printf '%s\n' "$_old_primary" >"$ZRAM_ALGO_FILE" 2>/dev/null ||
+			log "zram: recovery could not restore the primary compressor $_old_primary"
 	fi
 	if [ -n "$_old_secondary" ] && zram_secondary_supported; then
-		printf 'algo=%s priority=%s\n' "$_old_secondary" 1 >"$ZRAM_RECOMP_FILE" 2>/dev/null
+		printf 'algo=%s priority=%s\n' "$_old_secondary" "$_old_prio" >"$ZRAM_RECOMP_FILE" 2>/dev/null ||
+			log "zram: recovery could not restore the secondary compressor $_old_secondary"
 	fi
 	if is_pos "$_disk"; then
-		printf '%s\n' "$_disk" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null
+		printf '%s\n' "$_disk" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null ||
+			log "zram: recovery could not restore disksize=$_disk"
 	fi
 	if [ "$_swap" = "1" ] && [ -n "$_swap_dev" ]; then
 		mkswap "$_swap_dev" >/dev/null 2>&1 || true
-		swapon "$_swap_dev" 2>/dev/null && log "zram: swap restored on $_swap_dev"
+		if swapon "$_swap_dev" 2>/dev/null; then
+			log "zram: swap restored on $_swap_dev"
+		else
+			log "zram: recovery could not re-enable swap on $_swap_dev, a reboot is needed"
+		fi
 	fi
 	_new=$(zram_read_disksize)
 	if is_pos "$_disk" && [ "$_new" != "$_disk" ]; then
 		log "zram: recovery could not restore disksize=$_disk (now ${_new:-0})"
+	fi
+	# Read the compressors back: a recovery that silently did nothing is
+	# worse than one that says so.
+	zram_read_algos
+	if [ -n "$_old_primary" ] && [ "$ZRAM_ACTIVE" != "$_old_primary" ]; then
+		log "zram: recovery ended with primary=${ZRAM_ACTIVE:-unknown} instead of $_old_primary"
+	fi
+	if [ -n "$_old_secondary" ] && zram_secondary_supported; then
+		_sec_now=$(zram_secondary_active)
+		[ "$_sec_now" = "$_old_secondary" ] ||
+			log "zram: recovery ended with secondary=${_sec_now:-none} instead of $_old_secondary"
 	fi
 }
 
@@ -466,6 +509,8 @@ zram_rebuild() {
 	# through can be undone.
 	_old_primary=$(zram_primary_active)
 	_old_secondary=$(zram_secondary_active)
+	_old_prio=$(zram_secondary_active_prio)
+	is_uint "$_old_prio" || _old_prio=1
 	if zram_swap_active; then
 		_swap_dev=$(zram_swap_dev)
 		[ -n "$_swap_dev" ] || _swap_dev=/dev/block/zram0
@@ -484,27 +529,27 @@ zram_rebuild() {
 	if [ -n "$_primary" ]; then
 		if ! printf '%s\n' "$_primary" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
 			LAST_ERROR="the kernel refused the primary compressor $_primary"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 	fi
 	if [ -n "$_secondary" ]; then
 		if ! printf 'algo=%s priority=%s\n' "$_secondary" "$_prio" >"$ZRAM_RECOMP_FILE" 2>/dev/null; then
 			LAST_ERROR="the kernel refused the secondary compressor $_secondary"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 	fi
 	if is_pos "$_disk"; then
 		if ! printf '%s\n' "$_disk" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null; then
 			LAST_ERROR="restoring the disksize $_disk failed"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 		_new=$(zram_read_disksize)
 		if [ "$_new" != "$_disk" ]; then
 			LAST_ERROR="the disksize came back as ${_new:-0} instead of $_disk"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 	fi
@@ -512,7 +557,7 @@ zram_rebuild() {
 		mkswap "$_swap_dev" >/dev/null 2>&1 || true
 		if ! swapon "$_swap_dev" 2>/dev/null; then
 			LAST_ERROR="swapon $_swap_dev failed, the swap stays off until the next reboot"
-			zram_recover "$_disk" "$_swap_was" "$_swap_dev"
+			zram_recover "$_disk" "$_swap_was" "$_swap_dev" "$_old_prio"
 			return 1
 		fi
 		log "zram: swap enabled again on $_swap_dev"
@@ -719,6 +764,7 @@ cmd_status() {
 	ZRAM_SECONDARY_SUPPORTED=0
 	ZRAM_SECONDARY_RAW=""
 	ZRAM_SECONDARY_ACTIVE=""
+	ZRAM_SECONDARY_ACTIVE_PRIO=0
 	ZRAM_IDLE=0
 	if [ -d "$ZRAM_DEV" ]; then
 		ZRAM_PRESENT=1
@@ -739,6 +785,9 @@ cmd_status() {
 			ZRAM_SECONDARY_SUPPORTED=1
 			ZRAM_SECONDARY_RAW=$(zram_secondary_raw)
 			ZRAM_SECONDARY_ACTIVE=$(zram_secondary_active)
+			_sec_prio=$(zram_secondary_active_prio)
+			is_uint "$_sec_prio" || _sec_prio=0
+			ZRAM_SECONDARY_ACTIVE_PRIO=$_sec_prio
 		fi
 		zram_idle_supported && ZRAM_IDLE=1
 	fi
@@ -825,6 +874,7 @@ cmd_status() {
     "secondary_supported": $ZRAM_SECONDARY_SUPPORTED,
     "secondary_raw": "$(json_escape "$ZRAM_SECONDARY_RAW")",
     "secondary_active": "$(json_escape "$ZRAM_SECONDARY_ACTIVE")",
+    "secondary_active_prio": $ZRAM_SECONDARY_ACTIVE_PRIO,
     "idle_supported": $ZRAM_IDLE,
     "daemon_running": $ZRAM_DAEMON
   },
@@ -971,7 +1021,13 @@ cmd_zram_reset() {
 	# switch, so it drops the current swap content - which is the only way the
 	# kernel accepts a compressor change on an initialised device.
 	if [ "$_disk" != "0" ]; then
-		zram_rebuild "" "" 1 || fail "$LAST_ERROR"
+		if ! zram_rebuild "" "" 1; then
+			# The setup did not change, so the daemon that was stopped above
+			# has to come back: leaving it dead would silently disable the
+			# cold-page recompression of the still configured secondary.
+			start_daemon || true
+			fail "resetting zram failed: ${LAST_ERROR:-unknown error}. The previous state was restored when possible; reboot if the swap stays off"
+		fi
 	fi
 	# The zstd level belongs to the compressor setup as well: leaving it at
 	# the value the user picked made "cleared" look half-done in the UI.
@@ -980,8 +1036,11 @@ cmd_zram_reset() {
 	fi
 	ZRAM_ALGO_SEL=""
 	ZRAM_ALGO2_SEL=""
+	ZRAM_ALGO2_PRIO=1
 	ZSTD_LEVEL=""
-	save_cfg
+	if ! save_cfg; then
+		fail "zram was reset but $CFG could not be written: the old setup comes back on the next boot"
+	fi
 	log "zram-reset ok: device back on the kernel default compressor, secondary compressor and saved settings cleared"
 	cmd_status
 }
@@ -1022,6 +1081,10 @@ cmd_zram_apply() {
 	case "$_algo" in
 	*[!a-z0-9_-]*) fail "invalid compression algorithm name" ;;
 	esac
+	case "$_reset" in
+	0 | 1) ;;
+	*) fail "the reset flag must be 0 or 1" ;;
+	esac
 	if [ ! -d "$ZRAM_DEV" ]; then
 		fail "no zram device at $ZRAM_DEV"
 	fi
@@ -1032,80 +1095,46 @@ cmd_zram_apply() {
 		fail "$_algo is not offered by this kernel (available: $ZRAM_LIST)"
 	fi
 
-	_old_size=$(zram_read_disksize)
-	is_uint "$_old_size" || _old_size=0
-	_swap_was=0
+	# A reset is only needed on an initialized device: on an empty one the
+	# compressor can be written directly, and resetting it would fail.
+	_cur_size=$(zram_read_disksize)
+	is_uint "$_cur_size" || _cur_size=0
+	[ "$_reset" = "1" ] && [ "$_cur_size" = "0" ] && _reset=0
 
 	if [ "$_reset" = "1" ]; then
-		# A reset throws away everything zram currently holds and it also
-		# resets the compressor to the kernel default, so the algorithm has
-		# to be written again afterwards.  The device must not be in use.
-		if zram_swap_active; then
-			_swap_was=1
-			_swap_dev=$(zram_swap_dev)
-			[ -n "$_swap_dev" ] || _swap_dev=/dev/block/zram0
-			log "zram: swapoff $_swap_dev"
-			if ! swapoff "$_swap_dev" 2>/dev/null; then
-				fail "swapoff $_swap_dev failed, the zram device is still in use"
-			fi
+		# Reuse the one rebuild path: it remembers the size and the swap,
+		# puts them back afterwards and undoes a half done switch.  This is
+		# exactly what the duplicated copy of this flow used to get wrong.
+		if ! zram_rebuild "$_algo" "" 1; then
+			# Keep the wish so the UI can show it as "selected but not
+			# effective"; the old compressor is back in place.
+			ZRAM_ALGO_SEL=$_algo
+			save_cfg || log "config: could not save the requested compressor $_algo"
+			fail "switching to $_algo failed: ${LAST_ERROR:-unknown error}. The previous state was restored when possible; reboot if the swap stays off"
 		fi
-		if ! zram_reset; then
-			if [ "$_swap_was" = "1" ]; then
-				swapon "$_swap_dev" 2>/dev/null || true
+	else
+		if ! printf '%s\n' "$_algo" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
+			# Keep the wish: the UI shows it as "selected but not effective".
+			ZRAM_ALGO_SEL=$_algo
+			save_cfg || log "config: could not save the requested compressor $_algo"
+			if is_pos "$_cur_size"; then
+				fail "the kernel refused the switch: the zram device is already initialized (disksize>0). Use \"switch and reset\"."
 			fi
-			fail "zram reset failed (the device is busy)"
+			fail "the kernel refused to switch to $_algo"
 		fi
-		log "zram: reset done, the previous content was dropped"
+		# Read it back and confirm.
 		zram_read_algos
-	fi
-
-	if ! printf '%s\n' "$_algo" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
-		# Keep the wish: the UI shows it as "selected but not effective".
-		ZRAM_ALGO_SEL=$_algo
-		save_cfg
-		if is_pos "$_old_size" && [ "$_reset" != "1" ]; then
-			fail "the kernel refused the switch: the zram device is already initialized (disksize>0). Use \"switch and reset\"."
-		fi
-		fail "the kernel refused to switch to $_algo"
-	fi
-
-	# Read it back and confirm.
-	zram_read_algos
-	if [ "$ZRAM_ACTIVE" != "$_algo" ]; then
-		fail "the kernel did not switch to $_algo (active is still ${ZRAM_ACTIVE:-unknown})"
-	fi
-
-	# After a reset the device is empty and its size is zero again: put the
-	# size back so that the zram keeps working with the new compressor.
-	if [ "$_reset" = "1" ] && is_pos "$_old_size"; then
-		if printf '%s\n' "$_old_size" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null; then
-			_new_size=$(zram_read_disksize)
-			if [ "$_new_size" = "$_old_size" ]; then
-				log "zram: disksize restored to $_old_size"
-			else
-				log "zram: the disksize was restored to ${_new_size:-0} instead of $_old_size"
-			fi
-		else
-			log "zram: could not restore the disksize ($_old_size)"
-		fi
-	fi
-
-	if [ "$_swap_was" = "1" ]; then
-		# A reset wipes the device, so the swap signature has to be put back
-		# before the swap can be enabled again.
-		mkswap "$_swap_dev" >/dev/null 2>&1 || true
-		if swapon "$_swap_dev" 2>/dev/null; then
-			log "zram: swap enabled again on $_swap_dev"
-		else
-			log "zram: swapon failed, the swap stays off until the next reboot"
-			fail "the compressor was switched but swapon $_swap_dev failed: the swap stays off until the next reboot"
+		if [ "$ZRAM_ACTIVE" != "$_algo" ]; then
+			fail "the kernel did not switch to $_algo (active is still ${ZRAM_ACTIVE:-unknown})"
 		fi
 	fi
 
 	ZRAM_ALGO_SEL=$_algo
-	# Applying a setting is the persistent state.
-	ENABLED=1
-	save_cfg
+	# Switching the compressor is not the same as the "lock WSF/swappiness at
+	# boot" switch: ENABLED must stay untouched here.
+	if ! save_cfg; then
+		fail "the compressor was switched to $_algo but $CFG could not be written"
+	fi
 	log "zram: switched to $_algo (reset=$_reset)"
 	cmd_status
 }
