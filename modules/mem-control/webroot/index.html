@@ -387,6 +387,8 @@
       <div class="bar-track"><div class="bar-fill" id="memBar" style="width:0%"></div></div>
     </div>
 
+    <div class="s" id="memFreeCached">free / cached: --</div>
+
     <div class="info-box hidden" id="bindNote">
       <b>当前使用 mount --bind 盖帽方案。</b><br />
       局限：只在 PID 1 的 mount namespace 生效；读回来是 sink 文件内容而不是内核真值；只在 boot_completed 之后应用一次；挂载被破坏没有守护进程补回来。内核侧锁（/sys/kernel/wsf_lock）存在时会自动优先使用内核侧。
@@ -777,7 +779,8 @@
     bar.style.width = usedPct.toFixed(1) + "%";
     bar.className = "bar-fill" + (usedPct >= 90 ? " danger" : usedPct >= 85 ? " warn" : "");
 
-    $("memFreeCached").textContent = `${kbToGiB(st.meminfo_kb.free)} / ${kbToGiB(st.meminfo_kb.cached)}`;
+    const freeCached = $("memFreeCached");
+    if (freeCached) freeCached.textContent = `free / cached: ${kbToGiB(st.meminfo_kb.free)} / ${kbToGiB(st.meminfo_kb.cached)}`;
     if (Number(st.swappiness_locked) === 1) {
       const lockedSwp = st.config ? st.config.swappiness : st.swappiness_read;
       $("swpCur").textContent = `${lockedSwp} (已锁)`;
@@ -804,14 +807,14 @@
       $("zramAlgo").textContent = "无";
       $("zramAlgoSub").textContent = "";
     }
-    renderAlgos(st);
+    try { renderAlgos(st); } catch (e) { console.error("renderAlgos", e); }
 
     const pending = st.config && st.config.zram_algo && st.zram &&
       st.zram.active && st.config.zram_algo !== st.zram.active;
     $("pendingBox").classList.toggle("show", !!pending);
     $("zramPendingNote").classList.toggle("show", !!(st.zram && st.zram.present));
 
-    renderLevels(st);
+    try { renderLevels(st); } catch (e) { console.error("renderLevels", e); }
 
     if (syncControls && st.config) {
       $("wsfSlider").value = Math.min(400, Math.max(10, Number(st.config.wsf) || 150));

@@ -1,7 +1,7 @@
 id=mem_control
 name=内核控制模块 (Mem Control)
-version=v2.0.0
-versionCode=200
+version=v2.0.1
+versionCode=201
 author=Antigravity
 description=统一的内核内存控制台：锁定 vm.watermark_scale_factor 与 vm.swappiness（写入静默成功、值保持锁定、可随时解锁），切换 zram 压缩算法（读取内核实际支持的列表），调节 zstd 压缩等级。自带 WebUI 控制台与实时状态面板。
 web=true
