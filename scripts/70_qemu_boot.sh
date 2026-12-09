@@ -1843,9 +1843,10 @@ PY
 	)
 	;;
 	mixed)
-	# One MiB of swap behind a blkdebug rule that rejects writes to
-	# sectors 0-127: the pass runs out of swap pages and out of I/O at
-	# the same time, so it has to mix settled, reverted and skipped.
+	# Half a MiB of swap behind a blkdebug rule that rejects the first
+	# write to sector 8 (page 1, the first slot the allocator hands out)
+	# with EIO.  The device is small enough that the pass also runs out of
+	# swap pages, so it has to mix settled, reverted and skipped.
 	WB_RAW_IMG="${BUILD}/wb-mixed.img"
 	rm -f "${WB_RAW_IMG}"
 python3 - "${WB_RAW_IMG}" <<'PY'
@@ -1853,18 +1854,17 @@ import struct
 import sys
 
 path = sys.argv[1]
-mib = 1
-pages = (mib << 20) >> 12
+pages = (1 << 19) >> 12
 header = bytearray(4096)
 struct.pack_into("<I", header, 1024, 1)
 struct.pack_into("<I", header, 1028, pages - 1)
 header[4086:4096] = b"SWAPSPACE2"
 with open(path, "wb") as fh:
-    fh.truncate(mib << 20)
+    fh.truncate(pages << 12)
     fh.seek(0)
     fh.write(header)
 PY
-	printf '[inject-error]\nevent = "write_aio"\nerrno = "5"\nsector = "0-127"\n' >"${BUILD}/blkdebug.conf"
+	printf '[inject-error]\nevent = "write_aio"\nerrno = "5"\nsector = "8"\nonce = "on"\n' >"${BUILD}/blkdebug.conf"
 	WB_DEVICE_ARGS=(
 		-blockdev "driver=file,node-name=wbfile,filename=${WB_RAW_IMG}"
 		-blockdev "driver=blkdebug,node-name=wbmix,image=wbfile,config=${BUILD}/blkdebug.conf"
