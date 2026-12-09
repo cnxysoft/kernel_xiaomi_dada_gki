@@ -42,9 +42,10 @@
 #                 that an idle init never reaches.  A deadlock in there shows
 #                 up as a log that stops mid-way instead of "PRESSURE: DONE".
 #   QEMU_PRESSURE_MIB  size of that anonymous mapping (default: 6144)
-#   QEMU_CHECK_ZRAM  "true" makes /init additionally mount sysfs and devtmpfs,
-#                 ask zram-control for one zram device and report whether
-#                 /sys/block/zram0 and /dev/zram0 exist (default: false).  That
+#   QEMU_CHECK_ZRAM  "true" makes /init additionally mount sysfs and devtmpfs
+#                 and report whether /sys/block/zram0 and /dev/zram0 exist,
+#                 asking zram-control for a device only when the built-in
+#                 driver did not create zram0 itself (default: false).  That
 #                 is the state the vendor Android userspace needs before it
 #                 starts adbd, so the memcomp+zram variant checks it here.
 #
@@ -264,20 +265,31 @@ static void zram_check(void)
 	if (syscall6(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0, 0) != 0)
 		write_all("QEMU-BOOT: ZRAM: warning: devtmpfs mount on /dev failed\n");
 
-	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/sys/class/zram-control/hot_add",
-		      O_WRONLY, 0, 0, 0);
-	if (fd < 0) {
-		write_all("QEMU-BOOT: ZRAM: FAILED, /sys/class/zram-control/hot_add is missing (zram is not built in)\n");
-		return;
-	}
-	syscall6(SYS_write, fd, (long)"1\n", 2, 0, 0, 0);
-	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
-
+	/* The Android vendor zram driver creates its default device from
+	 * zram_init() (num_devices=1), so zram0 is normally there before any
+	 * userspace runs; only ask zram-control for one when it is absent.
+	 * hot_add is not always built in, so it must never be the only probe. */
 	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/sys/block/zram0/disksize",
 		      O_RDONLY, 0, 0, 0);
-	if (fd < 0) {
-		write_all("QEMU-BOOT: ZRAM: FAILED, /sys/block/zram0/disksize is missing\n");
-		return;
+	if (fd >= 0) {
+		write_all("QEMU-BOOT: ZRAM: zram0 was created by the built-in driver (no userspace needed)\n");
+	} else {
+		long ctl = syscall6(SYS_openat, AT_FDCWD,
+				    (long)"/sys/class/zram-control/hot_add",
+				    O_WRONLY, 0, 0, 0);
+		if (ctl >= 0) {
+			syscall6(SYS_write, ctl, (long)"1\n", 2, 0, 0, 0);
+			syscall6(SYS_close, ctl, 0, 0, 0, 0, 0);
+			fd = syscall6(SYS_openat, AT_FDCWD,
+				      (long)"/sys/block/zram0/disksize",
+				      O_RDONLY, 0, 0, 0);
+			if (fd >= 0)
+				write_all("QEMU-BOOT: ZRAM: zram0 created through zram-control\n");
+		}
+		if (fd < 0) {
+			write_all("QEMU-BOOT: ZRAM: FAILED, /sys/block/zram0 is missing and zram-control did not create one (zram is not built in)\n");
+			return;
+		}
 	}
 	n = syscall6(SYS_read, fd, (long)buf, (long)sizeof(buf) - 1, 0, 0, 0);
 	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
