@@ -51,6 +51,10 @@ on:
         description: "KPM (KernelPatch module support)"
         type: boolean
         default: true
+      use_kernelpatch:
+        description: "KernelPatch: statically patch the Image so the SukiSU KPM bridge has its ABI v2 peer. Only meaningful together with use_kpm; see docs/KPM.md"
+        type: boolean
+        default: false
       use_lz4kd:
         description: "lz4kd zram compressor"
         type: boolean
@@ -194,6 +198,15 @@ jobs:
 
       - name: Check the vendor symbols
         run: bash ./scripts/72_check_vendor_symbols.sh
+
+      - name: Patch the kernel with KernelPatch
+        if: ${{ !inputs.plain && inputs.use_kpm && inputs.use_kernelpatch }}
+        env:
+          WORK: /home/runner/gki-work
+          KDIR: /home/runner/gki-work/common
+          IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
+          KP_REF: 1c5b608916357ac86a94cc736e235db1fac4a29d
+        run: bash ./scripts/15_build_kernelpatch.sh
 
       - name: Package the artifacts
         env:

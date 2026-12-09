@@ -257,3 +257,65 @@ manager_appid=10136     # com.sukisu.nova 的 uid
 `docs/EXTENSIONS.md` 的「KPM 真可用的路径」一节（三条路线的工程量与风险都在
 那里）。本仓库对 KPM 的能力边界是「通道全通、语义诚实」：管理器能看见 KPM、
 能发命令、内核收到后如实返回 `-EOPNOTSUPP`。
+
+## 让 KPM 真正可用：集成 KernelPatch（2026-12-09 起）
+
+### 结论先行
+
+KPM 前端（`do_kpm()`）已经移植好了，缺的是**对端**：KernelPatch（KP）。KP 不是
+内核模块，而是**静态修补内核镜像**——它把一小段 arm64 payload（`kpimg`）注进
+Image，payload 在启动时接管，把 `__arm64_sys_truncate` 换成自己的 inline hook，
+从而成为 SukiSU KPM 桥的内核侧。KP 官方文档也明确：*「仍需将 KP 修补到 boot；
+单独安装 SukiSU LKM 不会产生 KPM 加载器。」*
+
+我们用的是 SukiSU-Nova 维护的 fork：
+`SukiSU-Nova/SukiSU_KernelPatch_patch`，pin 在 commit
+`1c5b608916357ac86a94cc736e235db1fac4a29d`（`kernel/patch/sukisu/supercall.h`
+就是 ABI v2 的定义）。
+
+### ABI v2 协议（来自该 fork 的 `supercall.h`）
+
+SukiSU 侧解析原生 `__arm64_sys_truncate`（依次尝试普通名、`.cfi_jt`、`.cfi`），
+用保存模式为 EL1h 的合成 `pt_regs` **直接调用**；KP 在同一个入口 inline hook，
+所以不经过 EL0 syscall dispatcher，LKM 何时加载不影响桥接安装。
+
+| 寄存器 | 含义 |
+|---|---|
+| `x0` | `0x53554b504d000002`（协议标识，公开、不是密钥） |
+| `x1` | 操作号：0 探测（ABI），1 LOAD，2 UNLOAD，3 NUM，4 LIST，5 INFO，6 CONTROL，7 VERSION，8 LOAD_EVENT（可选） |
+| `x2`–`x5` | 操作参数 |
+| `x6` | `0x4b504d4252494447`（magic2，"KPMBRIDG"） |
+| `x7` | `0x53554b494e544552`（magic3，"SUKINTER"） |
+| `x8` | ABI 版本 = **2** |
+| `x9`–`x30` | 保留，必须为零 |
+
+探测返回 1；其它操作返回结果或负 errno。魔数不全、版本不对或保留寄存器非零时
+KP 返回 `EPROTO` 且不解引用参数；保存模式不是 EL1h 时原样透传给真实 syscall。
+没有魔数的普通 `truncate` 行为不变。字符串/列表/信息输出走 4096 字节内核缓冲区。
+
+### 集成方式（本仓库）
+
+- 脚本：`scripts/15_build_kernelpatch.sh`（构建 KP 的 arm64 payload + host patch
+  tool，然后把 `arch/arm64/boot/Image` 换成 patch 过的副本，原文件留 `.kp-original`）。
+- CI：`Build_Kernel.yml` 新增 `use_kernelpatch` 输入（默认 false，需与 `use_kpm`
+  同时为真），在「Verify the kernel」之后、「Package the artifacts」之前执行。
+  依赖：`cmake`、`g++`、`xxd`、`gcc-aarch64-linux-gnu`（脚本会按需 apt 安装）。
+- 打包不变：KP 之后再走 `mkbootimg.py`（header v4）与 `add_avb_footer.sh`，
+  AVB footer 按新 Image 重算，产物仍是完整的 100663296 字节 `boot_a` 镜像。
+
+### 里程碑
+
+1. **构建级**：CI 里 KP 构建并 patch Image 成功，日志出现 `Image patched: X -> Y bytes`。
+2. **刷机级**：刷入后 `ksud extension list` 的 KPM 仍显示 NOT_SUPPORTED（那是
+   SukiSU 侧 GET 的语义，只有真正 probe 成功才算 AVAILABLE）；真正判据是
+   `ksud kpm list` 不再返回 `-95`。
+3. **功能级**：加载一个测试 `.kpm` 成功并在管理器里可见。
+
+### 已知风险
+
+- KP 依赖 `CONFIG_KALLSYMS=y`（我们已开 `KALLSYMS_ALL`），但 patch 工具要识别
+  vendor Image 的布局；不认识的布局会直接失败（脚本会 die，不会静默产出坏镜像）。
+- KP 自带 hook 引擎与 syscall table hook，需在 `CFI_CLANG=y` + `ARM64_BTI=y`
+  下验证；与 SUSFS/树自带 KernelSU 是否冲突要上机看 dmesg。
+- KP 的 KPM 加载器接受的是它自己的 `.kpm` ABI；管理器侧 `ksud kpm` 的 1–7 操作
+  号与 KP 一致（这是 SukiSU-Nova 与 KP 约定好的），但版本不匹配时 KP 会回退/报错。
