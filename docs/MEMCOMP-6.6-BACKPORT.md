@@ -594,6 +594,27 @@ fastboot reboot
 刷之前先 `sha256sum` 备份当前 boot（`scripts/ota-keep-kernel.sh status` 能看两个槽
 当前的镜像哈希）。
 
+### 首次真机测试（2026-12-09）：卡在第一屏
+
+- 镜像：CI `48260684919`（head `71223dd`，`use_memcomp=true use_lz4kd=false`）产出的
+  `boot.img`，100663296 B，sha256 `9bc3157495b1e2e72c569be27785e0d7cdd841263ca943375781660c533eca24`，
+  header v4 / 1584，AVB footer 校验通过，`kernel.config` 里 `CONFIG_MEMCOMP=y`、`SWAP=y`、
+  `ZSMALLOC_CHAIN_SIZE=16`、`CRYPTO_ZSTD=y`、`ZRAM=n`、`ZSWAP=n` 全部符合预期。
+- 动作：`fastboot flash boot_a` 成功（Sending/Writing OKAY），`fastboot reboot` 后设备**停在第一屏**，
+  没有开机动画、没有第一次正常启动的震动，`adb devices` 一直为空（内核起不到 adb 就挂了）。
+  手动进入 fastboot 后刷回 `artifacts/zram-multicomp-v4-avbf.img`（sha256 `bbe054bd…`）恢复，
+  恢复后 `boot_completed=1`、`[lz4kd]`、SwapTotal 16777212 kB，一切正常。
+- 取证：`/proc/last_kmsg` 不存在；`/sys/fs/pstore` 为空（`CONFIG_PSTORE_RAM=y` 且 dmesg 有
+  `qcom_dynamic_ramoops`，说明**没有捕捉到 panic**，更像启动早期真挂起而不是 oops）。
+- 结论：这一步失败在「内核能不能起来」，与 30 秒清单无关；离机审查说「静态上没有必炸的缺陷」
+  被真机推翻一次。尚未知道是 memcomp 核心、shrink_folio_list 挂钩、还是 6.6.144 厂商树的
+  LRU/LRU_GEN/zsmalloc 交互。
+- 下次进机器前的准备（按代价从低到高）：① 先做一个 `CONFIG_MEMCOMP=n` 但其余 memcomp 邻近配置
+  照旧（`SWAP=y`、`ZRAM=n`、`ZSWAP=n`、`LRU_GEN=y`）的对照内核——如果它能启动，就把范围锁到
+  memcomp 代码本身；② 再按补丁拆（只留 0001 核心，不带 0003 的 `shrink_folio_list` 挂钩）；
+  ③ 若仍无日志，考虑 `earlycon`/UART 或 ramoops 显式注册后再试。每次真机试验都有变砖窗口，
+  需要用户在场。
+
 ### 已知必须在真机观察的点
 
 - **P1-2 同步压缩在 direct reclaim 里执行**：0003 把压缩插进 `shrink_folio_list`
