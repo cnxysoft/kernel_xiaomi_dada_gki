@@ -11,7 +11,7 @@ on Windows.
 
 Usage:
     python3 scripts/build_mem_control_zip.py [--src modules/mem-control]
-                                                [--out artifacts/mem_control-v2.0.0.zip]
+                                                [--out artifacts/mem_control-v2.0.3.zip]
 """
 
 import argparse
@@ -23,6 +23,7 @@ import zipfile
 # Path inside the archive -> mode.  Everything not listed here is stored 0644.
 EXEC_FILES = {
     "service.sh",
+    "post-fs-data.sh",
     "customize.sh",
     "uninstall.sh",
     "bin/memctl.sh",
@@ -33,6 +34,7 @@ EXEC_FILES = {
 REQUIRED = [
     "module.prop",
     "service.sh",
+    "post-fs-data.sh",
     "customize.sh",
     "uninstall.sh",
     "bin/memctl.sh",
@@ -65,7 +67,7 @@ def mode_of(rel):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--src", default="modules/mem-control")
-    parser.add_argument("--out", default="artifacts/mem_control-v2.0.0.zip")
+    parser.add_argument("--out", default="artifacts/mem_control-v2.0.3.zip")
     args = parser.parse_args()
 
     src = os.path.abspath(args.src)
@@ -93,7 +95,11 @@ def main():
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = (stat.S_IFREG | mode_of(rel)) << 16
             with open(path, "rb") as fh:
-                zf.writestr(info, fh.read())
+                data = fh.read()
+            # A Windows checkout gives text files CRLF line endings, and a
+            # CRLF shell script is broken on Android ("inaccessible or not
+            # found").  Everything in this module is text, so normalize.
+            zf.writestr(info, data.replace(b"\r\n", b"\n"))
 
     size = os.path.getsize(out)
     print("==> wrote %s (%d bytes, %d entries)" % (out, size, len(entries)))

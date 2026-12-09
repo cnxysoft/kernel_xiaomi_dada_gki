@@ -13,7 +13,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "${here}/.." && pwd)"
 
 src="${here}/../modules/mem-control"
-out="${here}/../artifacts/mem_control-v2.0.1.zip"
+out="${here}/../artifacts/mem_control-v2.0.3.zip"
 
 log() { echo "==> $*"; }
 die() { echo "::error::$*" >&2; exit 1; }

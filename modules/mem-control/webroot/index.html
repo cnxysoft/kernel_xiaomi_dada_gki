@@ -442,12 +442,9 @@
       <label class="toggle"><input type="checkbox" id="swpLock" /><span></span></label>
     </div>
 
-    <div class="switch-row">
-      <div>
-        <div>开机自动应用</div>
-        <div class="desc">等待系统启动完成 + 8 秒后自动写入并盖帽锁定</div>
-      </div>
-      <label class="toggle"><input type="checkbox" id="applyBoot" checked /><span></span></label>
+    <div class="info-box">
+      <b>应用即持久化</b>：点「应用并固定」后开关机会自动恢复同样的 WSF / swappiness，不需要额外的开机开关；
+      点「取消固定」会立刻解除锁定并交还系统，开机也不再自动应用。
     </div>
 
     <div class="actions">
@@ -475,12 +472,8 @@
       ⚠️ 切换只对新写入的页面生效，zram 里已有的页面仍用旧算法。要完全生效需要重置 zram，重置会丢弃现有 swap 内容。
     </div>
 
-    <div class="switch-row">
-      <div>
-        <div>开机恢复压缩算法</div>
-        <div class="desc">默认关闭。只在开机早期 zram 还没被系统初始化时写入算法，开机路径绝不会重置 zram（重置会丢 swap）</div>
-      </div>
-      <label class="toggle"><input type="checkbox" id="zramBoot" /><span></span></label>
+    <div class="info-box" id="zramBootNote">
+      开机早期若 zram 还是空的，会自动写入所选算法；开机路径<b>绝不重置</b> zram（重置会丢 swap 内容）。
     </div>
 
     <div class="actions equal">
@@ -502,12 +495,8 @@
 
     <div class="level-grid" id="levelGrid"></div>
 
-    <div class="switch-row">
-      <div>
-        <div>开机恢复等级</div>
-        <div class="desc">zstd 等级只是模块参数，开机恢复不会丢任何数据</div>
-      </div>
-      <label class="toggle"><input type="checkbox" id="zstdBoot" /><span></span></label>
+    <div class="info-box">
+      应用后开机自动恢复所选等级：zstd 等级只是模块参数，恢复它不会丢任何数据。
     </div>
 
     <div class="actions">
@@ -516,8 +505,44 @@
     </div>
   </div>
 
+  <!-- MemComp -->
+  <div class="card" id="memcompCard">
+    <div class="card-head">
+      <div class="card-title">MemComp 压缩内存</div>
+      <span class="badge info" id="memcompBadge">--</span>
+    </div>
+
+    <div class="grid2">
+      <div class="metric">
+        <div class="k">压缩器</div>
+        <div class="v" id="mcComp">--</div>
+        <div class="s">匿名页压缩后端</div>
+      </div>
+      <div class="metric">
+        <div class="k">换出条目</div>
+        <div class="v" id="mcSwapEnt">--</div>
+        <div class="s">swapped_entries</div>
+      </div>
+      <div class="metric">
+        <div class="k">压缩前</div>
+        <div class="v" id="mcOrig">--</div>
+        <div class="s">原始数据大小</div>
+      </div>
+      <div class="metric">
+        <div class="k">压缩后</div>
+        <div class="v" id="mcCompr">--</div>
+        <div class="s">压缩池占用</div>
+      </div>
+    </div>
+
+    <div class="info-box" id="memcompMissing">
+      <b>当前内核没有 memcomp。</b>memcomp 是整页压缩方案（替代 zram / zswap），只有 memcomp 内核才会出现
+      /sys/kernel/mm/memcomp；普通内核这一栏不显示数据。
+    </div>
+  </div>
+
   <div class="foot">
-    Mem Control v2.0.0 · 零后台常驻进程 · 卸载模块自动 umount 还原<br />
+    Mem Control v2.0.3 · 零后台常驻进程 · 应用即持久化，取消即还原<br />
     WSF 锁：写入静默成功、内核值保持锁定、随时可解锁
   </div>
 </div>
@@ -642,6 +667,7 @@
     const list = (st.zram && st.zram.algorithms) || [];
     const active = (st.zram && st.zram.active) || "";
     const chosen = (st.config && st.config.zram_algo) || "";
+    const initialized = Number(st.zram && st.zram.initialized) === 1;
     const box = $("algoList");
     box.innerHTML = "";
 
@@ -668,7 +694,8 @@
       b.className = "algo";
       if (name === active) b.classList.add("current");
       if (name === pickedAlgo && name !== active) b.classList.add("selected");
-      b.innerHTML = `${name}<span class="tag">${name === active ? "当前生效" : (name === pickedAlgo ? "已选择" : "可切换")}</span>`;
+      const tag = name === active ? "当前生效" : initialized ? "需重置" : name === pickedAlgo ? "已选择" : "可切换";
+      b.innerHTML = `${name}<span class="tag">${tag}</span>`;
       b.addEventListener("click", () => {
         pickedAlgo = name;
         renderAlgos(lastState);
@@ -676,10 +703,20 @@
       box.appendChild(b);
     });
 
-    $("zramBadge").textContent = `当前 ${active || "?"}`;
+    $("zramBadge").textContent = `当前 ${active || "未知"}`;
     $("zramBadge").className = "badge locked";
-    $("btnZramApply").disabled = false;
+    // The kernel only accepts a new primary compressor on an empty device, so
+    // a plain switch cannot work once the device is initialized: route the
+    // user through "switch and reset" instead of failing with a toast.
+    $("btnZramApply").disabled = initialized;
+    $("btnZramApply").textContent = initialized ? "已初始化，需重置" : "切换算法";
     $("btnZramReset").disabled = false;
+    const note = $("zramBootNote");
+    if (note) {
+      note.innerHTML = initialized
+        ? `当前 zram 已初始化（${bytesToGiB(st.zram.disksize)}）：内核只允许在 zram 为空时更换主压缩器，所以要换算法必须用「切换并重置」，重置会丢弃现有 swap 内容。开机时只有在 zram 尚未初始化的情况下才会写入所选算法。`
+        : "开机早期若 zram 还是空的，会自动写入所选算法；开机路径<b>绝不重置</b> zram（重置会丢 swap 内容）。";
+    }
   }
 
   function renderLevels(st) {
@@ -799,8 +836,8 @@
     if (st.zram && st.zram.present) {
       $("zramSize").textContent = bytesToGiB(st.zram.disksize);
       $("zramSizeSub").textContent = `已存 ${bytesToGiB(st.zram.orig_data_size)} → 压到 ${bytesToGiB(st.zram.compr_data_size)}`;
-      $("zramAlgo").textContent = st.zram.active || "--";
-      $("zramAlgoSub").textContent = `可用 ${(st.zram.algorithms || []).length} 种 · ${Number(st.zram.swap_active) === 1 ? "swap 已启用" : "swap 未启用"}`;
+      $("zramAlgo").textContent = st.zram.active || "未知";
+      $("zramAlgoSub").textContent = `可用 ${(st.zram.algorithms || []).length} 种 · ${Number(st.zram.swap_active) === 1 ? "swap 已启用" : "swap 未启用"}${Number(st.zram.initialized) === 1 ? " · 已初始化" : ""}`;
     } else {
       $("zramSize").textContent = "无";
       $("zramSizeSub").textContent = "内核没有 zram";
@@ -815,17 +852,27 @@
     $("zramPendingNote").classList.toggle("show", !!(st.zram && st.zram.present));
 
     try { renderLevels(st); } catch (e) { console.error("renderLevels", e); }
+    try { renderMemcomp(st); } catch (e) { console.error("renderMemcomp", e); }
 
     if (syncControls && st.config) {
       $("wsfSlider").value = Math.min(400, Math.max(10, Number(st.config.wsf) || 150));
       $("swpEnable").checked = Number(st.config.swappiness_enabled) === 1;
       $("swpSlider").value = Math.min(200, Math.max(0, Number(st.config.swappiness) || 150));
       $("swpLock").checked = Number(st.config.swappiness_lock) === 1;
-      $("applyBoot").checked = Number(st.config.apply_on_boot) === 1;
-      $("zramBoot").checked = Number(st.config.zram_algo_on_boot) === 1;
-      $("zstdBoot").checked = Number(st.config.zstd_on_boot) === 1;
     }
     updatePreview();
+  }
+
+  function renderMemcomp(st) {
+    const mc = st.memcomp || {};
+    const present = Number(mc.present) === 1;
+    $("memcompBadge").textContent = present ? "已启用" : "未启用";
+    $("memcompBadge").className = present ? "badge locked" : "badge off";
+    $("mcComp").textContent = present ? mc.compressor || "未知" : "--";
+    $("mcSwapEnt").textContent = present && mc.swapped_entries !== undefined ? mc.swapped_entries : "--";
+    $("mcOrig").textContent = present ? bytesToGiB(mc.orig_bytes) : "--";
+    $("mcCompr").textContent = present ? bytesToGiB(mc.compr_bytes) : "--";
+    $("memcompMissing").classList.toggle("hidden", present);
   }
 
   function setBusy(b) {
@@ -852,29 +899,16 @@
       const swpEn = $("swpEnable").checked ? 1 : 0;
       const swp = Number($("swpSlider").value) || 150;
       const swpLock = $("swpLock").checked ? 1 : 0;
-      const boot = $("applyBoot").checked ? 1 : 0;
       // The WSF part is applied first; the zram and zstd parts have their own
       // buttons because they can fail for reasons of their own.
-      const data = await runCtl(`apply ${wsf} ${swpEn} ${swp} ${swpLock} ${boot}`);
+      const data = await runCtl(`apply ${wsf} ${swpEn} ${swp} ${swpLock}`);
       render(data, false);
       const lockedValue = data.wsf_effective || data.effective_wsf;
-      toast(`已全局固定 WSF=${lockedValue}`);
+      toast(`已固定 WSF=${lockedValue}（开机会自动恢复）`);
     } catch (e) {
       toast("应用失败: " + e.message, true);
     } finally {
       setBusy(false);
-    }
-  }
-
-  // The two boot switches only touch the configuration file, they never
-  // change the running system.  Saving them right away keeps the state
-  // honest even when the user does not press "apply".
-  async function saveCfg(key, value) {
-    try {
-      const data = await runCtl(`cfg-set ${key} ${value}`);
-      render(data, false);
-    } catch (e) {
-      toast("保存失败: " + e.message, true);
     }
   }
 
@@ -883,7 +917,7 @@
     try {
       const data = await runCtl("unlock 70");
       render(data, false);
-      toast("已取消固定，交还系统动态控制");
+      toast("已取消固定：WSF 已还原、swappiness 已解锁，开机不再自动应用");
     } catch (e) {
       toast("取消失败: " + e.message, true);
     } finally {
@@ -896,9 +930,17 @@
       toast("先选一个压缩算法", true);
       return;
     }
+    const initialized = !!(lastState && lastState.zram && Number(lastState.zram.initialized) === 1);
+    if (!withReset && initialized) {
+      // A plain switch is refused by the kernel once the device is
+      // initialized: go straight to the flow that can actually work.
+      withReset = true;
+    }
     if (withReset) {
+      const used = bytesToGiB((lastState && lastState.zram && lastState.zram.orig_data_size) || 0);
       const ok = window.confirm(
         "切换并重置 zram？\n\n" +
+        `当前 swap 已存 ${used}，重置会全部丢弃。\n\n` +
         "内核只允许在 zram 为空时更换压缩算法，所以这一步会：\n" +
         "1) swapoff /dev/zram0（把换出的页面搬回内存，可能短时占用更多内存）\n" +
         "2) 重置 zram —— 现有 swap 内容全部丢弃\n" +
@@ -964,10 +1006,6 @@
   $("wsfSlider").addEventListener("input", updatePreview);
   $("swpSlider").addEventListener("input", updatePreview);
   $("swpEnable").addEventListener("change", updatePreview);
-  $("zramBoot").addEventListener("change", (e) =>
-    saveCfg("zram_algo_on_boot", e.target.checked ? 1 : 0));
-  $("zstdBoot").addEventListener("change", (e) =>
-    saveCfg("zstd_on_boot", e.target.checked ? 1 : 0));
   document.querySelectorAll(".preset").forEach((btn) => {
     btn.addEventListener("click", () => {
       $("wsfSlider").value = btn.dataset.wsf;

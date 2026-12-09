@@ -8,6 +8,11 @@
 # Every command prints one JSON object on stdout.  The WebUI parses it with
 # JSON.parse(), so the output has to stay valid JSON even on failures.
 #
+# There is no "apply on boot" switch: saving the configuration (apply /
+# zram-apply / zstd-apply) is the persistent state and is restored on every
+# boot; "unlock" (取消固定) sets ENABLED=0 and the boot path then restores
+# nothing.
+#
 # Only POSIX sh is used here, and only toybox/busybox applets.
 
 MODDIR=/data/adb/modules/mem_control
@@ -34,7 +39,6 @@ ZRAM_ALGO_FILE="$ZRAM_DEV/comp_algorithm"
 ZRAM_DISKSIZE_FILE="$ZRAM_DEV/disksize"
 ZRAM_RESET_FILE="$ZRAM_DEV/reset"
 ZRAM_MMSTAT_FILE="$ZRAM_DEV/mm_stat"
-ZRAM_SWAP_DEV="/dev/zram0"
 
 ZSTD_PARAM="/sys/module/zstd/parameters/comp_level"
 
@@ -45,17 +49,12 @@ WSF=150
 SWAPPINESS_ENABLED=1
 SWAPPINESS=150
 SWAPPINESS_LOCK=0
-APPLY_ON_BOOT=1
 # Selected zram compressor.  Empty means "leave the kernel default alone".
+# It is only written in the boot path while the device is still empty: that
+# path never resets zram, because a reset drops the whole swap content.
 ZRAM_ALGO_SEL=""
-# Restore the selected zram compressor on boot.  Off by default: the kernel
-# only accepts a new compressor while the device is still uninitialized, and
-# the reset that would make it apply to every page drops the whole zram
-# content - which must never happen behind the user's back at boot.
-ZRAM_ALGO_ON_BOOT=0
 # Selected zstd compression level.  Empty means "leave the kernel default alone".
 ZSTD_LEVEL=""
-ZSTD_ON_BOOT=0
 
 log() {
 	[ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" 2>/dev/null
@@ -88,6 +87,19 @@ is_int() {
 	esac
 }
 
+# 1 when the argument is a decimal number greater than zero.  Android's sh
+# computes with 32-bit integers, so a 16 GiB disksize (17179869184) compared
+# with [ -gt ] overflows and reads as negative: test the digits instead.
+is_pos() {
+	case "$1" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	case "$1" in
+	*[1-9]*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
 # ------------------------------------------------------------------ config
 
 load_cfg() {
@@ -105,13 +117,10 @@ load_cfg() {
 	is_uint "$SWAPPINESS_ENABLED" || SWAPPINESS_ENABLED=1
 	is_uint "$SWAPPINESS" || SWAPPINESS=150
 	is_uint "$SWAPPINESS_LOCK" || SWAPPINESS_LOCK=0
-	is_uint "$APPLY_ON_BOOT" || APPLY_ON_BOOT=1
 	case "$ZRAM_ALGO_SEL" in
 	'' | *[!a-z0-9_-]*) ZRAM_ALGO_SEL="" ;;
 	esac
-	is_uint "$ZRAM_ALGO_ON_BOOT" || ZRAM_ALGO_ON_BOOT=0
 	is_int "$ZSTD_LEVEL" || ZSTD_LEVEL=""
-	is_uint "$ZSTD_ON_BOOT" || ZSTD_ON_BOOT=0
 	return 0
 }
 
@@ -123,11 +132,8 @@ save_cfg() {
 		echo "SWAPPINESS_ENABLED=$SWAPPINESS_ENABLED"
 		echo "SWAPPINESS=$SWAPPINESS"
 		echo "SWAPPINESS_LOCK=$SWAPPINESS_LOCK"
-		echo "APPLY_ON_BOOT=$APPLY_ON_BOOT"
 		echo "ZRAM_ALGO=$ZRAM_ALGO_SEL"
-		echo "ZRAM_ALGO_ON_BOOT=$ZRAM_ALGO_ON_BOOT"
 		echo "ZSTD_LEVEL=$ZSTD_LEVEL"
-		echo "ZSTD_ON_BOOT=$ZSTD_ON_BOOT"
 	} >"$CFG.tmp" 2>/dev/null || return 1
 	mv -f "$CFG.tmp" "$CFG" 2>/dev/null || cp -f "$CFG.tmp" "$CFG" 2>/dev/null
 	chmod 644 "$CFG" 2>/dev/null
@@ -232,6 +238,17 @@ zram_read_algos() {
 	[ -r "$ZRAM_ALGO_FILE" ] || return 1
 	ZRAM_RAW=$(cat "$ZRAM_ALGO_FILE" 2>/dev/null)
 	[ -n "$ZRAM_RAW" ] || return 1
+	# The active compressor is printed as "[lz4kd]".  Unquoted in the token
+	# loop below that is a glob pattern, and Android's "/" really does hold
+	# an entry named "d", so the pattern would expand to "d": the active
+	# compressor would be lost and a bogus "d" would show up in the list.
+	# Disable pathname expansion while splitting, and restore it only if it
+	# had not already been turned off by the caller.
+	_glob_was_off=0
+	case "$-" in
+	*f*) _glob_was_off=1 ;;
+	*) set -f ;;
+	esac
 	for _tok in $ZRAM_RAW; do
 		case "$_tok" in
 		\[*\]*)
@@ -244,6 +261,7 @@ zram_read_algos() {
 			;;
 		esac
 	done
+	[ "$_glob_was_off" = "1" ] || set +f
 	ZRAM_LIST=$(printf '%s' "$ZRAM_LIST" | sed 's/^ *//')
 	return 0
 }
@@ -270,10 +288,12 @@ zram_read_disksize() {
 	cat "$ZRAM_DISKSIZE_FILE" 2>/dev/null | tr -dc '0-9'
 }
 
-# 1 when zram0 is currently used as a swap device.
+# 1 when zram0 is currently used as a swap device.  Android's init swaps on
+# /dev/block/zram0 and only /proc/swaps knows the real path, so match on the
+# device entry instead of a hard coded path.
 zram_swap_active() {
 	[ -r /proc/swaps ] || return 1
-	grep -q "$ZRAM_SWAP_DEV" /proc/swaps 2>/dev/null
+	grep -q -E '^/dev/(block/)?zram0([[:space:]]|$)' /proc/swaps 2>/dev/null
 }
 
 # ------------------------------------------------------------------ zstd
@@ -407,11 +427,13 @@ cmd_status() {
 	ZRAM_COMPR=0
 	ZRAM_MEMUSED=0
 	ZRAM_SWAP=0
+	ZRAM_INIT=0
 	if [ -d "$ZRAM_DEV" ]; then
 		ZRAM_PRESENT=1
 		zram_read_algos
 		ZRAM_DISKSIZE_BYTES=$(zram_read_disksize)
 		is_uint "$ZRAM_DISKSIZE_BYTES" || ZRAM_DISKSIZE_BYTES=0
+		is_pos "$ZRAM_DISKSIZE_BYTES" && ZRAM_INIT=1
 		MM_STAT=$(cat "$ZRAM_MMSTAT_FILE" 2>/dev/null)
 		set -- $MM_STAT
 		ZRAM_ORIG=${1:-0}
@@ -495,6 +517,7 @@ cmd_status() {
     "active": "$(json_escape "$ZRAM_ACTIVE")",
     "raw": "$(json_escape "$ZRAM_RAW")",
     "disksize": $ZRAM_DISKSIZE_BYTES,
+    "initialized": $ZRAM_INIT,
     "swap_active": $ZRAM_SWAP,
     "orig_data_size": $ZRAM_ORIG,
     "compr_data_size": $ZRAM_COMPR,
@@ -510,11 +533,8 @@ cmd_status() {
     "swappiness_enabled": $SWAPPINESS_ENABLED,
     "swappiness": $SWAPPINESS,
     "swappiness_lock": $SWAPPINESS_LOCK,
-    "apply_on_boot": $APPLY_ON_BOOT,
     "zram_algo": "$(json_escape "$ZRAM_ALGO_SEL")",
-    "zram_algo_on_boot": $ZRAM_ALGO_ON_BOOT,
-    "zstd_level": "$(json_escape "$ZSTD_LEVEL")",
-    "zstd_on_boot": $ZSTD_ON_BOOT
+    "zstd_level": "$(json_escape "$ZSTD_LEVEL")"
   }
 }
 EOF
@@ -596,7 +616,6 @@ cmd_apply() {
 	_swp_en=${2:-$SWAPPINESS_ENABLED}
 	_swp=${3:-$SWAPPINESS}
 	_swp_lock=${4:-$SWAPPINESS_LOCK}
-	_boot=${5:-$APPLY_ON_BOOT}
 
 	if ! is_uint "$_wsf" || [ "$_wsf" -lt 10 ] || [ "$_wsf" -gt 500 ]; then
 		fail "watermark_scale_factor must be between 10 and 500"
@@ -606,13 +625,11 @@ cmd_apply() {
 	fi
 	[ "$_swp_en" = "1" ] || _swp_en=0
 	[ "$_swp_lock" = "1" ] || _swp_lock=0
-	[ "$_boot" = "1" ] || _boot=0
 
 	WSF=$_wsf
 	SWAPPINESS_ENABLED=$_swp_en
 	SWAPPINESS=$_swp
 	SWAPPINESS_LOCK=$_swp_lock
-	APPLY_ON_BOOT=$_boot
 	ENABLED=1
 
 	# Save first: the applied value has to survive even when the lock itself
@@ -622,7 +639,7 @@ cmd_apply() {
 	if ! apply_lock; then
 		fail "could not lock watermark_scale_factor"
 	fi
-	log "apply ok: wsf=$WSF swp_en=$SWAPPINESS_ENABLED swp=$SWAPPINESS swp_lock=$SWAPPINESS_LOCK boot=$APPLY_ON_BOOT"
+	log "apply ok: wsf=$WSF swp_en=$SWAPPINESS_ENABLED swp=$SWAPPINESS swp_lock=$SWAPPINESS_LOCK"
 	cmd_status
 }
 
@@ -693,7 +710,7 @@ cmd_zram_apply() {
 		# Keep the wish: the UI shows it as "selected but not effective".
 		ZRAM_ALGO_SEL=$_algo
 		save_cfg
-		if [ "$_old_size" -gt 0 ] && [ "$_reset" != "1" ]; then
+		if is_pos "$_old_size" && [ "$_reset" != "1" ]; then
 			fail "the kernel refused the switch: the zram device is already initialized (disksize>0). Use \"switch and reset\"."
 		fi
 		fail "the kernel refused to switch to $_algo"
@@ -707,7 +724,7 @@ cmd_zram_apply() {
 
 	# After a reset the device is empty and its size is zero again: put the
 	# size back so that the zram keeps working with the new compressor.
-	if [ "$_reset" = "1" ] && [ "$_old_size" -gt 0 ]; then
+	if [ "$_reset" = "1" ] && is_pos "$_old_size"; then
 		if printf '%s\n' "$_old_size" >"$ZRAM_DISKSIZE_FILE" 2>/dev/null; then
 			_new_size=$(zram_read_disksize)
 			if [ "$_new_size" = "$_old_size" ]; then
@@ -730,6 +747,8 @@ cmd_zram_apply() {
 	fi
 
 	ZRAM_ALGO_SEL=$_algo
+	# Applying a setting is the persistent state.
+	ENABLED=1
 	save_cfg
 	log "zram: switched to $_algo (reset=$_reset)"
 	cmd_status
@@ -765,6 +784,8 @@ cmd_zstd_apply() {
 	fi
 
 	ZSTD_LEVEL=$_level
+	# Applying a setting is the persistent state.
+	ENABLED=1
 	save_cfg
 	log "zstd: level set to $_level"
 	cmd_status
@@ -784,9 +805,7 @@ cmd_cfg_set() {
 		'' | *[!a-z0-9_-]*) fail "invalid compression algorithm name" ;;
 		esac
 		ZRAM_ALGO_SEL=$_val
-		;;
-	zram_algo_on_boot)
-		[ "$_val" = "1" ] && ZRAM_ALGO_ON_BOOT=1 || ZRAM_ALGO_ON_BOOT=0
+		ENABLED=1
 		;;
 	zstd_level)
 		if [ -n "$_val" ]; then
@@ -796,9 +815,7 @@ cmd_cfg_set() {
 			fi
 		fi
 		ZSTD_LEVEL=$_val
-		;;
-	zstd_on_boot)
-		[ "$_val" = "1" ] && ZSTD_ON_BOOT=1 || ZSTD_ON_BOOT=0
+		ENABLED=1
 		;;
 	*)
 		fail "unknown config key: ${_key:-<empty>}"
@@ -816,6 +833,7 @@ cmd_cfg_set() {
 # accepts a new compressor while the device is still empty.
 boot_zram_algo() {
 	[ -d "$ZRAM_DEV" ] || return 1
+	[ -n "$ZRAM_ALGO_SEL" ] || return 1
 	zram_read_algos || return 1
 	[ -n "$ZRAM_LIST" ] || return 1
 	if ! zram_algo_exists "$ZRAM_ALGO_SEL"; then
@@ -825,8 +843,16 @@ boot_zram_algo() {
 	if [ "$ZRAM_ACTIVE" = "$ZRAM_ALGO_SEL" ]; then
 		return 0
 	fi
+	# A new primary compressor is only accepted while the device is empty.
+	# The boot path must never reset zram: that would drop the swap content.
+	_size=$(zram_read_disksize)
+	is_uint "$_size" || _size=0
+	if is_pos "$_size"; then
+		log "boot: zram is already initialized with ${ZRAM_ACTIVE:-unknown}, keeping it"
+		return 1
+	fi
 	if ! printf '%s\n' "$ZRAM_ALGO_SEL" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
-		log "boot: could not set the zram compressor (the device is already initialized; a reset would be needed, and the boot path never resets)"
+		log "boot: could not set the zram compressor to $ZRAM_ALGO_SEL"
 		return 1
 	fi
 	log "boot: zram compressor set to $ZRAM_ALGO_SEL"
@@ -836,15 +862,12 @@ boot_zram_algo() {
 cmd_boot() {
 	load_cfg
 
-	# The compressor can only be set while the zram is still empty, so try
-	# it right now - before the system sets the device up.
-	if [ "$ZRAM_ALGO_ON_BOOT" = "1" ] && [ -n "$ZRAM_ALGO_SEL" ]; then
-		boot_zram_algo || true
-	fi
-
-	# The vendor init scripts write these knobs during boot, so wait until
-	# the system is up before locking anything.
-	if [ "$APPLY_ON_BOOT" = "1" ] && [ "$ENABLED" = "1" ]; then
+	# There is no separate "apply on boot" switch: a saved configuration
+	# means the user applied it, so it is restored.  ENABLED=0 (取消固定)
+	# means the boot path restores nothing.
+	if [ "$ENABLED" = "1" ]; then
+		# The vendor init scripts write these knobs during boot, so wait
+		# until the system is up before locking anything.
 		_i=0
 		while [ "$_i" -lt 120 ]; do
 			[ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] && break
@@ -853,25 +876,36 @@ cmd_boot() {
 		done
 		sleep 8
 		load_cfg
-		if [ "$APPLY_ON_BOOT" = "1" ] && [ "$ENABLED" = "1" ]; then
+		if [ "$ENABLED" = "1" ]; then
 			apply_lock || log "boot: could not apply the WSF lock"
 		fi
 	fi
 
-	# The zstd level is a plain module parameter: restoring it at boot is
-	# safe and does not touch any data.
-	if [ "$ZSTD_ON_BOOT" = "1" ] && [ -n "$ZSTD_LEVEL" ] && zstd_present; then
+	# The zstd level is a plain module parameter: restoring it is always safe.
+	if [ "$ENABLED" = "1" ] && [ -n "$ZSTD_LEVEL" ] && zstd_present; then
 		printf '%s\n' "$ZSTD_LEVEL" >"$ZSTD_PARAM" 2>/dev/null ||
 			log "boot: could not restore the zstd level"
 	fi
 
-	# Second attempt for the zram compressor: if the system still has not
-	# initialized the device, the compressor can be set after all.
-	if [ "$ZRAM_ALGO_ON_BOOT" = "1" ] && [ -n "$ZRAM_ALGO_SEL" ]; then
+	# Last attempt for the compressor: post-fs-data tried while the device
+	# was certainly empty, this one covers a slow zram setup.
+	if [ "$ENABLED" = "1" ]; then
 		boot_zram_algo || true
 	fi
 
 	log "boot: done"
+	exit 0
+}
+
+# post-fs-data stage.  It runs before the system initializes zram, which is
+# the only window in which a new primary compressor is accepted, so it is
+# kept short: no getprop polling, only the compressor.
+cmd_early_boot() {
+	load_cfg
+	if [ "$ENABLED" = "1" ]; then
+		boot_zram_algo || true
+	fi
+	log "early-boot: done"
 	exit 0
 }
 
@@ -898,5 +932,6 @@ cfg-set)
 	cmd_cfg_set "$@"
 	;;
 boot) cmd_boot ;;
+early-boot) cmd_early_boot ;;
 *) fail "unknown command" ;;
 esac

@@ -8,8 +8,10 @@
 “只有 WSF”扩成“内核内存控制台”，并把配置搬到模块目录之外持久化。
 
 - 模块 id：`mem_control`
-- 版本：`v2.0.0`（versionCode 200）
-- 安装包：`artifacts/mem_control-v2.0.0.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 版本：`v2.0.3`（versionCode 203）
+- 安装包：`artifacts/mem_control-v2.0.3.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 持久化语义：**应用即持久化**，开机自动恢复当前配置；「取消固定」即彻底取消（停机恢复，`ENABLED=0`）。
+  没有单独的「开机自动应用」开关。
 - 配置文件：`/data/adb/mem_control/config.env`（在模块目录之外，升级模块不会丢用户选择）
 - 日志：`/data/adb/mem_control/mem_control.log`
 
@@ -20,6 +22,7 @@
 ```
 modules/mem-control/
 ├── module.prop                     模块元信息（id / 名称 / 版本 / web=true）
+├── post-fs-data.sh                 早期开机：在 zram 还是空的时候写入所选压缩算法
 ├── service.sh                      开机脚本：后台跑一次 bin/memctl.sh boot
 ├── customize.sh                    安装脚本：写默认配置、设置权限
 ├── uninstall.sh                    卸载脚本：解除锁定并还原 sysctl
@@ -38,6 +41,7 @@ modules/mem-control/
 | 文件 | 作用 |
 |---|---|
 | `module.prop` | KernelSU 读取的模块元信息。`web=true` 让模块在管理器里出现 WebUI 入口。 |
+| `post-fs-data.sh` | 早期开机执行，同步调用 `bin/memctl.sh early-boot`。这是 zram 还没被系统初始化的时间窗，只有此时内核才接受新的主压缩器；**不重置** zram。 |
 | `service.sh` | 开机执行。**只**在后台调用 `bin/memctl.sh boot`，自身不写任何系统参数。 |
 | `customize.sh` | 安装时写一份默认 `config.env`（已存在则保留），并设置脚本可执行权限。 |
 | `uninstall.sh` | 卸载时调用 `memctl.sh unlock 70` 解除锁定；若脚本不在则直接 umount 兜底。 |
@@ -50,12 +54,13 @@ modules/mem-control/
 | 命令 | 作用 |
 |---|---|
 | `status` | 采集全部状态并输出 JSON（WebUI 每次刷新都调它）。 |
-| `apply <wsf> <swp_en> <swp> <swp_lock> <boot>` | 保存 WSF/swappiness 配置并立即锁定。 |
+| `apply <wsf> <swp_en> <swp> <swp_lock>` | 保存 WSF/swappiness 配置并立即锁定（保存即持久化）。 |
 | `unlock [restore]` | 解除锁定，`restore` 默认 70。 |
 | `zram-apply <algo> <reset:0\|1>` | 切换 zram 压缩算法；`reset=1` 时先 swapoff + 重置 + 恢复容量 + swapon。 |
 | `zstd-apply <level>` | 写 zstd 压缩等级（-2/-1/1..19），写完回读确认。 |
-| `cfg-set <key> <value>` | 只写配置不碰系统（用于两个“开机恢复”开关）。 |
-| `boot` | 开机恢复路径（见下文第 5 节）。 |
+| `cfg-set <key> <value>` | 只写配置不碰系统（`zram_algo` / `zstd_level`）。 |
+| `early-boot` | 早期开机路径：只尝试写 zram 压缩算法（见第 5 节）。 |
+| `boot` | 开机恢复路径（见第 5 节）。 |
 
 ---
 
@@ -83,7 +88,6 @@ modules/mem-control/
 | 同时调节 swappiness | 开关 | `SWAPPINESS_ENABLED` |
 | 目标 swappiness | 滑块 0–200 | `SWAPPINESS` |
 | 同时 bind-mount 锁定 swappiness | 开关 | `SWAPPINESS_LOCK` |
-| 开机自动应用 | 开关 | `APPLY_ON_BOOT` |
 | 应用并固定 / 取消固定 | 按钮（写入 / 解除） | `ENABLED` |
 
 **bind-mount 兜底方案的局限**（WebUI 里也会明确显示）：
@@ -121,7 +125,10 @@ modules/mem-control/
 | 开关 | 位置 | 配置键 |
 |---|---|---|
 | 选择压缩算法 | 算法按钮组（列表来自内核） | `ZRAM_ALGO`（选中即保存，应用后写进内核） |
-| 开机恢复压缩算法 | 开关（默认关） | `ZRAM_ALGO_ON_BOOT` |
+
+**已初始化的 zram 不能直接换主压缩器**：内核只接受对空设备（`disksize == 0`）写入
+`comp_algorithm`。所以当 `disksize > 0` 时 WebUI 会禁用「切换算法」、标签改成「需重置」，
+只能走「切换并重置」（swapoff → 重置 → 写算法 → 恢复容量 → swapon，会丢弃现有 swap 内容，二次确认）。
 
 **待生效提示**：当 `ZRAM_ALGO` ≠ 当前生效算法时，状态面板顶部显示红色提示条
 「已切换压缩算法但尚未重置」。
@@ -141,7 +148,6 @@ WebUI 顶部会显示明确的说明框，参数卡片显示“内核无此参�
 | 开关 | 位置 | 配置键 |
 |---|---|---|
 | 等级档位 | 等级按钮组（-2/-1 + 1..19 的常用档） | `ZSTD_LEVEL` |
-| 开机恢复等级 | 开关（默认关） | `ZSTD_ON_BOOT` |
 
 ---
 
@@ -168,11 +174,8 @@ WSF=150
 SWAPPINESS_ENABLED=1
 SWAPPINESS=150
 SWAPPINESS_LOCK=0
-APPLY_ON_BOOT=1
 ZRAM_ALGO=
-ZRAM_ALGO_ON_BOOT=0
 ZSTD_LEVEL=
-ZSTD_ON_BOOT=0
 ```
 
 手工改这个文件同样有效（`service.sh` 在开机时会重新读取它）。
@@ -181,19 +184,36 @@ ZSTD_ON_BOOT=0
 
 ## 5. 开机行为
 
-`service.sh` 只做一件事：后台跑 `bin/memctl.sh boot`。`boot` 的顺序是：
+没有「开机自动应用」开关：`config.env` 里有配置（`ENABLED=1`）就恢复，开机恢复是默认行为。
 
-1. **早期**尝试写 zram 压缩算法（如果用户打开了 `ZRAM_ALGO_ON_BOOT`）。
-   只有在 zram 还没被系统初始化（`disksize == 0`）时内核才会接受；失败只写日志，不报错。
-2. 等到 `sys.boot_completed == 1`，再等 8 秒（避开厂商 init 脚本改写这两个 knob 的时段）。
-3. 如果 `APPLY_ON_BOOT` 打开，重新应用 WSF 锁定。
-4. 如果 `ZSTD_ON_BOOT` 打开，恢复 zstd 等级（只是模块参数，不动数据）。
-5. 再试一次 zram 压缩算法（万一系统那会儿还没初始化 zram）。
+两个开机阶段：
+
+1. `post-fs-data.sh` → `memctl.sh early-boot`：**只**尝试写 zram 压缩算法。
+   这个阶段 zram 通常还没被系统初始化（`disksize == 0`），是内核唯一接受新主压缩器的时间窗；
+   写失败只记日志，不报错。
+2. `service.sh` → `memctl.sh boot`：
+   1. 如果 `ENABLED=1`，等 `sys.boot_completed == 1` 再等 8 秒（避开厂商 init 脚本改写这两个 knob），
+      重新应用 WSF / swappiness 锁定；
+   2. 如果 `ENABLED=1` 且 `ZSTD_LEVEL` 非空，恢复 zstd 等级（只是模块参数，不动数据）；
+   3. 再试一次 zram 压缩算法（万一系统那会儿还没初始化）。
+
+「取消固定」（`unlock`）把 `ENABLED` 置 0 并解除锁定，之后开机不再恢复任何东西。
 
 **开机路径永远不会重置 zram**，也不会 swapoff —— 重置会丢 swap，这种事只能在用户明确点击
 「切换并重置」并二次确认之后发生。
 
 ---
+
+## 5.1 v2.0.3 修掉的真机问题（`10.3.0.109:44807`，6.6.144-android15-8-4k）
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 「当前压缩器」显示 `--`，算法 chips 里多出一个 `d` | 内核用 `[lz4kd]` 标记当前算法，未加引号的 token 在 `for` 里被当成 glob；Android 根目录 `/` 里恰好有 `d`，于是 `[lz4kd]` 展开成 `d` | `zram_read_algos()` 拆分 token 前后 `set -f` / `set +f`（保存并恢复原状态） |
+| 小字永远显示「swap 未启用」，`swap_active` 恒 0 | 检测写死 `grep /dev/zram0 /proc/swaps`，而 Android 的 swap 设备是 `/dev/block/zram0` | 改成 `grep -E '^/dev/(block/)?zram0([[:space:]]|$)' /proc/swaps` |
+| 切算法报 `the kernel refused to switch to ...` | 主压缩器只能在空 zram 上写；设备已初始化（16 GiB）时必然被拒 | WebUI 检测 `zram.initialized`：禁用「切换算法」、引导「切换并重置」，确认框显示会丢多少 swap |
+| `initialized` 判断恒为 0（16 GiB 被当成 0） | Android 的 sh 是 32 位算术，`[ 17179869184 -gt 0 ]` 溢出成负数 | 新增 `is_pos()`，纯字符串判断正整数，不做过大数比较 |
+
+同时移除了三处「开机自动应用 / 开机恢复」开关，改为「应用即持久化，取消即还原」。
 
 ## 6. 静态验证（已完成）
 
@@ -202,19 +222,27 @@ ZSTD_ON_BOOT=0
 | Shell 语法 | `sh -n` / `bash -n`：`bin/memctl.sh`、`service.sh`、`customize.sh`、`uninstall.sh` | ✅ 全部通过（退出码 0） |
 | 构建脚本语法 | `bash -n scripts/90_build_mem_control_module.sh` | ✅ 通过 |
 | POSIX 兼容性 | 人工审查：只用 `sh` 内建 + toybox/busybox（`sed/awk/grep/tr/cat/mkdir/mv/cp/chmod/nsenter/mount/umount/swapoff/swapon`），无 `local`/`[[ ]]`/数组/进程替换 | ✅ |
-| 打包 | `scripts/90_build_mem_control_module.sh` → `artifacts/mem_control-v2.0.0.zip` | ✅ 9 个条目，脚本 0755 / 其余 0644，`zipfile.testzip()` 无损坏 |
+| 打包 | `scripts/90_build_mem_control_module.sh` → `artifacts/mem_control-v2.0.3.zip` | ✅ 10 个条目，脚本 0755 / 其余 0644，`zipfile.testzip()` 无损坏；打包时把 CRLF 归一成 LF（否则 Android 上 shell 脚本报 `inaccessible or not found`） |
 | JSON 输出 | 逐条检查 `status` 模板里的每个变量在 heredoc 之前都有兜底默认值 | ✅ 手工核对（未在真机上跑过 `JSON.parse`） |
 
-## 7. 真机验证清单（**尚未在真机执行**）
+## 7. 真机验证
 
-下面每一条都需要在装了本模块的机器上跑（本轮没有设备访问权限）。
 `su` 进入 root shell，`CTL=/data/adb/modules/mem_control/bin/memctl.sh`。
+
+### 7.0 v2.0.3 已实测（2026-12-09，小米 15 / 6.6.144-android15-8-4k）
+
+- `memctl.sh status` 在设备上输出合法 JSON：`zram.active = "lz4kd"`、
+  `algorithms = ["lzo","lzo-rle","lz4","lz4hc","lz4kd","deflate","zstd"]`（没有 `d`）、
+  `initialized = 1`、`swap_active = 1`、`swappiness_read = 150`。
+- `ksud module install artifacts/mem_control-v2.0.3.zip` 成功，文件暂存于
+  `/data/adb/modules_update/mem_control/`，重启后生效。
+- 未实测：真机「切换并重置」流程（会丢当前 3+ GB swap 内容，需用户确认后手动执行）。
 
 ### 7.1 安装与启动
 
 ```bash
 # 安装（KernelSU 管理器 → 从存储安装，或 adb push 后用管理器安装）
-adb push artifacts/mem_control-v2.0.0.zip /sdcard/Download/
+adb push artifacts/mem_control-v2.0.3.zip /sdcard/Download/
 # 安装后确认模块目录与配置
 ls -l /data/adb/modules/mem_control/bin/memctl.sh
 cat /data/adb/mem_control/config.env
@@ -371,11 +399,12 @@ sh $CTL zstd-apply 5
 ### 7.5 持久化与开机恢复
 
 ```bash
-# 1) 打开“开机恢复等级”开关，检查配置被保存
+# 1) 在 WebUI 里应用一个 zstd 等级，检查配置被保存
 cat /data/adb/mem_control/config.env
 ```
 
-期望：`ZSTD_ON_BOOT=1`。
+期望：`ZSTD_LEVEL=3`（或你选的等级），且 `ENABLED=1` —— 没有单独的“开机恢复”键，
+保存即持久化。
 
 ```bash
 # 2) 重启后确认等级被恢复
