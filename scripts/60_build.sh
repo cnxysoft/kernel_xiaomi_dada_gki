@@ -88,9 +88,11 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	if [ "${MEMCOMP:-false}" = "true" ] && [ "${MEMCOMP_CONTROL:-false}" = "true" ]; then
 		# Diagnostic build: there is deliberately no anonymous-swap backend,
 		# so only the prerequisites may be in and memcomp must stay out.
+		# CONFIG_ZSMALLOC is intentionally not asserted: without zram/zswap
+		# nothing selects it, so kconfig drops it (this is exactly why the
+		# memcomp series makes it user-selectable).
 		assert_config CONFIG_MEMCOMP n
 		assert_config CONFIG_SWAP y
-		assert_config CONFIG_ZSMALLOC y
 		assert_config CONFIG_CRYPTO_ZSTD y
 		assert_config CONFIG_ZRAM n
 		assert_config CONFIG_ZSWAP n
