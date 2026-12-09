@@ -1,0 +1,99 @@
+diff --git a/lkm/Kbuild b/lkm/Kbuild
+index e3e175b..f8da81d 100644
+--- a/lkm/Kbuild
++++ b/lkm/Kbuild
+@@ -8,6 +8,7 @@ obj-$(CONFIG_KP_LKM) += kernelpatch.o
+ kernelpatch-objs := \
+ 	core/init.o \
+ 	infra/symbol_resolver.o \
++	infra/kallsyms_compat.o \
+ 	infra/patch_memory.o \
+ 	infra/syscall_table.o \
+ 	infra/sha256.o \
+diff --git a/lkm/infra/kallsyms_compat.c b/lkm/infra/kallsyms_compat.c
+new file mode 100644
+index 0000000..1f49ec4
+--- /dev/null
++++ b/lkm/infra/kallsyms_compat.c
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Copyright (C) 2023 bmax121. All Rights Reserved.
++ *
++ * kallsyms_lookup_name() compatibility definition for kernels that do not
++ * export it to modules.
++ *
++ * Android GKI (ACK) exports kallsyms_lookup_name() for vendor modules, and the
++ * rest of this module links it directly because of that.  A tree that only
++ * carries the mainline kallsyms interface - the Qualcomm/Lineage vendor tree
++ * this module is built against does - exports sprint_symbol() and friends but
++ * not kallsyms_lookup_name(), so an external module that references it gets a
++ * "modpost: undefined!" link failure, and an .ko built past that would fail to
++ * load with "Unknown symbol kallsyms_lookup_name".
++ *
++ * Defining the name inside the module fixes both problems without touching the
++ * kernel: the definition satisfies every in-module reference (including the
++ * function pointer a KPM receives as "kallsyms_lookup_name"), and the real
++ * function is bootstrapped once per module load through a kprobe, which only
++ * needs the GPL-exported register_kprobe()/unregister_kprobe().  A tree that
++ * does export the symbol gets the same behaviour: the probe resolves the
++ * built-in function by name and every call is forwarded to it.
++ *
++ * The call is made through a function pointer whose type matches the kernel
++ * prototype exactly, so the kCFI type hash at the indirect call site matches
++ * the one in the kernel function's __cfi_ preamble.
++ */
++#include <linux/errno.h>
++#include <linux/kallsyms.h>
++#include <linux/kernel.h>
++#include <linux/kprobes.h>
++#include <linux/mutex.h>
++
++#include "../include/kp_lkm.h"
++
++typedef unsigned long (*kp_kallsyms_lookup_name_t)(const char *name);
++
++static kp_kallsyms_lookup_name_t kp_kallsyms_lookup_name_fn;
++static DEFINE_MUTEX(kp_kallsyms_lookup_name_lock);
++
++#if IS_ENABLED(CONFIG_KPROBES)
++static int kp_kallsyms_bootstrap(void)
++{
++	/* register_kprobe() resolves the symbol itself; .addr is the address we
++	 * want, and the probe never has to fire because it is removed at once. */
++	struct kprobe probe = {
++		.symbol_name = "kallsyms_lookup_name",
++	};
++	int ret;
++
++	ret = register_kprobe(&probe);
++	if (ret) {
++		logke("cannot probe kallsyms_lookup_name: %d\n", ret);
++		return ret;
++	}
++	kp_kallsyms_lookup_name_fn = (kp_kallsyms_lookup_name_t)(void *)probe.addr;
++	unregister_kprobe(&probe);
++	logki("kallsyms_lookup_name resolved through kprobe at %px\n",
++	      kp_kallsyms_lookup_name_fn);
++	return 0;
++}
++#else
++static int kp_kallsyms_bootstrap(void)
++{
++	logke("CONFIG_KPROBES is disabled: kallsyms_lookup_name cannot be resolved\n");
++	return -EOPNOTSUPP;
++}
++#endif
++
++unsigned long kallsyms_lookup_name(const char *name)
++{
++	if (unlikely(!READ_ONCE(kp_kallsyms_lookup_name_fn))) {
++		mutex_lock(&kp_kallsyms_lookup_name_lock);
++		if (!kp_kallsyms_lookup_name_fn)
++			kp_kallsyms_bootstrap();
++		mutex_unlock(&kp_kallsyms_lookup_name_lock);
++	}
++	if (!kp_kallsyms_lookup_name_fn)
++		return 0;
++	return kp_kallsyms_lookup_name_fn(name);
++}

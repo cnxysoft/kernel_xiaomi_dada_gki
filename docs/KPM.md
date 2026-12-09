@@ -3,6 +3,12 @@
 > 结论先行：**厂商底座不能整目录换成上游 SukiSU-Nova**，因为厂商树的内核代码
 > 依赖树自带的 KernelSU 里的 SELinux 函数。KPM 是**移植进**树自带的实现里的，
 > 同时补上 SukiSU-Nova 的统一 extension ioctl 和 UAPI 6。
+>
+> **KPM 的内核侧有两条路线**：本文件描述的是**静态 patch**（把 KP 打进 `Image`，
+> 见文末「用 KernelPatch 静态 patch」一节，保留为 fallback）；工程上主推的是
+> **LKM 路线** —— 把 KernelPatch 编成 `kernelpatch.ko`，不刷 `Image`、失败只
+> 影响 `insmod`。构建方式、M1–M4 里程碑、验收项与风险见
+> [docs/KPM-LKM.md](KPM-LKM.md)（CI 输入 `use_kpm_lkm`）。
 
 ## 为什么不能整目录替换
 
