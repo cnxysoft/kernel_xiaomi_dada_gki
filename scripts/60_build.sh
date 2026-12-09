@@ -73,6 +73,25 @@ assert_config() {
 	log "  ${expr}=${got}"
 }
 
+# Same as assert_config, but accepts any of the listed values.  The vendor
+# tree ships zram as a module (CONFIG_ZRAM=m) on the stock configuration, so
+# "there is a way to reclaim anonymous memory" has to accept both y and m.
+assert_config_one_of() {
+	local expr="$1" got want
+	shift
+	got="$(sed -n -E "s/^# ${expr} is not set\$/n/p;s/^${expr}=(.*)\$/\1/p" "${CONFIG}" | head -n1 || true)"
+	if [ -z "${got}" ]; then
+		got="n"
+	fi
+	for want in "$@"; do
+		if [ "${got}" = "${want}" ]; then
+			log "  ${expr}=${got}"
+			return 0
+		fi
+	done
+	die "${expr} is '${got}', expected one of: $*"
+}
+
 log "checking the effective configuration"
 assert_config CONFIG_MODVERSIONS y
 assert_config CONFIG_MODULE_SIG y
@@ -123,7 +142,9 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	elif [ "${USE_LZ4KD:-true}" != "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" != "true" ]; then
 		# Every build needs at least one way to reclaim anonymous memory.
 		# Without zram (and without memcomp) the phone has no swap at all.
-		assert_config CONFIG_ZRAM y
+		# The vendor tree builds zram as a module on its stock configuration,
+		# which is a perfectly good swap backend, so accept m as well as y.
+		assert_config_one_of CONFIG_ZRAM y m
 	fi
 	if [ "${USE_LZ4KD:-true}" = "true" ]; then
 		# The lz4kd compressor has to be really compiled in, otherwise the
