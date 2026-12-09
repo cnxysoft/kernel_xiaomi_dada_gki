@@ -129,9 +129,15 @@ algorithm_available() {
 }
 
 device_initialized() {
+	# Do not compare numerically: Android's toybox test truncates to 32 bits,
+	# so 17179869184 (a 16 GiB zram) reads as 0 and the caller would take the
+	# "not initialised yet" path and then fail with -EBUSY.  Any non-zero
+	# decimal string means initialised.
 	_disk=$(attr_read "$ZRAM_SYSFS/disksize")
-	[ -n "$_disk" ] || return 1
-	[ "$_disk" -gt 0 ] 2>/dev/null
+	case "$_disk" in
+	'' | 0 | *[!0-9]*) return 1 ;;
+	esac
+	return 0
 }
 
 swap_active() {
