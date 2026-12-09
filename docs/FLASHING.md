@@ -70,27 +70,30 @@ python3 scripts/inspect_bootimg.py boot_stock.img
 
 ---
 
-## 1. 两种可刷的镜像
+## 1. 可刷的镜像：只有一种形态
 
-先搞清楚**两个镜像的区别**，再决定刷哪个 —— 它们的内核载荷是同一个，差别只在
-「头部」和「分区尾部」：
+**流水线产出的所有 boot 镜像都是「完整分区镜像」**：大小恰好 100,663,296 字节
+（= `boot_a` 分区大小），末尾 64 字节是 AVB footer（魔数 `AVBf`），footer 前面是带三个
+build props 的未签名 vbmeta 块。区别只在 header：
 
 | | `boot.img`（CI 产物） | `boot-stockheader.img`（用原厂 boot 重打包） |
 |---|---|---|
-| 大小 | **37,826,560** | **100,663,296**（= `boot_a` 分区大小） |
+| 大小 | **100,663,296**（= 分区大小） | **100,663,296**（= 分区大小） |
 | header | v3，从零合成 | **原厂 v4 头**，逐字节保留（load address / page size / ramdisk / 附加设备树 / cmdline / os_version） |
 | 内核载荷 | 同一个 `Image` | 同一个 `Image` |
-| 分区尾部 | 不动，保留分区里原来的内容 | **零填充**（原厂的 vbmeta 与 AVB footer 不带过来） |
-| AVB footer | 无 | 无 |
+| 分区尾部 | 补了**新的** AVB footer + vbmeta（描述这个内核） | 同左 |
 | 怎么刷 | `fastboot flash boot_a boot.img` | `fastboot flash boot_a boot-stockheader.img` |
 
-**两个都能刷进去**（都 ≤ 分区大小）。取舍：
+两个都**整分区写满**、都带 footer，刷哪个都能过 boot 的链式校验。区别只在 header：
+`boot-stockheader.img` 用原厂头部，只有在原厂镜像里有 ramdisk / 附加设备树（用
+`scripts/inspect_bootimg.py` 确认）时才有必要；本机实测原厂 boot 是 ramdisk=0 + dtb=0，
+所以两种都可以。
 
-- `boot.img` 只写分区的前 37.8 MB，分区尾部保持原样 —— 这与设备**当前正在跑的
-  状态完全一致**，所以它是**最稳的那一个**；
-- `boot-stockheader.img` 把整个分区写满，尾部是干净的零。分区内容更规整，
-  但也意味着分区里原来的 AVB footer 被清掉了。这台机器的 boot 分区本来就没在
-  校验 AVB（它现在就在跑一个 vbmeta blob 已被内核盖住的分区），所以没有影响。
+> ⚠️ **不要再找「只写前 37 MB」的镜像，也不要刷不带 footer 的镜像。**
+> boot 分区被 `vbmeta_a` 的 chain partition descriptor 校验：尾部没有 footer 时引导器
+> 找不到子 vbmeta，**刷完 10 秒内退回 fastboot**（`slot-unbootable:a:yes`）。
+> 根因、实测对照矩阵与证据见
+> [docs/BOOT_FROM_PARTITION_ROOTCAUSE.md](BOOT_FROM_PARTITION_ROOTCAUSE.md)。
 
 ### 1.1 立刻能刷的：`boot.img`
 
@@ -100,7 +103,12 @@ CI 产物里就有，**不需要原厂镜像**，直接：
 fastboot flash boot_a boot.img
 ```
 
-### 1.2 用原厂 boot.img 重打包
+镜像由 `scripts/80_package.sh` 生成：mkbootimg → `scripts/add_avb_footer.sh` 补 footer →
+`check_bootimg_size.py --exact` 与 `check_avb_footer.py --exact` 双重自检。任何一步失败
+**构建即失败**，不会产出可刷的坏镜像；footer 的 salt 固定，同样的内核与 header
+每次产出的字节完全一致。
+
+### 1.2 用原厂 boot.img 重打包（想要原厂 header 时）
 
 只有在你想要**原厂头部**（原厂镜像里可能有 ramdisk / 附加设备树）时才需要这一步。
 
@@ -109,20 +117,21 @@ fastboot flash boot_a boot.img
 fastboot fetch boot boot_stock.img
 python3 scripts/inspect_bootimg.py boot_stock.img        # 看清楚里面有什么
 
-# 2) 重打包（仓库里的脚本会自动补齐到分区大小并做尺寸自检）
+# 2) 重打包 + 补 footer + 自检（脚本一次做完）
 bash scripts/make_boot_stockheader.sh \
     boot_stock.img \
     Image-Mi15-Dada-6.6.144-android15-8-4k \
     boot-stockheader.img
 
-# 3) 确认结果
-python3 scripts/inspect_bootimg.py  boot-stockheader.img
-python3 scripts/check_bootimg_size.py boot-stockheader.img --exact
+# 3) 确认结果（脚本已经跑过，手工再确认也可以）
+python3 scripts/inspect_bootimg.py      boot-stockheader.img
+python3 scripts/check_bootimg_size.py   boot-stockheader.img --exact
+python3 scripts/check_avb_footer.py     boot-stockheader.img --exact
 ```
 
-> **这一种刷法在 2026-12-08 的真机验证里成功开过机**：V2（厂商底座 + zram 内建 + lz4kd）
-> 就是用「原厂 header + 我们的内核」刷进去的，
-> `uname -r` = `6.6.144-android15-8-4k`，609 个模块全部加载。
+> **这一种刷法在 2026-12-09 的真机验证里成功开过机**：设备 `boot_a` 上跑的就是这条
+> 路径产出的镜像（sha256 `888320a5d348f58f8c7b74da015690aae5a84799d4f5b9f7dda55e8704b7c3dc`），
+> `uname -r` = `6.6.144-android15-8-4k`，`ro.boot.verifiedbootstate` = `green`。
 
 ### 1.3 ⚠️ 镜像必须比分区小（这里踩过坑）
 
@@ -144,31 +153,35 @@ fastboot: error: Command failed
 **`Sending ... OKAY` 只代表传输成功，不代表写入成功**；决定性的一行是
 `Writing ... FAILED`。
 
-现在这件事由脚本兜底：
+现在这件事由流水线兜底：
 
 - `scripts/mkbootimg.py --stock` 产出的镜像**总长恰好等于分区大小**
   （原厂 boot_a.img 就是从分区上 dump 的，所以它的文件大小**就是**分区大小，
   这是一条事实，不是假设）；
-- `scripts/check_bootimg_size.py` 检查镜像大小，超了直接报错；
-- `scripts/80_package.sh` 在打包时强制调用这个检查，**超了让构建失败**；
-- `scripts/selftest_bootimg.sh` 用合成的原厂镜像覆盖重打包这条路径
+- `scripts/add_avb_footer.sh` 按 boot header 描述的长度截断（按 header 版本取 v3/v4
+  或 v0–v2 的字段偏移）、4096 对齐，再调 avbtool 补 footer —— 顺带把旧尾部一起裁掉；
+- `scripts/check_bootimg_size.py --exact` 与 `scripts/check_avb_footer.py --exact` 在
+  打包时强制运行，**任何一项不过就让构建失败**；
+- `scripts/selftest_bootimg.sh` 用合成的原厂镜像覆盖重打包与 footer 正负样本
   （CI 没有原厂镜像，没有这个自测这条路径就永远不会被执行）。
 
-**尾部为什么不带原厂那截？** 原厂镜像的尾部是「填充 + vbmeta blob + 64 字节
-AVB footer」，三样都描述**原厂内核**：vbmeta 里的哈希描述符覆盖的是原厂内容，
+**尾部为什么不保留原厂那截、而要重新生成？** 原厂镜像的尾部是「填充 + vbmeta blob +
+64 字节 AVB footer」，三样都描述**原厂内核**：vbmeta 里的哈希描述符覆盖的是原厂内容，
 而 vbmeta 本身位于偏移 **36,888,576** 处，正好被更大的新内核盖住，连挪都挪不走。
-保留一个过期的 footer 比没有 footer 更糟 —— bootloader 会找到它，然后拿它去校验
-一段根本对不上的内容。所以尾部一律**零填充**，镜像里不带 AVB footer。
-这台机器的 boot 分区本来就没在校验 AVB（它现在就在跑一个 vbmeta blob 已被内核
-盖住的分区），要彻底关掉校验就刷产物里的 `vbmeta_disabled.img`。
+保留一个过期的 footer 比没有 footer 更糟 —— bootloader 会找到它，然后拿它去校验一段
+根本对不上的内容。所以尾部一律丢弃，由 `scripts/add_avb_footer.sh` 写入**描述新内核**的
+footer + vbmeta。**不要**刷 `vbmeta_disabled.img`，也不要用 `--disable-verity`：
+那会连原厂 boot 都起不来（见
+[docs/BOOT_FROM_PARTITION_ROOTCAUSE.md](BOOT_FROM_PARTITION_ROOTCAUSE.md) 第 4 节）。
 
 ---
 
-## 2. 备选：直接刷从零合成的 boot.img
+## 2. 从零合成的 `boot.img`（CI 默认路径）
 
-CI 产物里的 `boot.img` 就是这种（header v3、只有内核）。
+CI 产物里的 `boot.img` 走的就是这条路径（header v3、只有内核，末尾补 footer）。
 **只有在 `inspect_bootimg.py` 确认原厂 boot 里 ramdisk=0 且没有附加设备树时才可用**；
-本机实测原厂 boot 就是 ramdisk=0 + dtb=0，所以这个镜像可以用。
+本机实测原厂 boot 就是 ramdisk=0 + dtb=0，所以这个镜像可以直接用。不放心就用 §1.2 的
+原厂 header 重打包 —— 两者都是 96 MiB 带 footer 的整分区镜像，都能过 boot 的链式校验。
 
 ---
 
@@ -182,45 +195,38 @@ fastboot getvar current-slot        # 期望：a 或 b
 fastboot getvar unlocked             # 期望：yes
 ```
 
-### 3.2 AVB / vbmeta
+### 3.2 不要动 vbmeta
 
-这台机器之前能直接刷第三方内核 img，说明**解锁状态下 bootloader 已经接受未签名镜像**，
-**vbmeta 那一步多半不需要**。但如果出现下面任一现象，就补上 vbmeta：
+**这一节以前写的是「刷 vbmeta_disabled.img」，现已作废。** 解锁状态下 bootloader 接受
+自编译镜像，是因为 boot 镜像自带了 footer + 未签名 vbmeta（`--algorithm NONE`），不是
+因为改了 vbmeta。
 
-- `fastboot flash boot boot.img` 直接报 `Verification failed`
-- 能刷进去但卡在开机图，日志里有 `dm-verity` / `Verification failed`
+`fastboot --disable-verity --disable-verification flash vbmeta` 会让**原厂 boot 也无法
+启动**：fastboot 只在内存里改写 vbmeta，没有更新签名覆盖的 hash，破坏了 vbmeta 的
+自洽性；恢复必须刷回原厂 `vbmeta_a.img`。实测记录见
+[docs/BOOT_FROM_PARTITION_ROOTCAUSE.md](BOOT_FROM_PARTITION_ROOTCAUSE.md) 第 4 节。
 
-```bash
-# 只有需要时才做。CI 产物里有 vbmeta_disabled.img（flags 3 = disable-verity + disable-verification）
-fastboot flash vbmeta vbmeta_disabled.img
-# A/B 设备如果提示找不到分区，按当前 slot 指定：
-fastboot flash --slot=all vbmeta vbmeta_disabled.img
-```
-
-> 分区名是 `vbmeta`（不是 `vbmeta_a`/`vbmeta_b`，除非 fastboot 明确报错要求）。
-> **顺序：先 vbmeta，后 boot。** 反过来刷，bootloader 会先用旧 vbmeta 去校验新 boot，
-> 结果一样失败。
+**保持 `vbmeta_a` 原厂原样不动。** 不需要 `--disable-verity`，不需要
+`--disable-verification`，产物里也不再提供 `vbmeta_disabled.img`。
 
 ### 3.3 刷内核
 
 ```bash
-# 方案 A（最稳）：直接刷 CI 产物里的 boot.img
-#   37,826,560 字节，只写分区的前 37.8 MB，尾部保持原样
+# 方案 A（默认）：CI 产物里的 boot.img
+#   100,663,296 字节 = 分区大小，带 AVB footer + vbmeta，整分区刷入
 fastboot flash boot_a boot.img
-# 如果是 A/B 设备，另一个 slot 也刷一份，避免 OTA 切回去
-fastboot flash --slot=all boot_a boot.img
 
-# 方案 B：刷第 1.2 节用原厂头部重打包出来的那个
-#   100,663,296 字节 = 分区大小，整个分区写满，尾部零填充
+# 方案 B：第 1.2 节用原厂头部重打包出来的那个
+#   同样 100,663,296 字节、带 footer，只是 header 用原厂的
 fastboot flash boot_a boot-stockheader.img
-fastboot flash --slot=all boot_a boot-stockheader.img
 
-# 方案 C：只刷内核本体（AnyKernel3 也走这条路）
-fastboot flash boot_a Image-Mi15-Dada-6.6.144-android15-8-4k
+# 方案 C：recovery / KernelSU / SukiSU 管理器刷 AnyKernel3 zip
+#   zip 里是同一份 96 MiB 带 footer 的镜像，脚本整块写入并回读校验 sha256
 ```
 
-> 分区名要带 slot 后缀：`boot_a` / `boot_b`。用 `fastboot flash boot <img>`
-> 会写到当前 slot，也可以，但写全 `boot_a` 更明确。
+> 分区名要带 slot 后缀：`boot_a` / `boot_b`。A/B 设备上用 `fastboot flash boot <img>`
+> 会写到当前 slot，写全 `boot_a` 更明确。**不要**拿 37.8 MB 的裸内核（`Image-*`）去刷
+> boot 分区 —— 那不是完整分区镜像，缺少 footer，刷完 10 秒内会退回 fastboot。
 >
 > ⚠️ **如果看到 `Writing 'boot_a' FAILED (remote: 'Error flashing partition : 0000000B')`**，
 > 那就是**镜像比分区大了**（`Sending ... OKAY` 只说明传输成功）。用
@@ -245,7 +251,7 @@ fastboot flash boot boot_stock.img
 fastboot reboot
 ```
 
-如果刷了 vbmeta_disabled.img，也刷回原厂 vbmeta：
+如果之前误刷过 `vbmeta_disabled.img` 或用过 `--disable-verity`，把原厂 vbmeta 刷回去：
 
 ```bash
 fastboot fetch vbmeta vbmeta_stock.img     # 备份过才用

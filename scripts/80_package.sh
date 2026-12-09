@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Package the built kernel into flashable artifacts.
 #
-#   boot.img                  fastboot flash boot   (after the vbmeta dance)
+#   boot.img                  fastboot flash boot_a boot.img
 #   AnyKernel3-<name>.zip     flash from recovery / SukiSU / KernelSU manager
 #   Image-<name>              the raw kernel image
-#   vbmeta_disabled.img       optional, lets an unlocked bootloader accept
-#                             the unsigned boot image
+#
+# Every boot image that leaves this script is a complete boot partition image:
+# it is exactly as large as the boot_a partition and it ends with the AVB
+# footer that the bootloader needs to verify the image.  The AnyKernel3 zip
+# carries the same image, so both flashing routes write a boot partition that
+# passes the chained verification of boot_a.  An image without the footer
+# drops back to fastboot within ten seconds, see
+# docs/BOOT_FROM_PARTITION_ROOTCAUSE.md.
 #
 # The boot image is normally built from scratch (header v3, kernel only).
 #
 # That is only correct when the boot partition of the device carries nothing
 # but the kernel: on a GKI device the generic ramdisk is on init_boot and the
-# vendor ramdisk on vendor_boot.  That layout was assumed, never verified on
-# the device, and a boot image without the ramdisk or without the device tree
-# does not boot.
+# vendor ramdisk on vendor_boot.
 #
 # When a stock boot image is available (STOCK_BOOT=/path/to/stock_boot.img)
 # the packaging repacks it instead: the stock header is kept byte for byte and
@@ -21,8 +25,8 @@
 # bootable image, and scripts/inspect_bootimg.py shows what the stock image
 # actually contains.
 #
-# Either way the boot image has to FIT into the boot partition.  An image that
-# is larger is transferred by fastboot and then refused by the bootloader:
+# Either way the image has to FIT into the boot partition.  An image that is
+# larger is transferred by fastboot and then refused by the bootloader:
 #
 #   fastboot flash boot_a boot.img
 #   Warning: skip copying boot_a image avb footer (boot_a partition size:
@@ -74,7 +78,8 @@ if has image; then
 fi
 
 # ------------------------------------------------------------------- boot.img
-if has bootimg; then
+# The AnyKernel3 zip ships the same image, so it is needed for both formats.
+if has bootimg || has anykernel; then
 	if [ -n "${STOCK_BOOT}" ]; then
 		[ -f "${STOCK_BOOT}" ] || die "the stock boot image ${STOCK_BOOT} does not exist"
 		log "building boot.img from the stock image ${STOCK_BOOT}"
@@ -82,7 +87,6 @@ if has bootimg; then
 			--kernel "${IMAGE}" \
 			--stock "${STOCK_BOOT}" \
 			--out "${OUTDIR}/boot.img"
-		python3 "${HERE}/inspect_bootimg.py" "${OUTDIR}/boot.img"
 	else
 		log "building boot.img"
 		warn "no stock boot image given: the boot image is synthesised from scratch (header v3, kernel only)."
@@ -138,37 +142,34 @@ print("boot.img header: v%d, header_size %d, os_version 0x%08x, kernel %d bytes"
 PY
 	fi
 
-	# A self built image carries no valid AVB footer, so the stock
-	# bootloader refuses it.  On an unlocked device the standard way out is
-	# a vbmeta image with the "disable verification" and "disable verity"
-	# flags.  avbtool is optional: without it the user has to use the
-	# vbmeta of their own backup.
-	# avbtool is not on PyPI, the upstream is the AOSP external/avb project
-	# that the workflow clones into ${WORK}/avb.
-	AVBTOOL="${AVBTOOL:-${WORK}/avb/avbtool.py}"
-	if [ -f "${AVBTOOL}" ]; then
-		python3 "${AVBTOOL}" make_vbmeta_image \
-			--flags 3 \
-			--output "${OUTDIR}/vbmeta_disabled.img" >/dev/null 2>&1 \
-			|| warn "avbtool failed to build vbmeta_disabled.img"
-	elif python3 -c 'import avbtool' >/dev/null 2>&1; then
-		python3 -m avbtool make_vbmeta_image \
-			--flags 3 \
-			--output "${OUTDIR}/vbmeta_disabled.img" >/dev/null 2>&1 \
-			|| warn "avbtool failed to build vbmeta_disabled.img"
-	else
-		warn "avbtool is not available: vbmeta_disabled.img was not generated"
-	fi
-	if [ -f "${OUTDIR}/vbmeta_disabled.img" ]; then
-		log "vbmeta: ${OUTDIR}/vbmeta_disabled.img"
-	fi
+	# The boot partition of the device is verified through the AVB footer at
+	# its end: the vbmeta of the device chains to boot and the bootloader
+	# hashes the payload before it runs it.  A zero filled tail fails that
+	# verification and the device drops back to fastboot within ten seconds,
+	# so the footer is part of the packaging, not an optional step.
+	#
+	# avbtool is vendored (scripts/vendor/avbtool.py, pin and license in
+	# scripts/vendor/README.md): the image has to be reproducible and the
+	# build has to fail loudly when the tool is missing.
+	AVBTOOL="${AVBTOOL:-${HERE}/vendor/avbtool.py}"
+	[ -f "${AVBTOOL}" ] \
+		|| die "the vendored avbtool ${AVBTOOL} is missing (see scripts/vendor/README.md)"
+	AVBTOOL="${AVBTOOL}" BOOT_PARTITION_SIZE="${BOOT_PARTITION_SIZE}" \
+		bash "${HERE}/add_avb_footer.sh" "${OUTDIR}/boot.img" \
+		|| die "the AVB footer could not be added to boot.img"
+	log "boot.img: AVB footer added"
 
-	# The boot image has to fit into the boot partition.  An image that is
-	# larger is transferred by fastboot and then refused by the bootloader,
-	# so this is a hard error, not a warning.
+	python3 "${HERE}/inspect_bootimg.py" "${OUTDIR}/boot.img"
+
+	# The image has to be exactly as large as the boot partition and the
+	# footer has to describe the image that was just built.  Both are hard
+	# errors: an image that misses either one does not boot.
 	python3 "${HERE}/check_bootimg_size.py" "${OUTDIR}/boot.img" \
-		--partition-size "${BOOT_PARTITION_SIZE}" \
+		--partition-size "${BOOT_PARTITION_SIZE}" --exact \
 		|| die "the boot image does not fit into the boot partition (see above)"
+	python3 "${HERE}/check_avb_footer.py" "${OUTDIR}/boot.img" \
+		--partition-size "${BOOT_PARTITION_SIZE}" --exact \
+		|| die "the boot image does not carry a valid AVB footer (see above)"
 fi
 
 # The repack path of mkbootimg.py needs a stock boot image, which the CI does
@@ -190,7 +191,14 @@ if has anykernel; then
 	trap 'rm -rf "${AK3_WORK}"' EXIT
 	cp -a "${AK3_SRC}/." "${AK3_WORK}/"
 	rm -rf "${AK3_WORK}/.git"
-	cp -f "${IMAGE}" "${AK3_WORK}/Image"
+	# The zip ships the complete boot partition image, footer included: the
+	# recovery script writes it to the boot partition as a whole.  Repacking
+	# the kernel into the stock image on the device would leave the old footer
+	# behind (it describes the stock kernel), and a boot image whose footer
+	# does not match its payload does not boot.
+	BOOT_IMAGE_SHA256="$(sha256sum "${OUTDIR}/boot.img" | cut -d' ' -f1)"
+	cp -f "${OUTDIR}/boot.img" "${AK3_WORK}/boot.img"
+	rm -f "${AK3_WORK}/Image"
 
 	if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 		AK3_FEATURES="KernelSU + SUSFS, vendor base (KMI restrictions lifted)"
@@ -201,6 +209,11 @@ if has anykernel; then
 	cat >"${AK3_WORK}/anykernel.sh" <<AKSH
 ### AnyKernel3 Ramdisk Mod Script
 ## ${KERNEL_NAME} for Xiaomi 15 (dada) - GKI android15-6.6 / KMI android15-8
+##
+## The payload is a complete boot partition image (${BOOT_PARTITION_SIZE} bytes,
+## AVB footer and chained vbmeta included), not a kernel that gets repacked into
+## the stock image.  It is written to the boot partition as a whole and read
+## back afterwards.
 
 properties() { '
 kernel.string=${KERNEL_NAME} ${RELEASE} (${AK3_FEATURES})
@@ -232,14 +245,31 @@ sleep 0.5;
 chmod -R 755 \$AKHOME/tools;
 
 ui_print " Installing ${KERNEL_NAME} ${RELEASE}";
-ui_print " boot carries the kernel only, init_boot and vendor_boot are untouched";
+ui_print " Writing the complete boot partition image (AVB footer included)";
 
-split_boot;
-if [ -f "split_img/ramdisk.cpio" ]; then
-	unpack_ramdisk;
-	write_boot;
+# flash_generic boot writes \$AKHOME/boot.img - this complete boot partition
+# image - to the boot partition, and refuses an image that does not fit.
+flash_generic boot;
+
+ui_print " Verifying the written boot partition...";
+EXPECTED_SIZE=${BOOT_PARTITION_SIZE};
+EXPECTED_SHA256=${BOOT_IMAGE_SHA256};
+SIZE=\$(wc -c < "\$BLOCK");
+if [ "\$SIZE" != "\$EXPECTED_SIZE" ]; then
+	abort "boot\$SLOT is \$SIZE bytes, expected \$EXPECTED_SIZE bytes. Aborting...";
+fi;
+if command -v sha256sum >/dev/null 2>&1; then
+	set -- \$(sha256sum "\$BLOCK");
+	if [ "\${1:-}" != "\$EXPECTED_SHA256" ]; then
+		abort "boot\$SLOT does not match the flashed image. Aborting...";
+	fi;
+	ui_print " sha256 matches";
 else
-	flash_boot;
+	MAGIC=\$(dd if="\$BLOCK" bs=1 skip=\$((EXPECTED_SIZE - 64)) count=4 2>/dev/null);
+	if [ "\$MAGIC" != "AVBf" ]; then
+		abort "boot\$SLOT does not end with an AVB footer. Aborting...";
+	fi;
+	ui_print " size and footer magic match";
 fi;
 
 ui_print " Done. Reboot.";
@@ -250,19 +280,26 @@ AKSH
 	( cd "${AK3_WORK}" && zip -r9 -q "${AKZIP}" . -x '.git/*' )
 	log "anykernel3: ${AKZIP}"
 
-	# The zip has to contain the kernel we just built and a sane script.
-	# The extracted files go to disk first: `unzip -p ... | grep -q` would
-	# make unzip die with SIGPIPE, and `set -o pipefail` would then turn a
-	# healthy check into a failed build.
+	# The zip has to carry the complete boot image we just built and a script
+	# that writes it.  The extracted files go to disk first: `unzip -p ... |
+	# grep -q` would make unzip die with SIGPIPE, and `set -o pipefail` would
+	# then turn a healthy check into a failed build.
 	CHECK_DIR="$(mktemp -d)"
 	trap 'rm -rf "${AK3_WORK}" "${CHECK_DIR}"' EXIT
 	unzip -p "${AKZIP}" anykernel.sh >"${CHECK_DIR}/anykernel.sh" 2>/dev/null || true
 	grep -q 'BLOCK=boot' "${CHECK_DIR}/anykernel.sh" \
 		|| die "the anykernel script is broken"
-	unzip -p "${AKZIP}" Image >"${CHECK_DIR}/Image" 2>/dev/null || true
-	strings_dump "${CHECK_DIR}/Image" "${CHECK_DIR}/Image.strings"
-	grep -q "${RELEASE}" "${CHECK_DIR}/Image.strings" \
-		|| die "the wrong Image was packed into the zip"
+	grep -q 'flash_generic boot' "${CHECK_DIR}/anykernel.sh" \
+		|| die "the anykernel script does not write the boot partition"
+	grep -q "${BOOT_IMAGE_SHA256}" "${CHECK_DIR}/anykernel.sh" \
+		|| die "the anykernel script does not embed the sha256 of the boot image"
+	grep -q "${RELEASE}" "${CHECK_DIR}/anykernel.sh" \
+		|| die "the anykernel script does not name this build"
+	unzip -p "${AKZIP}" boot.img >"${CHECK_DIR}/boot.img" 2>/dev/null || true
+	[ -s "${CHECK_DIR}/boot.img" ] || die "the zip does not contain boot.img"
+	PACKED_SHA256="$(sha256sum "${CHECK_DIR}/boot.img" | cut -d' ' -f1)"
+	[ "${PACKED_SHA256}" = "${BOOT_IMAGE_SHA256}" ] \
+		|| die "the zip carries a different boot image (${PACKED_SHA256})"
 	rm -rf "${CHECK_DIR}" "${AK3_WORK}"
 	trap - EXIT
 fi
@@ -304,6 +341,10 @@ fi
 {
 	echo "kernel: ${KERNEL_NAME}"
 	echo "release: ${RELEASE}"
+	if [ -f "${OUTDIR}/boot.img" ]; then
+		echo "boot: complete boot partition image, ${BOOT_PARTITION_SIZE} bytes with AVB footer"
+		echo "boot sha256: $(sha256sum "${OUTDIR}/boot.img" | cut -d' ' -f1)"
+	fi
 	echo "${SOURCE_LINE}"
 	echo "${KMI_LINE}"
 	echo "root: ${KSU_SHA:-unknown}"

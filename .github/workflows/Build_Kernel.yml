@@ -110,16 +110,13 @@ jobs:
             bc bison flex libssl-dev libelf-dev dwarves zstd \
             build-essential python3 python3-pip python-is-python3 \
             cpio rsync curl ca-certificates unzip zip git
-          # avbtool is optional, it only produces the "verification disabled"
-          # vbmeta image that helps with the flashing step.  It is not on
-          # PyPI, the only upstream is the AOSP external/avb project.
-          if [ ! -d /home/runner/gki-work/avb ]; then
-            git clone --depth=1 -q \
-              https://android.googlesource.com/platform/external/avb \
-              /home/runner/gki-work/avb \
-              || echo "avbtool is not available"
-          fi
-          python3 /home/runner/gki-work/avb/avbtool.py version 2>/dev/null || true
+          # avbtool is vendored in the repository (scripts/vendor/avbtool.py,
+          # pin and license in scripts/vendor/README.md): adding the AVB footer
+          # is part of the packaging now, so the tool has to be the exact one
+          # the image was verified with, and a missing or broken tool has to
+          # fail the build instead of shipping a boot image without a footer.
+          ( cd scripts/vendor && sha256sum -c avbtool.py.sha256 )
+          python3 scripts/vendor/avbtool.py version
           pahole --version || true
           python3 --version
       - name: Cache the toolchain and the source archives
@@ -235,10 +232,21 @@ jobs:
             | zram | lz4kd (`${{ inputs.use_lz4kd }}`) |
             | WSF anti-downgrade lock (experimental) | `${{ inputs.use_wsf }}` |
 
-            Flash it (unlocked bootloader):
+            Flash it (unlocked bootloader).  `boot.img` is a complete `boot_a`
+            partition image (100663296 bytes) that ends with the AVB footer the
+            bootloader verifies, so flash it as a whole:
 
             ```
-            fastboot flash --disable-verity --disable-verification vbmeta vbmeta_disabled.img
-            fastboot flash boot boot.img
+            fastboot flash boot_a boot.img
+            fastboot reboot
             ```
+
+            Do **not** use `--disable-verity` / `--disable-verification` and do
+            not flash a vbmeta image: the verification of boot only passes
+            because of the footer, and rewriting the stock vbmeta makes even the
+            stock boot image unbootable (`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`).
+
+            The `AnyKernel3-*.zip` writes the same image to the boot partition
+            from recovery or from the KernelSU / SukiSU manager, so it can be
+            used for updates without a PC.
           files: /home/runner/gki-work/artifacts/*
