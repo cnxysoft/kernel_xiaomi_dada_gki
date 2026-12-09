@@ -1,125 +1,110 @@
-# 仓库状态快照（2026-12-09 16:20，交接点）
+# 仓库现状
 
-> 本文件记录「此刻」的事实，供下一次接手（人或 AI）直接续上。历史细节见
-> `docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、`docs/KPM.md`、`docs/KPM-LKM.md`、
-> `docs/EXTENSIONS.md`、`docs/MEMCOMP.md`、`docs/OTA-KEEP-KERNEL.md`、
-> `docs/mem-control-module.md`。
+最后更新：2026-12-09 19:0x（+0800）。这份文件是**当前状态**，不是历史记录；
+需要历史请看 git log 与各专题文档（`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、
+`docs/EXTENSIONS.md`、`docs/KPM-LKM.md`、`docs/mem-control-module.md`、
+`docs/MEMCOMP-6.6-BACKPORT.md`、`docs/OTA-KEEP-KERNEL.md`、`docs/LZ4-STACK.md`）。
 
-## 一句话
+## 1. 一句话
 
-`main`（`9263f6f`）是**能刷、能开机、带 AVB footer、header v4、六项扩展里五项可用、
-已接入 KPM 的 LKM 通路、并自带 Mem Control 模块 v2.1.4** 的内核；zram 双重压缩
-（主 + 二级 + 冷页 daemon）不再需要独立分支，由模块在新内核上直接管理；
-memcomp 仍只到编译与离机审查。
+主线（`origin/main` = `381e159`）已是「可刷、可开机、带 root 与六项扩展、带
+Mem Control 模块」的完整版本：AVB footer、boot header v4、SukiSU + SUSFS
+v2.3、KPM bridge（LKM 形态）、双压缩器 zram（lz4kd + 二级 zstd）、Mem
+Control v2.1.5 全部入库并被真机验证。剩下两条未闭环的线：**KPM 的 `.kpm`
+实际装载会在真机冻住**（M4），**memcomp backport 在真机首屏挂死**（正在用
+QEMU 串口复现定位）。
 
-## 主线（origin/main = `9263f6f`）
+## 2. 主线关键提交
 
 | 提交 | 内容 |
-|---|---|
-| `34c5d61` | AVB footer 进打包流水线（`scripts/add_avb_footer.sh`、`vendor/avbtool.py`、`check_avb_footer.py`、文档） |
-| `ddd6366` | boot header 必须是 **v4**（dada 引导器拒绝 v3，v3 会回 fastboot） |
-| `a1d3776` | 合并 `feat/sukisu-ext-full`：六项 extension handler、真实版本串 `v32680-<sha8>@<branch>` |
-| `24e28b3` | KPM 线启动时的状态文档 |
-| `17e4dad` | 合并 `feat/kpm-lkm`：KernelPatch 以 LKM 形式构建、KPM-only 初始化、SukiSU 魔数桥 shim |
-| `c081f0f` | `CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y`（冷页重压缩需要的 idle 节点） |
-| `4151cec` | 状态快照刷新（KPM + 模块） |
-| `dbcdc27` | 合并 `feat/mem-control-module`：Mem Control v2.1.2 |
-| `9263f6f` | 合并 v2.1.4：重置真正回内核默认、解锁恢复 swappiness=100、运行时改压缩器即重启 daemon、破坏性按钮移到卡片底部红色 |
+| --- | --- |
+| `34c5d61` | AVB footer 进打包流水线（`scripts/add_avb_footer.sh`、`check_avb_footer.py`、vendor avbtool） |
+| `ddd6366` | boot header 默认改回 v4（v3 镜像 fastboot 能写但不引导） |
+| `a1d3776` | 扩展六件套：KPM/UAPI6/susfs/umount/version_spoof/cpu_spoof/dynamic_manager |
+| `17e4dad` | KernelPatch LKM 构建线（`scripts/65_build_kp_lkm.sh` + vendor 符号兼容补丁 + module-list shim） |
+| `c081f0f` | `CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y` 进主线配置 |
+| `4151cec`/`1a75401` | `docs/STATUS.md` 重写与刷新 |
+| `62fd27b` | `docs/KPM-LKM.md` 记录首次真机 KPM bridge 验证 |
+| `381e159` | merge Mem Control v2.1.5（模块 + WebUI + 自测脚本） |
 
-- 内核侧的 zram 能力（都在 main 的 `config/dada.config`）：`CONFIG_ZRAM_MULTI_COMP=y`、
-  `CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y`、`CONFIG_ZRAM_DEF_COMP_LZ4KD=y`；
-  zstd 负等级来自 `patches/0002-crypto-zstd-negative-compression-level.patch`。
-- 设备侧验证过的 `boot.img`（均为 100663296 B、header v4、AVB footer 通过）：
-  - main `48246274442`（`c081f0f`）：`38da6f8b…`，带 ACTIME；
-  - ext 分支 `48215339000`：`e57ba4c8…`（扩展 5 项可用）；
-  - ext-full `48220294055`：`1d30c328…`（六项扩展全注册，KPM 仍 NOT_SUPPORTED）；
-  - zram 分支 `48235138166`：`bbe054bd…`（设备当前内核即它）。
-- 真机：`6.6.144-android15-8-4k`、`boot_completed=1`、609 个模块加载。
+## 3. 设备现状（USB `82481a60`，小米 15 / dada）
 
-## 分支与 worktree
+| 项 | 当前值 |
+| --- | --- |
+| 内核 | `6.6.144-android15-8-4k #1 SMP PREEMPT Wed Dec 9 09:17:28 UTC 2026`（构建自 main + `use_kpm_lkm`） |
+| 启动 | `boot_completed=1`、slot `_a`、`verifiedbootstate=green` |
+| root | `su -c id` = `uid=0 u:r:ksu:s0`（SukiSU 3.0.0，uapi 6） |
+| zram | 默认 `lz4kd`，16 GiB swap on；二级压缩器由 Mem Control 配置 |
+| 模块 | `/proc/modules` 609；`kernelpatch.ko` **未加载**（按需 `insmod`） |
+| Mem Control | v2.1.5 已装；当前配置为「全默认」（ENABLED=0、无主/二级压缩器记录、zstd 3） |
+| memcomp | **未部署**（会挂） |
 
-| 分支 | 状态 | 说明 |
-|---|---|---|
-| `feat/kpm-lkm` | **已合 main** `17e4dad` | CI 输入 `use_kpm=true use_kpm_lkm=true`；产物 `kernelpatch.ko` |
-| `feat/mem-control-module` | **已合 main**（v2.1.4，`9263f6f`） | 模块源码 + WebUI + 文档；`artifacts/mem_control-v2.1.4.zip` |
-| `feat/zram-multicomp` | **退役**（功能被模块接管） | 独立的 `scripts/zram-multicomp.sh` 不再部署；内核配置已进 main |
-| `feat/memcomp-6.6` | 仅编译验证 | 构建期断言 + 上机验证清单已进 `docs/MEMCOMP-6.6-BACKPORT.md` |
-| `feat/ota-keep-kernel` | 真机往返验证 | `scripts/ota-keep-kernel.sh`（status/stage/restore），未合 main |
-| `feat/version-meta` / `feat/version-ext` | 已合入 | 版本串注入 |
-| `feat/wsf-silent-lock` / `feat/memcomp-experiment` | 待取舍 | 旧实验分支 |
+`fastboot boot <img>` 在小米 15 上可用：试引导危险镜像不会写 flash，挂住后
+长按电源键 10 s 即回到 boot_a 的已刷内核。
 
-## 设备现状（USB `82481a60`，小米 15 / dada）
+## 4. 分支
 
-- slot `_a`；`/proc/version` = `6.6.144-android15-8-4k ... #1 SMP PREEMPT Wed Dec 9
-  05:20:59 UTC 2026`（zram 分支内核，配置与 main 等价）；boot_b 原厂 `7935a651…`。
-- zram：当前为**全默认**状态 —— `comp_algorithm` 主 `[lz4kd]`、`recomp_algorithm` 空、
-  disksize 17179869184、swap 已启用、daemon 未运行。
-- Mem Control **v2.1.4**（live 文件已覆盖，免重启）：`ENABLED=0`、WSF 70 /
-  swappiness 100；压缩器设置已清空。语义：应用即持久化，取消固定只还原 WSF/swappiness，
-  「清除压缩器设置」才是压缩层面的全还原（会重建 zram、丢 swap 内容）。
-- SuSFS uname spoof 生效（`uname -r` 6.6.118…）；扩展五项由 `ksud extension list` 查。
+| 分支 | 状态 |
+| --- | --- |
+| `main` = `381e159` | 可刷主线；CI 产物 boot.header v4 + AVB footer |
+| `feat/memcomp-6.6` @ `958ec6f` | memcomp backport，仅编译验证过；真机首屏挂死 |
+| `feat/memcomp-qemu` | 从 memcomp 拉出，QEMU 串口复现（进行中） |
+| `feat/kpm-sample` @ `5846529` | `.kpm` 样本构建；装载即冻，正在做对照变体 |
+| `feat/ota-keep-kernel` @ `cce584f` | OTA 保留内核工具（已真机 stage/restore 验证，未合） |
+| `feat/zram-multicomp` @ `3bf5036` | 已退役（能力进 main、运行期由 Mem Control 管理） |
+| `feat/lz4-analysis` @ `07ad5f5` | 只读分析 + 基准脚本 |
+| `feat/wsf-silent-lock`、`feat/memcomp-experiment` | 待取舍的旧实验分支 |
 
-## KPM 线（LKM 方案，已通）
+## 5. 已验证
 
-- 不再静态 patch Image（kpimg 方案需要 NDK，已放弃）；改为 CI 里对 vendor 树外编
-  `kernelpatch.ko`（`scripts/65_build_kp_lkm.sh`，基于 bmax121 upstream `lkm/`
-  @`48c21d793958`），同次构建保证 vermagic 一致。
-- SukiSU 魔数桥：`patches/kernelpatch-lkm/sukisu_shim.c`（ABI v2，probe 返回 **2**）。
-- **KPM-only**：`patches/kernelpatch-lkm/0002-kpm-only-init.patch` 把 supercall /
-  sucompat / manager / rename 钩子全部编译掉（`KP_LKM_KPM_ONLY=1`），只保留 hook
-  引擎 + kallsyms + `kp_kpm_*` + shim 符号，所以**不会再抢 su 通道**、`rmmod` 可回退。
-- 真机实测（ko sha256 `9ad6b7cf…`、1571240 B、vermagic 匹配）：
-  `insmod` rc=0、dmesg `kpm-only: su hooks skipped`、`sukisu_kpm_supercall_install
-  done: 0`、`KernelPatch LKM ready`；`su -c id` 仍是 `uid=0 u:r:ksu:s0`；
-  `ksud kpm list` **返回空列表（不再 -95）**；`rmmod kernelpatch` rc=0，之后
-  `ksud kpm list` 回到 -95（说明桥已卸）。
-- 仍需：真正的 `.kpm` 模块加载验证（需要 KP SDK 编一个 demo），以及是否把
-  KPM 作为默认构建项的决策。
+- 主线 CI 产物可刷可开机（`48246274442`，boot sha256 `38da6f8b…`）。
+- AVB footer 配方 + header v4 是「从 boot 分区启动」的充分条件（`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`）。
+- 扩展页：KPM/CPU伪装/Umount/动态管理器/SuSFS/版本信息 **六项全部 supported**。
+- KPM bridge：`insmod kernelpatch.ko` 后 `ksud kpm list` 可用、`su` 不坏、`rmmod` 干净（`docs/KPM-LKM.md §11`）。
+- 双压缩器 zram：主 `lz4kd` + 二级 `zstd`（priority 1、idle 3600 s、threshold 2048 B）由 Mem Control 在 early-boot 重建、daemon 冷页重压。
+- Mem Control v2.1.5：取消固定不再清压缩器配置、清除压缩器会在线重建、按钮/提示/内核变动重置全部真机验过。
 
-## CI
+## 6. 未闭环
 
-所有已派发的 run 均成功：main `48246274442`、ext `48215339000` / `48220294055` /
-`48222962422` / `48228426012`、KPM `48235100714` / `48238504404`、zram
-`48219130415` / `48235138166`、memcomp `48219147735` / `48232203738`。
-`Build_Kernel.yml` 仅 `workflow_dispatch` 触发，push 不会自动构建。
+1. **KPM M4**：`ksud kpm load kpm_hello.kpm` → 内核冻住约 30 s 后看门狗重启，无 panic
+   文本（`console=ttynull`、pstore 空）。对照变体（meta-only / init-err / noop）已
+   在编，用来区分「加载器挂」与「样本代码挂」。
+2. **memcomp 真机首屏挂死**：全量挂、去 0006 挂、去 0005 挂；补丁互相依赖导致前缀
+   bisect 编不过。正在搭 QEMU 串口复现（`scripts/70_qemu_boot.sh` + CI 输入
+   `use_qemu_boot`），用 `fastboot boot` 试最小挂集。
+3. **OTA 保留内核工具**在 `feat/ota-keep-kernel`，未合 main（合入前需确认与主线
+   CI 产物的流程衔接）。
+4. Mem Control 的算法 chip 排布是已知 TODO（`docs/mem-control-module.md §9`），不发版。
 
-## 进行中
+## 7. CI 参考
 
-- `memctl-logic-audit`：Mem Control 操作逻辑独立审计（只读），报告将落
-  `artifacts/recon/memctl-logic-audit.md`；P0/P1 修完后出 v2.1.5。
+workflow 只有 `.github/workflows/Build_Kernel.yml`（`workflow_dispatch`，push 不触发）。
 
-## 待用户决定 / 下一步
+| run | 分支/参数 | 结果 |
+| --- | --- | --- |
+| `48246274442` | main `c081f0f` | ✅ boot `38da6f8b…`（含 ACTIME） |
+| `48268907206` | main `-f use_kpm=use_kpm_lkm=true` | ✅ boot `09529009…` + `kernelpatch.ko` `96fe4c80…` |
+| `48278528576` | `feat/kpm-sample -f use_kpm_sample=true` | ✅ `kpm_hello.kpm` |
+| `48260684919` | `feat/memcomp-6.6 -f use_memcomp=true …` | ✅ boot `9bc31574…`（真机挂死） |
+| `48268788052` | `use_memcomp_control=true` | ✅ 对照内核，能启动 |
 
-1. **是否刷 main 产物**：设备现在跑 zram 分支内核（功能等价），main
-   `48246274442` 的 `38da6f8b…` 可直接换，刷完回到「主线内核 + 主线模块」。
-2. **mem-control 审计结果**：P0/P1 修完再升 v2.1.5；算法 chip 排布 TODO 仍开着。
-3. **memcomp**：离机审查 3 个 P1（无可用压缩器时静默无 swap、direct reclaim 同步压缩、
-   无 `/dev/block/zram0`）已记入 `artifacts/recon/memcomp-verify.md`，上机前先读。
-4. **KPM**：要不要编 demo `.kpm`、要不要默认带上 LKM。
-5. `feat/wsf-silent-lock`、`feat/memcomp-experiment` 取舍；`feat/ota-keep-kernel`
-   是否合 main。
-
-## 快速上手命令
+## 8. 常用命令
 
 ```bash
-# 主线构建
+# 主线内核（默认参数）
 gh workflow run Build_Kernel.yml --ref main
 
-# 带 KPM 的 LKM（产物是 kernelpatch.ko，内核镜像不变）
-gh workflow run Build_Kernel.yml --ref main -f use_kpm=true -f use_kpm_lkm=true
+# 扩展 + KPM bridge 内核
+gh workflow run Build_Kernel.yml --ref main -f use_kpm=use_kpm_lkm=true
 
-# 校验产物
-python scripts/check_avb_footer.py boot.img
-bash scripts/selftest_bootimg.sh
-bash scripts/selftest_avb_footer.sh
+# memcomp（会挂，仅测试）
+gh workflow run Build_Kernel.yml --ref feat/memcomp-6.6 \
+  -f use_memcomp=true -f use_lz4kd=false -f kernel_name=Mi15-Dada-Memcomp
 
-# 刷机（boot_a）
-fastboot flash boot_a boot.img && fastboot reboot
+# 本地校验 boot.img
+python scripts/check_avb_footer.py artifacts/<boot.img>
+python scripts/inspect_bootimg.py artifacts/<boot.img>
 
-# OTA 前把我们的内核装到空闲槽
-bash scripts/ota-keep-kernel.sh status
-bash scripts/ota-keep-kernel.sh stage boot.img --yes
-
-# Mem Control（设备上）
-sh /data/adb/modules/mem_control/bin/memctl.sh status
+# Mem Control 自测
+bash scripts/mem_control_selftest.sh
 ```
