@@ -448,3 +448,11 @@ mount | grep -E 'watermark_scale_factor|swappiness'
   zstd 调用都生效。
 - 模块不接管厂商的 zram 初始化：开机时如果厂商脚本已经把 zram 初始化好了，
   “开机恢复压缩算法”会写不进去（只记日志），需要手工“切换并重置”。
+
+## 9. TODO
+
+- **算法 chips 排布不整齐**（用户 2026-12-09 反馈）：zram 压缩算法那一排 chip 的宽度由文案
+  长短决定，「lzo」「lzo-rle」「lz4kd」混在一起时列与列对不齐，换行也不太均匀。
+  不值当为它单独发版，等下一次有功能改动时顺手改成等宽网格（`grid-template-columns:
+  repeat(auto-fill, minmax(96px, 1fr))` 或固定 4 列），顺带把「需重置 / 当前生效」的角标
+  位置统一。**不要为这一个改动单独发版**。
