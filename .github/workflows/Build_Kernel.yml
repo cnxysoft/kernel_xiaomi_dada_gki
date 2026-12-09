@@ -246,13 +246,13 @@ jobs:
 
       # Off-device replay of the memcomp boot hang (docs/MEMCOMP-6.6-BACKPORT.md):
       # the exact Image the device would get, booted under qemu-system-aarch64 on
-      # the virt machine with a 300-line static /init.  The runner is x86, so the
-      # guest runs under TCG - correct but slow (2-4 min), hence opt-in.
+      # the virt machine with a tiny freestanding static /init.  The runner is
+      # x86, so the guest runs under TCG - correct but slow (2-4 min), hence opt-in.
       - name: Boot the Image under QEMU
         if: ${{ inputs.use_qemu_boot }}
         env:
           IMAGE: /home/runner/gki-work/out/arch/arm64/boot/Image
-          QEMU_TIMEOUT: 300
+          QEMU_TIMEOUT: 420
           QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio

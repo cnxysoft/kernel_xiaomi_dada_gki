@@ -10,7 +10,9 @@
 # returned" names the function that did not return.
 #
 # The initramfs is a minimal static /init (see the C source below): it creates
-# /dev/console, prints "INIT REACHED" and then idles in pause() forever.  That
+# /dev/console, prints "INIT REACHED" and then idles in a sleep loop forever.
+# It is built without any libc (raw aarch64 syscalls), so the runner needs no
+# arm64 glibc headers -- only the cross gcc.  That
 # line is the pass criterion:
 #
 #   "INIT REACHED" present -> the kernel finished its initcalls and userspace
@@ -34,6 +36,12 @@
 #   QEMU_SMP      vCPUs (default: 4)
 #   QEMU_MEM      RAM in MiB (default: 4096)
 #   QEMU_EXTRA    extra qemu arguments, e.g. "-dtb foo.dtb" (default: none)
+#   QEMU_INIT_MODE  "idle" (default) or "pressure".  "pressure" makes /init
+#                 touch QEMU_PRESSURE_MIB of anonymous memory and print a line
+#                 every 256 MiB, which drives the reclaim/compression paths
+#                 that an idle init never reaches.  A deadlock in there shows
+#                 up as a log that stops mid-way instead of "PRESSURE: DONE".
+#   QEMU_PRESSURE_MIB  size of that anonymous mapping (default: 6144)
 #
 # Exit status: 0 when the harness itself worked, i.e. qemu ran and the log was
 # captured, no matter whether the kernel booted.  A hang is a *result*: the
@@ -57,6 +65,16 @@ QEMU_CPU="${QEMU_CPU:-max}"
 QEMU_SMP="${QEMU_SMP:-4}"
 QEMU_MEM="${QEMU_MEM:-4096}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/artifacts/qemu}"
+QEMU_INIT_MODE="${QEMU_INIT_MODE:-idle}"
+QEMU_PRESSURE_MIB="${QEMU_PRESSURE_MIB:-6144}"
+case "${QEMU_INIT_MODE}" in
+idle | pressure) ;;
+*) die "QEMU_INIT_MODE must be 'idle' or 'pressure', not '${QEMU_INIT_MODE}'" ;;
+esac
+case "${QEMU_PRESSURE_MIB}" in
+'' | *[!0-9]*) die "QEMU_PRESSURE_MIB must be a number of MiB" ;;
+*) [ "${QEMU_PRESSURE_MIB}" -ge 256 ] || die "QEMU_PRESSURE_MIB must be at least 256" ;;
+esac
 
 require_file "${IMAGE}" "the kernel image"
 [ -s "${IMAGE}" ] || die "the kernel image is empty: ${IMAGE}"
@@ -64,7 +82,7 @@ require_file "${IMAGE}" "the kernel image"
 # --------------------------------------------------------------- logging setup
 # The label becomes part of a file name, so keep it to a safe alphabet.
 KREL="$(kernel_release "${IMAGE}")"
-LABEL="${QEMU_LABEL:-${KREL:-unknown}}"
+LABEL="${QEMU_LABEL:-${KREL:-unknown}}${QEMU_INIT_MODE:+-${QEMU_INIT_MODE}}"
 LABEL="$(printf '%s' "${LABEL}" | tr -c 'A-Za-z0-9._-' '-')"
 LABEL="${LABEL:-unknown}"
 
@@ -94,52 +112,228 @@ log "kernel release: ${KREL:-unknown}"
 # node before exec'ing /init, but a plain cpio archive carries no device nodes,
 # so without it the banner would go to a closed fd 1 and stay invisible.
 cat >"${BUILD}/init.c" <<'INIT_C'
-#include <fcntl.h>
-#include <string.h>
-#include <sys/mount.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
-#include <unistd.h>
+/* A minimal static /init, written without any libc so that building it needs
+ * nothing but a cross gcc: on ubuntu-24.04 "gcc-aarch64-linux-gnu" does not
+ * pull in the arm64 glibc headers (they are a Recommends of the cross gcc),
+ * so a libc-using /init fails with "/usr/include/fcntl.h: bits/wordsize.h:
+ * No such file or directory".  Raw syscalls avoid that dependency entirely.
+ *
+ * aarch64 ABI: x8 = syscall number, x0..x5 = arguments, svc #0, x0 = result
+ * (negative errno).
+ */
+typedef long sarg;
 
-/* write_all - unbuffered, because stdout's buffering would hide the banner if
- * this process ever died before an exit() call. */
+#define SYS_write 64
+#define SYS_read 63
+#define SYS_openat 56
+#define SYS_close 57
+#define SYS_dup3 24
+#define SYS_mount 40
+#define SYS_mkdirat 34
+#define SYS_mknodat 33
+#define SYS_clone 220
+#define SYS_wait4 260
+#define SYS_nanosleep 101
+#define SYS_mmap 222
+#define SYS_exit_group 94
+
+#define AT_FDCWD (-100)
+#define SIGCHLD 17
+#define WNOHANG 1
+#define O_RDONLY 0
+#define O_RDWR 2
+#define O_NOCTTY 0400
+#define S_IFCHR 0020000
+#define S_IRUSR 0400
+#define S_IWUSR 0200
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define MAP_PRIVATE 2
+#define MAP_ANONYMOUS 0x20
+#define MAP_NORESERVE 0x4000
+
+/* /dev/console is char 5:1; the kernel's new_encode_dev() is
+ * (major << 8) | minor. */
+#define CONSOLE_DEV ((5L << 8) | 1L)
+
+static long syscall6(long n, long a, long b, long c, long d, long e, long f)
+{
+	register long x8 __asm__("x8") = n;
+	register long x0 __asm__("x0") = a;
+	register long x1 __asm__("x1") = b;
+	register long x2 __asm__("x2") = c;
+	register long x3 __asm__("x3") = d;
+	register long x4 __asm__("x4") = e;
+	register long x5 __asm__("x5") = f;
+
+	__asm__ volatile("svc #0"
+			 : "+r"(x0)
+			 : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+			 : "memory");
+	return x0;
+}
+
 static void write_all(const char *s)
 {
-	size_t left = strlen(s);
+	unsigned long left = 0;
 
+	while (s[left])
+		left++;
 	while (left) {
-		ssize_t n = write(1, s, left);
+		long n = syscall6(SYS_write, 1, (long)s, (long)left, 0, 0, 0);
+
 		if (n <= 0)
 			return;
 		s += n;
-		left -= (size_t)n;
+		left -= (unsigned long)n;
 	}
 }
 
-int main(void)
+static void write_num(unsigned long v)
 {
-	int fd;
+	char b[24];
+	int i = 0;
 
-	mkdir("/dev", 0755);
-	mknod("/dev/console", S_IFCHR | 0600, makedev(5, 1));
-	fd = open("/dev/console", O_RDWR | O_NOCTTY);
+	if (!v) {
+		write_all("0");
+		return;
+	}
+	while (v && i < 24) {
+		b[i++] = (char)('0' + (int)(v % 10));
+		v /= 10;
+	}
+	while (i) {
+		char c = b[--i];
+
+		syscall6(SYS_write, 1, (long)&c, 1, 0, 0, 0);
+	}
+}
+
+static void sleep_secs(unsigned long secs)
+{
+	long ts[2];
+
+	ts[0] = (long)secs;
+	ts[1] = 0;
+	syscall6(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+}
+
+static void dump_meminfo_head(void)
+{
+	char buf[1024];
+	long fd = syscall6(SYS_openat, AT_FDCWD, (long)"/proc/meminfo", O_RDONLY, 0, 0, 0);
+	long n;
+
+	if (fd < 0)
+		return;
+	n = syscall6(SYS_read, fd, (long)buf, (long)sizeof(buf) - 1, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (n > 0) {
+		buf[n] = 0;
+		write_all("QEMU-BOOT: /proc/meminfo:\n");
+		write_all(buf);
+	}
+}
+
+#ifdef PRESSURE_TEST
+/* One process that just makes memory pressure: mmap MAP_NORESERVE and touch a
+ * byte every 4 KiB, 256 MiB at a time.  Without a swap backend this ends in
+ * OOM; with memcomp as the anonymous-reclaim backend it exercises
+ * compress-on-reclaim, direct reclaim from the allocating task and the
+ * zsmalloc pool - the paths an idle init never reaches. */
+static void pressure_test(void)
+{
+	unsigned long mib;
+	char *p;
+	long pid = syscall6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+
+	if (pid != 0) {
+		unsigned long secs = 0;
+		long st = 0;
+
+		/* Heartbeat from pid 1 while the child allocates: as long as these
+		 * lines keep coming, the scheduler and the console work and the stall
+		 * is in the allocating/reclaiming task, not a global deadlock. */
+		for (;;) {
+			long r = syscall6(SYS_wait4, -1, (long)&st, WNOHANG, 0, 0, 0);
+
+			if (r != 0)
+				break;
+			sleep_secs(5);
+			secs += 5;
+			write_all("PRESSURE: heartbeat ");
+			write_num(secs);
+			write_all("s, child still running\n");
+			if (secs % 30 == 0)
+				dump_meminfo_head();
+		}
+		write_all("PRESSURE: child exited, status ");
+		if ((st & 0x7f) == 0) {
+			write_num((unsigned long)((st >> 8) & 0xff));
+		} else {
+			write_all("signal ");
+			write_num((unsigned long)(st & 0x7f));
+		}
+		write_all("\nPRESSURE: DONE\n");
+		return;
+	}
+
+	p = (char *)syscall6(SYS_mmap, 0, (long)((unsigned long)PRESSURE_MIB << 20),
+			     PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+			     -1, 0);
+	if ((long)p < 0) {
+		write_all("PRESSURE: mmap failed\n");
+		syscall6(SYS_exit_group, 1, 0, 0, 0, 0, 0);
+	}
+	for (mib = 256; mib <= (unsigned long)PRESSURE_MIB; mib += 256) {
+		unsigned long i, end = (mib << 20) >> 12;
+
+		for (i = ((mib - 256) << 20) >> 12; i < end; i++)
+			p[i << 12] = (char)i;
+		write_all("PRESSURE: touched ");
+		write_num(mib);
+		write_all(" MiB\n");
+	}
+	write_all("PRESSURE: SURVIVED\n");
+	syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+	for (;;)
+		;
+}
+#endif
+
+void _start(void)
+{
+	long fd;
+
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/dev", 0755, 0, 0, 0);
+	syscall6(SYS_mknodat, AT_FDCWD, (long)"/dev/console",
+		 S_IFCHR | S_IRUSR | S_IWUSR | 0600, CONSOLE_DEV, 0, 0);
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/dev/console",
+		      O_RDWR | O_NOCTTY, 0, 0, 0);
 	if (fd >= 0) {
-		dup2(fd, 0);
-		dup2(fd, 1);
-		dup2(fd, 2);
+		if (fd != 0)
+			syscall6(SYS_dup3, fd, 0, 0, 0, 0, 0);
+		if (fd != 1)
+			syscall6(SYS_dup3, fd, 1, 0, 0, 0, 0);
+		if (fd != 2)
+			syscall6(SYS_dup3, fd, 2, 0, 0, 0, 0);
 		if (fd > 2)
-			close(fd);
+			syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
 	}
 
 	write_all("\n=== QEMU-BOOT: INIT REACHED (userspace, pid 1) ===\n");
 
-	mkdir("/proc", 0755);
-	if (mount("proc", "/proc", "proc", 0, NULL) == 0) {
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/proc", 0755, 0, 0, 0);
+	if (syscall6(SYS_mount, (long)"proc", (long)"/proc", (long)"proc", 0, 0, 0) == 0) {
 		char buf[512];
-		int pfd = open("/proc/version", O_RDONLY);
+		long n;
+		long pfd = syscall6(SYS_openat, AT_FDCWD, (long)"/proc/version",
+				    O_RDONLY, 0, 0, 0);
+
 		if (pfd >= 0) {
-			ssize_t n = read(pfd, buf, sizeof(buf) - 1);
-			close(pfd);
+			n = syscall6(SYS_read, pfd, (long)buf, (long)sizeof(buf) - 1, 0, 0, 0);
+			syscall6(SYS_close, pfd, 0, 0, 0, 0, 0);
 			if (n > 0) {
 				buf[n] = 0;
 				write_all("QEMU-BOOT: /proc/version: ");
@@ -151,18 +345,41 @@ int main(void)
 		write_all("QEMU-BOOT: warning: /proc mount failed\n");
 	}
 
+#ifdef PRESSURE_TEST
+	write_all("QEMU-BOOT: pressure mode, touching ");
+	write_num(PRESSURE_MIB);
+	write_all(" MiB of anonymous memory\n");
+	dump_meminfo_head();
+	pressure_test();
+	dump_meminfo_head();
+#endif
+
 	write_all("QEMU-BOOT: init is idle, everything above is complete\n");
 	for (;;)
-		pause();
+		sleep_secs(3600);
 }
 INIT_C
 
 log "compiling the static /init with ${CROSS_CC}"
-"${CROSS_CC}" -O2 -static -o "${BUILD}/init" "${BUILD}/init.c" \
+# Freestanding on purpose: -nostdlib plus raw aarch64 syscalls in init.c mean
+# the runner needs no arm64 libc at all.  On ubuntu-24.04 the arm64 glibc
+# headers (libc6-dev-arm64-cross) are only a Recommends of the cross gcc, so a
+# libc-based /init fails with <bits/wordsize.h>: No such file or directory.
+CFLAGS=(-O2 -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector
+	-fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,-e,_start)
+if [ "${QEMU_INIT_MODE}" = "pressure" ]; then
+	CFLAGS+=(-DPRESSURE_TEST -DPRESSURE_MIB="${QEMU_PRESSURE_MIB}")
+fi
+"${CROSS_CC}" "${CFLAGS[@]}" -o "${BUILD}/init" "${BUILD}/init.c" \
 	|| die "the cross compiler ${CROSS_CC} could not build the static /init"
-file "${BUILD}/init" || true
-if ! file "${BUILD}/init" | grep -q 'ARM aarch64'; then
-	die "the cross compiler produced a non-aarch64 binary - is ${CROSS_CC} a cross compiler?"
+if command -v file >/dev/null 2>&1; then
+	file "${BUILD}/init"
+	if ! file "${BUILD}/init" | grep -q 'ARM aarch64'; then
+		die "the cross compiler produced a non-aarch64 binary - is ${CROSS_CC} a cross compiler?"
+	fi
+elif command -v readelf >/dev/null 2>&1; then
+	readelf -h "${BUILD}/init" | grep -q 'AArch64' \
+		|| die "the cross compiler produced a non-aarch64 binary - is ${CROSS_CC} a cross compiler?"
 fi
 
 ROOTFS="${BUILD}/rootfs"
@@ -237,6 +454,7 @@ RUN_INIT="$(grep -m1 -E 'Run /init as init process' "${LOG}" || true)"
 	echo "qemu: ${QEMU_VERSION}"
 	echo "qemu args: -M ${QEMU_MACHINE} -cpu ${QEMU_CPU} -smp ${QEMU_SMP} -m ${QEMU_MEM} -append \"${APPEND}\" ${QEMU_EXTRA:-}"
 	echo "qemu exit status: ${QEMU_RC} (124 = timeout)"
+	echo "init mode: ${QEMU_INIT_MODE} (pressure target: ${QEMU_PRESSURE_MIB} MiB)"
 	echo "log lines: ${LOG_LINES}"
 	if ${REACHED_INIT}; then
 		echo "verdict: REACHED USERSPACE - the kernel completed its initcalls"
