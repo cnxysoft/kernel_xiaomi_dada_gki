@@ -86,15 +86,29 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	assert_config CONFIG_KSU y
 	assert_config CONFIG_APEX_RELAX_GKI_MODULE_KMI y
 	if [ "${MEMCOMP:-false}" = "true" ] && [ "${MEMCOMP_CONTROL:-false}" = "true" ]; then
-		# Diagnostic build: there is deliberately no anonymous-swap backend,
-		# so only the prerequisites may be in and memcomp must stay out.
-		# CONFIG_ZSMALLOC is intentionally not asserted: without zram/zswap
-		# nothing selects it, so kconfig drops it (this is exactly why the
-		# memcomp series makes it user-selectable).
+		# Diagnostic build: memcomp must stay out.  In the coexistence variant
+		# zram is the only anonymous-swap backend left; plain memcomp has none.
 		assert_config CONFIG_MEMCOMP n
 		assert_config CONFIG_SWAP y
 		assert_config CONFIG_CRYPTO_ZSTD y
-		assert_config CONFIG_ZRAM n
+		if [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+			assert_config CONFIG_ZRAM y
+			assert_config CONFIG_ZSMALLOC y
+		else
+			assert_config CONFIG_ZRAM n
+		fi
+		assert_config CONFIG_ZSWAP n
+	elif [ "${MEMCOMP:-false}" = "true" ] && [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+		# Coexistence variant: memcomp compresses reclaimed anon pages and a
+		# built-in zram still provides /dev/zram0 for the vendor userspace.
+		# Both use zsmalloc, and zswap must stay out (it hooks the same path).
+		assert_config CONFIG_MEMCOMP y
+		assert_config CONFIG_SWAP y
+		assert_config CONFIG_ZSMALLOC y
+		assert_config CONFIG_ZSMALLOC_CHAIN_SIZE 16
+		assert_config CONFIG_CRYPTO_ZSTD y
+		assert_config CONFIG_ZRAM y
+		assert_config CONFIG_ZRAM_MULTI_COMP y
 		assert_config CONFIG_ZSWAP n
 	elif [ "${MEMCOMP:-false}" = "true" ]; then
 		# memcomp is the only compression path in this build: zram and zswap

@@ -4679,7 +4679,7 @@ Add the memcomp compression core and its build glue.
 +obj-$(CONFIG_MEMCOMP_KUNIT_TEST) += memcomp/tests/zero_test.o
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -170,6 +170,66 @@
+@@ -170,6 +170,76 @@
         default "z3fold" if ZSWAP_ZPOOL_DEFAULT_Z3FOLD_DEPRECATED
         default "zsmalloc" if ZSWAP_ZPOOL_DEFAULT_ZSMALLOC
         default ""
@@ -4690,7 +4690,17 @@ Add the memcomp compression core and its build glue.
 +	# SWAP: memcomp installs swap PTEs of its own type and uses the
 +	# generic swap-entry encoding and page-table helpers.
 +	#
-+	# ZRAM=n: !ZRAM also permits ZRAM=m for this bool, so require it off.
++	# ZSWAP=n: zswap hooks the same reclaim path and would compress the
++	# page a second time.
++	#
++	# ZRAM is deliberately not excluded: memcomp encodes its compressed
++	# page in a swap entry type of its own, above MAX_SWAPFILES, so a real
++	# swap device (a zram block device included) keeps its normal type and
++	# the two do coexist.  The default fragment
++	# (config/vendor-memcomp.config) still turns zram off because on this
++	# device memcomp replaces the zram stack; config/vendor-memcomp-zram.config
++	# is the variant that keeps a built-in zram for userspace that insists
++	# on /dev/zram0.
 +	#
 +	# zsmalloc is selected below because memcomp is built-in code and needs
 +	# its allocator available in the same kernel.
@@ -4703,7 +4713,7 @@ Add the memcomp compression core and its build glue.
 +	# and then address nr_pages * PAGE_SIZE through it, which is only the
 +	# whole folio because a 64-bit kernel has no highmem.
 +	#
-+	depends on MMU && 64BIT && CRYPTO && SWAP && ZRAM=n && !ZSWAP
++	depends on MMU && 64BIT && CRYPTO && SWAP && !ZSWAP
 +	select ZSMALLOC
 +	select CRYPTO_ACOMP
 +	select XXHASH
@@ -4746,7 +4756,7 @@ Add the memcomp compression core and its build glue.
  
  config ZBUD
  	tristate "2:1 compression allocator (zbud)"
-@@ -1369,3 +1429,10 @@
+@@ -1369,3 +1439,10 @@
  source "mm/damon/Kconfig"
  
  endmenu

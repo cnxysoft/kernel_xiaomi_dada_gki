@@ -195,9 +195,13 @@ jobs:
         if: ${{ inputs.use_memcomp }}
         env:
           MEMCOMP: "true"
-          # memcomp replaces the compression stack: its Kconfig needs ZRAM=n
-          # and !ZSWAP, so the lz4kd compressor cannot be in the same build.
-          USE_LZ4KD: "false"
+          # This branch builds the coexistence variant: memcomp keeps the
+          # in-memory compression of reclaimed anon pages, and a built-in zram
+          # keeps providing /dev/zram0, which the vendor userspace needs (a
+          # kernel without zram0 hangs Android before adbd, independent of the
+          # swap backend).  That is why the lz4kd compressor stays on here.
+          MEMCOMP_WITH_ZRAM: "true"
+          USE_LZ4KD: ${{ !inputs.plain && inputs.use_lz4kd || false }}
           VENDOR_ZRAM_BUILTIN: "false"
           MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
           MEMCOMP_PATCH_LIMIT: ${{ inputs.use_memcomp_patch_limit }}
@@ -220,6 +224,7 @@ jobs:
           VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
           MEMCOMP: ${{ inputs.use_memcomp || false }}
           MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
+          MEMCOMP_WITH_ZRAM: "true"
         run: bash ./scripts/50_config.sh
 
       - name: Build the kernel
@@ -232,6 +237,7 @@ jobs:
           VENDOR_ZRAM_BUILTIN: ${{ inputs.kernel_source == 'vendor' && inputs.vendor_zram_builtin || false }}
           MEMCOMP: ${{ inputs.use_memcomp || false }}
           MEMCOMP_CONTROL: ${{ inputs.use_memcomp_control || false }}
+          MEMCOMP_WITH_ZRAM: "true"
           # The modules are only built for the symbol audit (Module.symvers).
           BUILD_MODULES: ${{ inputs.kernel_source == 'vendor' && 'true' || 'false' }}
         run: bash ./scripts/60_build.sh
@@ -266,7 +272,11 @@ jobs:
           QEMU_TIMEOUT: 420
           QEMU_INIT_MODE: ${{ inputs.qemu_init_mode }}
           QEMU_PRESSURE_MIB: ${{ inputs.qemu_pressure_mib }}
-          QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}
+          # This branch is about the memcomp+zram coexistence: the guest /init
+          # asks zram-control for a device and reports whether /dev/zram0
+          # appears, which is the state Android needs before it starts adbd.
+          QEMU_CHECK_ZRAM: "true"
+          QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
           bash ./scripts/70_qemu_boot.sh

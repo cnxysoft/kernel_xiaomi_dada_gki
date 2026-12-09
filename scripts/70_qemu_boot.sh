@@ -42,6 +42,11 @@
 #                 that an idle init never reaches.  A deadlock in there shows
 #                 up as a log that stops mid-way instead of "PRESSURE: DONE".
 #   QEMU_PRESSURE_MIB  size of that anonymous mapping (default: 6144)
+#   QEMU_CHECK_ZRAM  "true" makes /init additionally mount sysfs and devtmpfs,
+#                 ask zram-control for one zram device and report whether
+#                 /sys/block/zram0 and /dev/zram0 exist (default: false).  That
+#                 is the state the vendor Android userspace needs before it
+#                 starts adbd, so the memcomp+zram variant checks it here.
 #
 # Exit status: 0 when the harness itself worked, i.e. qemu ran and the log was
 # captured, no matter whether the kernel booted.  A hang is a *result*: the
@@ -67,6 +72,11 @@ QEMU_MEM="${QEMU_MEM:-4096}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/artifacts/qemu}"
 QEMU_INIT_MODE="${QEMU_INIT_MODE:-idle}"
 QEMU_PRESSURE_MIB="${QEMU_PRESSURE_MIB:-6144}"
+QEMU_CHECK_ZRAM="${QEMU_CHECK_ZRAM:-false}"
+case "${QEMU_CHECK_ZRAM}" in
+true | false) ;;
+*) die "QEMU_CHECK_ZRAM must be 'true' or 'false', not '${QEMU_CHECK_ZRAM}'" ;;
+esac
 case "${QEMU_INIT_MODE}" in
 idle | pressure) ;;
 *) die "QEMU_INIT_MODE must be 'idle' or 'pressure', not '${QEMU_INIT_MODE}'" ;;
@@ -141,6 +151,7 @@ typedef long sarg;
 #define SIGCHLD 17
 #define WNOHANG 1
 #define O_RDONLY 0
+#define O_WRONLY 1
 #define O_RDWR 2
 #define O_NOCTTY 0400
 #define S_IFCHR 0020000
@@ -234,6 +245,58 @@ static void dump_meminfo_head(void)
 		write_all(buf);
 	}
 }
+
+#ifdef CHECK_ZRAM
+/* zram coexistence variant: prove that the built-in zram driver registered and
+ * can hand out a device without any userspace module loader.  The vendor
+ * ramdisk does the same thing (modprobe zram, then init formats
+ * /dev/block/zram0); a kernel where /dev/zram0 never appears is exactly the
+ * state in which Android waits before it starts adbd, so this is the QEMU
+ * counterpart of the device symptom. */
+static void zram_check(void)
+{
+	char buf[256];
+	long fd, n;
+
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0, 0);
+	if (syscall6(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0) != 0)
+		write_all("QEMU-BOOT: ZRAM: warning: /sys mount failed\n");
+	if (syscall6(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0, 0) != 0)
+		write_all("QEMU-BOOT: ZRAM: warning: devtmpfs mount on /dev failed\n");
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/sys/class/zram-control/hot_add",
+		      O_WRONLY, 0, 0, 0);
+	if (fd < 0) {
+		write_all("QEMU-BOOT: ZRAM: FAILED, /sys/class/zram-control/hot_add is missing (zram is not built in)\n");
+		return;
+	}
+	syscall6(SYS_write, fd, (long)"1\n", 2, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/sys/block/zram0/disksize",
+		      O_RDONLY, 0, 0, 0);
+	if (fd < 0) {
+		write_all("QEMU-BOOT: ZRAM: FAILED, /sys/block/zram0/disksize is missing\n");
+		return;
+	}
+	n = syscall6(SYS_read, fd, (long)buf, (long)sizeof(buf) - 1, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (n > 0) {
+		buf[n] = 0;
+		write_all("QEMU-BOOT: ZRAM: /sys/block/zram0/disksize=");
+		write_all(buf);
+	}
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/dev/zram0", O_RDWR, 0, 0, 0);
+	if (fd < 0) {
+		write_all("QEMU-BOOT: ZRAM: FAILED, /dev/zram0 does not exist\n");
+		return;
+	}
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	write_all("QEMU-BOOT: ZRAM: /dev/zram0 is present and openable\n");
+	write_all("=== QEMU-BOOT: ZRAM OK (zram0 usable, memcomp is the other backend) ===\n");
+}
+#endif
 
 #ifdef PRESSURE_TEST
 /* One process that just makes memory pressure: mmap MAP_NORESERVE and touch a
@@ -345,6 +408,10 @@ void _start(void)
 		write_all("QEMU-BOOT: warning: /proc mount failed\n");
 	}
 
+#ifdef CHECK_ZRAM
+	zram_check();
+#endif
+
 #ifdef PRESSURE_TEST
 	write_all("QEMU-BOOT: pressure mode, touching ");
 	write_num(PRESSURE_MIB);
@@ -369,6 +436,9 @@ CFLAGS=(-O2 -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector
 	-fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,-e,_start)
 if [ "${QEMU_INIT_MODE}" = "pressure" ]; then
 	CFLAGS+=(-DPRESSURE_TEST -DPRESSURE_MIB="${QEMU_PRESSURE_MIB}")
+fi
+if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
+	CFLAGS+=(-DCHECK_ZRAM)
 fi
 "${CROSS_CC}" "${CFLAGS[@]}" -o "${BUILD}/init" "${BUILD}/init.c" \
 	|| die "the cross compiler ${CROSS_CC} could not build the static /init"
@@ -461,6 +531,10 @@ LAST_CALLED="$(grep -E 'calling  ' "${LOG}" | tail -n1 || true)"
 LAST_RETURNED="$(grep -E 'initcall .* returned ' "${LOG}" | tail -n1 || true)"
 CALL_COUNT="$(grep -cE 'calling  ' "${LOG}" || true)"
 RUN_INIT="$(grep -m1 -E 'Run /init as init process' "${LOG}" || true)"
+ZRAM_OK_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM OK' "${LOG}" || true)"
+ZRAM_FAIL_LINE="$(grep -m1 -E 'QEMU-BOOT: ZRAM: (FAILED|warning)' "${LOG}" || true)"
+ZRAM_SIZE_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM: /sys/block/zram0/disksize=' "${LOG}" || true)"
+MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' "${LOG}" || true)"
 
 {
 	echo "label: ${LABEL}"
@@ -500,6 +574,16 @@ RUN_INIT="$(grep -m1 -E 'Run /init as init process' "${LOG}" || true)"
 	echo "initcalls entered: ${CALL_COUNT}"
 	echo "last initcall entered: ${LAST_CALLED}"
 	echo "last initcall returned: ${LAST_RETURNED}"
+	if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
+		echo "zram check: requested (QEMU_CHECK_ZRAM=true)"
+		echo "zram size: ${ZRAM_SIZE_LINE:-<none>}"
+		echo "memcomp: ${MEMCOMP_LINE:-<none>}"
+		if [ -n "${ZRAM_OK_LINE}" ]; then
+			echo "zram device: OK - /dev/zram0 appeared and can be opened"
+		else
+			echo "zram device: NOT AVAILABLE - ${ZRAM_FAIL_LINE:-<no zram line in the log>}"
+		fi
+	fi
 	echo
 	echo "last 20 log lines:"
 	tail -n 20 "${LOG}"
@@ -522,6 +606,14 @@ esac
 report "  log: ${LOG}"
 report "  summary: ${SUMMARY}"
 report "  ${CALL_COUNT} initcalls entered, last one: ${LAST_CALLED:-<none>}"
+if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
+	if [ -n "${ZRAM_OK_LINE}" ]; then
+		report "  zram: OK - /dev/zram0 appeared and can be opened"
+	else
+		report "  zram: NOT AVAILABLE - ${ZRAM_FAIL_LINE:-<no zram line in the log>}"
+	fi
+	report "  memcomp: ${MEMCOMP_LINE:-<no memcomp line in the log>}"
+fi
 if [ -n "${PANIC}" ]; then
 	report "  panic: ${PANIC}"
 fi

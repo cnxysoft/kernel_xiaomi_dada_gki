@@ -8,9 +8,12 @@
 # memcomp-6.6), three-way merged against this vendor tree; see
 # docs/MEMCOMP-6.6-BACKPORT.md.
 #
-# MEMCOMP=true enables it.  It is mutually exclusive with USE_LZ4KD and
-# VENDOR_ZRAM_BUILTIN: memcomp's Kconfig requires CONFIG_ZRAM=n and !ZSWAP,
-# and it takes one slot of MAX_SWAPFILES for its own swap entry type.
+# MEMCOMP=true enables it.  Plain memcomp is mutually exclusive with USE_LZ4KD
+# and VENDOR_ZRAM_BUILTIN: it replaces the zram stack, and its Kconfig requires
+# !ZSWAP.  MEMCOMP=true MEMCOMP_WITH_ZRAM=true is the coexistence variant: the
+# memcomp code is still applied, but the configuration keeps a built-in zram so
+# the vendor userspace still finds /dev/zram0 (see
+# config/vendor-memcomp-zram.config and docs/MEMCOMP-6.6-BACKPORT.md).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,11 +34,19 @@ if [ "${MEMCOMP}" != "true" ]; then
 	exit 0
 fi
 
-# The zram stack and memcomp describe compressed pages with the same swap
-# entry space and memcomp's Kconfig hard-depends on "ZRAM=n"; building both
-# is a configuration error, not a merge to attempt.
-if [ "${USE_LZ4KD:-true}" = "true" ]; then
-	die "MEMCOMP=true conflicts with USE_LZ4KD=true: set USE_LZ4KD=false (memcomp replaces zram+lz4kd)"
+# The zram stack and memcomp describe compressed pages with the same swap entry
+# space.  Plain memcomp therefore hard-depends on "!ZSWAP" and the default
+# fragment turns zram off; building both is a configuration error, not a merge
+# to attempt.  MEMCOMP_WITH_ZRAM=true is the one deliberate exception: memcomp
+# keeps its own swap entry type above MAX_SWAPFILES and a built-in zram keeps
+# providing /dev/zram0, which the vendor userspace requires (without zram0
+# Android hangs before adbd even on a kernel with no other backend).
+if [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+	[ "${USE_LZ4KD:-false}" = "true" ] \
+		|| die "MEMCOMP_WITH_ZRAM=true needs USE_LZ4KD=true: the coexistence fragment keeps CONFIG_ZRAM_DEF_COMP_LZ4KD"
+	log "memcomp coexistence variant: built-in zram stays enabled"
+elif [ "${USE_LZ4KD:-true}" = "true" ]; then
+	die "MEMCOMP=true conflicts with USE_LZ4KD=true: set USE_LZ4KD=false (memcomp replaces zram+lz4kd), or MEMCOMP_WITH_ZRAM=true for the coexistence variant"
 fi
 if [ "${VENDOR_ZRAM_BUILTIN:-false}" = "true" ]; then
 	die "MEMCOMP=true conflicts with VENDOR_ZRAM_BUILTIN=true (memcomp replaces zram)"
@@ -133,6 +144,15 @@ for f in mm/memcomp.c include/linux/memcomp.h mm/memcomp_rmap.h \
 	require_file "${KDIR}/${f}" "the memcomp source ${f}"
 done
 grep -qF 'config MEMCOMP' "${KDIR}/mm/Kconfig" || die "config MEMCOMP missing from mm/Kconfig"
+if [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+	# The series' mm/Kconfig must allow ZRAM=y in this variant; if it still
+	# says ZRAM=n, kconfig would silently drop MEMCOMP and the build would
+	# not be the coexistence variant at all.
+	if sed -n '/^config MEMCOMP$/,/^config /p' "${KDIR}/mm/Kconfig" | grep -q 'ZRAM=n'; then
+		die "the applied memcomp Kconfig still requires ZRAM=n: patches/memcomp/0001 is the plain variant, not the coexistence one"
+	fi
+	log "memcomp Kconfig permits CONFIG_ZRAM=y (coexistence variant)"
+fi
 grep -qF 'obj-$(CONFIG_MEMCOMP)' "${KDIR}/mm/Makefile" || die "mm/memcomp.o missing from mm/Makefile"
 NHEADERS="$(find "${KDIR}/mm/memcomp" -maxdepth 1 -name '*.h' | wc -l | tr -d ' ')"
 [ "${NHEADERS}" -ge 27 ] || die "expected 27 memcomp headers, found ${NHEADERS}"
@@ -155,4 +175,8 @@ if [ "${LIMIT_N}" -ge 4 ] && ! skipped 0004; then
 fi
 
 log "memcomp integrated"
-log "  remember to build with MEMCOMP=true so config/vendor-memcomp.config is used"
+if [ "${MEMCOMP_WITH_ZRAM:-false}" = "true" ]; then
+	log "  remember to build with MEMCOMP=true MEMCOMP_WITH_ZRAM=true so config/vendor-memcomp-zram.config is used"
+else
+	log "  remember to build with MEMCOMP=true so config/vendor-memcomp.config is used"
+fi
