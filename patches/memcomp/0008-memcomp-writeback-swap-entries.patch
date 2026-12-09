@@ -740,8 +740,8 @@ means memory pressure never reaches the swap device.
  extern int add_swap_count_continuation(swp_entry_t, gfp_t);
  extern void swap_shmem_alloc(swp_entry_t);
  extern int swap_duplicate(swp_entry_t);
-@@ -660,6 +662,12 @@
- 	free_swap_and_cache_nr(entry, 1);
+@@ -589,6 +591,12 @@
+ {
  }
  
 +static inline int get_swap_page_type(unsigned int type, int n_goal,
@@ -750,9 +750,9 @@ means memory pressure never reaches the swap device.
 +	return 0;
 +}
 +
- static inline void swap_free(swp_entry_t entry)
+ static inline void free_swap_cache(struct page *page)
  {
- 	swap_free_nr(entry, 1);
+ }
 --- a/include/linux/memcomp.h
 +++ b/include/linux/memcomp.h
 @@ -175,6 +175,9 @@
