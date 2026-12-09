@@ -12,8 +12,8 @@ v2.1.0 起模块**独占 zram 管理**：主压缩器（`comp_algorithm`）和�
 不再需要单独的 `zram-multicomp` 模块。
 
 - 模块 id：`mem_control`
-- 版本：`v2.1.1`（versionCode 211）
-- 安装包：`artifacts/mem_control-v2.1.1.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 版本：`v2.1.2`（versionCode 212）
+- 安装包：`artifacts/mem_control-v2.1.2.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
 - 持久化语义：**应用即持久化**，开机自动恢复当前配置，没有单独的「开机自动应用」开关。
   两类设置互相独立：WSF/swappiness 的锁由 `ENABLED` 控制，「取消固定」只解除它们；
   压缩器、冷页参数与 zstd 等级只要存过就在开机时恢复，清掉要用 zram 卡的
@@ -499,6 +499,12 @@ KERNEL_ID=''
 | 点过「取消固定」后冷页 daemon 变成未运行 | `unlock` 清空 `ZRAM_ALGO`/`ZRAM_ALGO2`/`ZSTD_LEVEL` 并 `stop_daemon`，而 daemon 又依赖 `ENABLED=1` | 两类设置解耦：`unlock` 只解除 WSF/swappiness 锁；压缩器/等级由新的 `zram-reset` 清除；daemon 只看二级压缩器是否配置 |
 | 装好模块什么都没做，开机 WSF 就被固定成 150 | 默认配置 `ENABLED=1` | 默认 `ENABLED=0`，用户点「应用并固定」才置 1 |
 
+### v2.1.2（2026-12-09，小米 15 / 6.6.144-android15-8-4k）
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 「清除压缩器设置」后再把二级压缩器切回 zstd，daemon 一直显示未运行 | daemon 只在 `boot` 末尾启动；`zram-config` 只会 `stop_daemon`，运行时改压缩器后没人再把它拉起来 | 抽出 `start_daemon()`（无二级或内核无 idle 节点就只停不启），`zram-config` 改完配置立即调用；`boot` 共用同一段逻辑 |
+
 ---
 
 ## 6. 静态验证（已完成）
@@ -510,7 +516,7 @@ KERNEL_ID=''
 | 配置键闭环 | `save_cfg` 写出的 13 个键、`load_cfg` 读取的 13 个键、`customize.sh` 的默认配置三处逐键比对 | ✅ 完全一致（`ENABLED`/`WSF`/`SWAPPINESS*`/`ZRAM_ALGO*`/`ZSTD_LEVEL`/`RECOMP_*`/`KERNEL_ID`） |
 | POSIX 兼容性 | 人工审查：只用 `sh` 内建 + toybox/busybox（`sed/awk/grep/tr/cut/cat/mkdir/mv/cp/chmod/nsenter/mount/umount/swapoff/swapon/mkswap/nohup`），无 `local`/`[[ ]]`/数组/进程替换 | ✅ |
 | JSON 输出 | 逐条检查 `status` 模板里的每个变量在 heredoc 之前都有兜底默认值；v2.1.0 新增字段沿用同一模式 | ✅ 手工核对（本次未在真机上重跑 `JSON.parse`） |
-| 打包 | `scripts/90_build_mem_control_module.sh` | ✅ v2.1.1 已重新打包（`artifacts/mem_control-v2.1.1.zip`，LF 换行、条目数校验通过） |
+| 打包 | `scripts/90_build_mem_control_module.sh` | ✅ v2.1.2 已重新打包（`artifacts/mem_control-v2.1.2.zip`，LF 换行、条目数校验通过） |
 
 ---
 

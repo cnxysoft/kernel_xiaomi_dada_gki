@@ -558,6 +558,24 @@ stop_daemon() {
 	return 0
 }
 
+# (Re)start the daemon when a secondary compressor is configured and the
+# kernel has the idle node.  Both "boot" and "zram-config" use this: a runtime
+# change has to bring the daemon back without waiting for a reboot.
+start_daemon() {
+	stop_daemon
+	if [ -z "$ZRAM_ALGO2_SEL" ]; then
+		log "daemon: no secondary compressor, not starting it"
+		return 0
+	fi
+	if ! zram_idle_supported; then
+		log "daemon: this kernel has no idle node (CONFIG_ZRAM_TRACK_ENTRY_ACTIME)"
+		return 0
+	fi
+	( nohup sh "$0" daemon >/dev/null 2>&1 & ) 2>/dev/null || true
+	log "daemon: requested (secondary=$ZRAM_ALGO2_SEL)"
+	return 0
+}
+
 daemon_running() {
 	daemon_pid >/dev/null 2>&1
 }
@@ -1129,12 +1147,13 @@ cmd_zram_config() {
 	# Read the result back: the kernel's view is the truth.
 	zram_read_algos
 	ZRAM_ALGO_SEL=$_p
-	if [ "$_s" != "${ZRAM_ALGO2_SEL:-}" ] || [ -n "$_s" ] || [ -n "$ZRAM_ALGO2_SEL" ]; then
-		stop_daemon
-	fi
 	ZRAM_ALGO2_SEL=$_s
 	ZRAM_ALGO2_PRIO=$_prio
 	save_cfg
+	# Start/stop/restart the daemon right away: a compressor change is a
+	# configuration change, and making the user reboot for the daemon would be
+	# surprising (it also means the UI's daemon status is truthful at once).
+	start_daemon
 	log "zram: configured primary=${_p:-kernel default} secondary=${_s:-none} prio=$_prio"
 	cmd_status
 }
@@ -1346,12 +1365,9 @@ cmd_boot() {
 	# was certainly empty, this one covers a slow zram setup.
 	boot_zram_algo || true
 
-	# Start the cold-page recompression daemon when a secondary compressor
-	# is configured.  It is stopped by "unlock" and by a configuration change.
-	if [ -n "$ZRAM_ALGO2_SEL" ] && zram_idle_supported; then
-		stop_daemon
-		( nohup sh "$0" daemon >/dev/null 2>&1 & ) 2>/dev/null || true
-	fi
+	# Start the cold-page recompression daemon when a secondary compressor is
+	# configured; the helper is also used by zram-config at runtime.
+	start_daemon
 
 	log "boot: done"
 	exit 0
