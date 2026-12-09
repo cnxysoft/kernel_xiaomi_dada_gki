@@ -648,3 +648,186 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-6.6 \
 - 配置不变量已加进 `scripts/60_build.sh`：`MEMCOMP=true` 时必须
   `MEMCOMP/SWAP/ZSMALLOC/CRYPTO_ZSTD=y` 且 `ZRAM/ZSWAP=n`；否则必须 `ZRAM=y`，
   不允许产出既无 memcomp 又无 zram 的内核。
+
+## QEMU 串口复现（2026-12-09）
+
+真机没有串口、没有 pstore/ramoops，卡在第一屏时不留下任何内核日志（见上一节）。
+但内核产物是一个**普通 arm64 Image**，而 QEMU 的 `virt` 机器能引导同一个 `Image`：
+于是把「真机上黑屏的那次构建」原样搬到 QEMU（纯 TCG，不需要 KVM、不需要真机、不需要
+GPU/DTB 适配），用 `console=ttyAMA0 earlycon initcall_debug loglevel=8` 把早期日志从
+PL011 串口抓出来。这就是本仓库的离线复现装置。
+
+### 装置
+
+- 脚本：`scripts/70_qemu_boot.sh`
+  - 用交叉 gcc（`aarch64-linux-gnu-gcc`）编一个**完全 freestanding 的静态 `/init`**：
+    没有任何 `#include`，自带 `_start` 与 aarch64 裸 syscall 封装（`write`/`openat`/
+    `mount`/`dup3`/`mknodat`/`nanosleep`/`clone`/`wait4`/`exit_group`），编译参数
+    `-O2 -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -Wl,-e,_start`。
+    这样做不是因为好看：ubuntu-24.04 的 `gcc-aarch64-linux-gnu` 不会拉进 arm64 的 glibc
+    头（`libc6-dev-arm64-cross` 只是 Recommends），带 `<fcntl.h>` 的 `/init` 会去读宿主的
+    `/usr/include` 并在 `bits/wordsize.h` 上炸掉（run 48288971044 就是这么失败的）。
+    freestanding 之后 runner 只需要交叉 gcc 本身。
+  - `/init` 建 `/dev/console`（char 5:1），把 fd 0/1/2 接上去，打印
+    `=== QEMU-BOOT: INIT REACHED (userspace, pid 1) ===`，再 `mount("proc")`、打印
+    `/proc/version`，然后睡进死循环。所有输出都用不带缓冲的 `write(2)`，不会被 stdio 缓冲吞掉。
+  - 用 `find . | cpio -o -H newc | gzip -9` 打 `initramfs.cpio.gz`（几 KB），
+    `-kernel $IMAGE -initrd initramfs.cpio.gz` 直接引导。
+- QEMU 命令（脚本默认值）：
+
+  ```
+  timeout --signal=TERM --kill-after=15 $QEMU_TIMEOUT \
+    qemu-system-aarch64 -M virt -cpu max -smp 4 -m 4096 \
+      -kernel "$IMAGE" -initrd initramfs.cpio.gz \
+      -append "console=ttyAMA0 earlycon initcall_debug loglevel=8 ignore_loglevel panic=-1 rdinit=/init" \
+      -display none -serial stdio -monitor none -nic none -no-reboot </dev/null
+  ```
+
+  踩过的坑，写在这里免得下次再踩：
+  - `-nographic` 与 `-serial mon:stdio` 互斥（同时给会出现两个 monitor 抢 stdio），要串口日志
+    就用 `-display none -serial stdio -monitor none`。
+  - `-nic none` 是必须的：从解包的 qemu 目录运行时（非 apt 安装）它找不到
+    `efi-virtio.rom`，会直接 abort。
+  - **`loglevel` 必须是 8**：`initcall_debug` 的 `calling/returned` 是 `KERN_DEBUG`（level 7），
+    而 console 只显示低于 `console_loglevel` 的行，`loglevel=7` 会把每条 initcall 都过滤掉
+    （第一次本地跑就是这么只拿到 316 行）。再加 `ignore_loglevel`，因为 GKI 的
+    `CONFIG_CMDLINE` 会前置 `console=ttynull stack_depot_disable=on cgroup_disable=pressure
+    kasan.stacktrace=off kvm-arm.mode=protected bootconfig ioremap_guard`；TCG 下
+    `kvm-arm.mode=protected` 无影响，不需要关。
+  - 不需要 `-dtb`/`highmem=off`/`-cpu cortex-a710`：`-M virt` 自带的 DTB 就够，`-cpu max`
+    能用上 zstd 用得到的指令。
+- 判定（脚本自动分类，写进 `artifacts/qemu/qemu-<label>.summary.txt` 与 GitHub step summary）：
+
+  | verdict | 含义 |
+  |---|---|
+  | `reached-userspace` | 日志里出现 `INIT REACHED`：内核 initcall 全部完成，问题在 userspace 之上 |
+  | `panic` | 日志里有 `Kernel panic` / `Unable to handle kernel` / `Call trace` |
+  | `init-not-started` | 过了 `Freeing unused kernel memory`、但没有 `INIT REACHED`：内核起来了、`/init` 没跑（initramfs/`rdinit=` 问题） |
+  | `hang-in-initcall` | 连 `Freeing unused kernel memory` 都没有：最后一条只有 `calling`、没有 `returned` 的 initcall 就是挂点 |
+
+  脚本退出码只反映「装置本身是否工作」（qemu 跑不起来/Image 不像 arm64 才 1）；**挂住是结果，
+  不是错误**。`QEMU_TIMEOUT` 默认 120 s，CI 里设为 420 s（TCG 上全量 Image 到 init 约需
+  60 s 内核时间，慢的 runner 更久）。
+- 额外开关：`QEMU_INIT_MODE=pressure` 让 `/init` 每 256 MiB 触碰一次匿名页（默认 6144 MiB），
+  5 s 一次心跳，直到 OOM；这是唯一能在离机环境里把 `shrink_folio_list` 里的同步压缩
+  （0003 的挂钩）压出来的办法。CI 里对应输入 `qemu_init_mode` / `qemu_pressure_mib`，
+  默认 `idle`。
+
+### CI 接法
+
+`Build_Kernel.yml` 新增（默认全关，普通构建零影响）：
+
+- `workflow_dispatch` 输入 `use_qemu_boot`（boolean，false）、`qemu_init_mode`（choice
+  `idle`/`pressure`，默认 `idle`）、`qemu_pressure_mib`（string，默认 `6144`）；
+- step「Boot the Image under QEMU」（`if: inputs.use_qemu_boot`）：
+  `sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio`
+  之后对 `$WORK/out/arch/arm64/boot/Image` 跑脚本，位于「Check the vendor symbols」之后、
+  「Package the artifacts」之前；
+- step「Upload the QEMU boot log」（`if: always() && inputs.use_qemu_boot`）：
+  artifact `qemu-boot-<kernel_source>-<kernel_tag>-<run_id>`，内含
+  `qemu-<label>-<mode>.log`、`.summary.txt`、`init-<label>-<mode>.c`。
+
+### 三次运行（2026-12-09，`feat/memcomp-qemu`，代码 `76413f2`）
+
+命令形如：
+
+```
+gh workflow run Build_Kernel.yml --ref feat/memcomp-qemu \
+  -f use_memcomp=true -f use_lz4kd=false -f use_qemu_boot=true -f kernel_name=...
+```
+
+| run | 变体 | 验证 | 结论 |
+|---|---|---|---|
+| [48294020226](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48294020226) | 全量 6 个补丁（1～6 全 applied） | 日志里 `memcomp: using zstd` | **reached-userspace**：脚本判 PASS |
+| [48294026542](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48294026542) | `use_memcomp_control=true`（代码不应用，`CONFIG_MEMCOMP=n`） | 日志里没有 `memcomp_init`/`zs_init` | **reached-userspace**：对照组同样 PASS |
+| [48294034493](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48294034493) | `use_memcomp_patch_skip=0005` | 日志里 `diagnostic: skipping 0005` | **reached-userspace**：同样 PASS |
+
+三次都是 build 成功、QEMU step 成功、日志成功上传。关键数字：
+
+| | 全量 (48294020226) | 对照 (48294026542) | skip 0005 (48294034493) |
+|---|---|---|---|
+| 进入的 initcall 数 | 1021 | 1018 | 1021 |
+| `Freeing unused kernel memory` | `[3.960693]` 4288K | `[3.956098]` 4288K | `[3.104181]` 4288K |
+| `Run /init as init process` | `[3.962642]` | `[3.957710]` | `[3.105426]` |
+| `INIT REACHED` | 有 | 有 | 有 |
+| panic / WARNING / BUG / Call trace | 0 | 0 | 0 |
+| 返回非 0 的 initcall | 10（全是 -19/-38/-2/1 这类正常 defer/缺硬件） | 10 | 10 |
+
+三者的差 3 个 initcall 正好是 memcomp 带进来的 `memcomp_sysfs_init`、`zs_init`、`memcomp_init`：
+
+```
+[    3.406131][    T1] calling  memcomp_init+0x0/0x58 @ 1
+[    3.493136][    T1] memcomp: using zstd
+[    3.493...][    T1] initcall memcomp_init+0x0/0x58 returned 0 after 87085 usecs
+[    ...    ][    T1] initcall zs_init+0x0/0x5c returned 0 after 328 usecs
+[    ...    ][    T1] initcall memcomp_sysfs_init+0x0/0x3c returned 0 after 0 usecs
+[    ...    ][    T1] initcall swap_init_sysfs+0x0/0x84 returned 0 after 0 usecs
+[    ...    ][    T1] initcall mem_cgroup_swap_init+0x0/0x64 returned 0 after 0 usecs
+```
+
+全量内核的日志尾部（最后 12 行，`INIT REACHED` 之后是 `/init` 自己的输出）：
+
+```
+[    3.963939][    T1]     HOME=/
+[    3.964160][    T1]     TERM=linux
+
+=== QEMU-BOOT: INIT REACHED (userspace, pid 1) ===
+QEMU-BOOT: /proc/version: Linux version 6.6.144-android15-8-4k (cnxysoft@github-actions) ... #1 SMP PREEMPT Wed Dec  9 11:43:18 UTC 2026
+QEMU-BOOT: /proc mounted
+QEMU-BOOT: init is idle, everything above is complete
+```
+
+对照组的对应行（`INIT REACHED` 出现在 `Freeing unused kernel memory` 之后一行）：
+
+```
+[    3.956098][    T1] Freeing unused kernel memory: 4288K
+[    3.957710][    T1] Run /init as init process
+=== QEMU-BOOT: INIT REACHED (userspace, pid 1) ===
+```
+
+一个容易误判的基线噪音：三种内核里 `quirk_mmio_always_on` 都只有 `calling` 没有 `returned`
+（串口行被后续输出合并/截断所致，内核随后照常继续），所以「called 但没有 returned」的差集
+不能直接当挂点，必须配合 `Freeing unused kernel memory` 与 `INIT REACHED` 一起看——脚本的
+`hang-in-initcall` 判定就是这么写的。
+
+### 结论（重要）
+
+**全量 memcomp 内核在 QEMU 里能一路走到 userspace，built-in initcall 全部返回，没有 panic。**
+所以真机「卡第一屏」**不是** memcomp 在 built-in 初始化阶段挂住，也**不是** swap/zsmalloc/
+memcomp 的 late_initcall 挂住（`memcomp_init` 连 zstd 初始化都只用 87 ms 就返回 0）。
+真机黑屏的挂点只可能落在 QEMU 根本不会执行的那部分：
+
+1. **vendor ramdisk 的 Android userspace**：`/init`（Android init）→ `init.rc` → `insmod`
+   `vendor_dlkm` 里的原厂模块。QEMU 用的是我们那个几 KB 的 `/init`，这条路径完全没被验证。
+2. **原厂 `zram.ko` / `zsmalloc.ko`**：厂商 defconfig 里是 `CONFIG_ZRAM=m`/`ZSMALLOC=m`，
+   设备 `vendor_dlkm` 里就有这两个 `.ko` 并由 vendor init insmod；而 memcomp 构建把它们编进
+   了内核（`ZSMALLOC=y`、`ZRAM=n`），模块与内建同名符号/不同
+   `CONFIG_ZSMALLOC_CHAIN_SIZE`（原厂 8 vs 我们 16）的关系是**启动时**才发生的事。
+   再加上 `patches/0001-kernel-module-skip-symbol-crc-compare.patch` 也跳过了 CRC 比对，
+   「ABI 对不上但模块照载」是最值得先排除的一种。
+3. **设备专属的 built-in 驱动**：虽然它们的 initcall 在 QEMU 里也会跑，但如果 probe 依赖
+   DT 节点/时钟/电源域，`virt` 上没有对应节点就根本不会 probe——真机上 probe 挂住在这里
+   看不到。
+4. **真机的内存布局/压力**：12 GB 机器在第一屏阶段未必有压力，但 vendor 的 `init` 会按
+   `ro.config.*`、`zram` 配置去 `swapon_all`；没有 `/dev/block/zram0` 时失败路径的行为
+   也只在真机上才走到。
+
+### 建议的下一步（按代价排序）
+
+1. **先把原厂模块的嫌疑排掉（不需要日志，一次刷机就能证伪）**：
+   - 用 `use_lz4kd=true`（默认就是 `lz4kd_module_blacklist=true`）重新构建：lz4kd 补丁里的
+     module blacklist 会在 `zram`/`zsmalloc` 已被编进内核时**按名拒绝**这两个 `.ko`，
+     这正是它存在的理由（`scripts/30_apply_lz4kd.sh:59-63` 已经把它标成「真机不启动时的
+     头号嫌疑」）。注意三次 QEMU 运行为了隔离变量都用了 `use_lz4kd=false`，所以
+     **当前这个全量镜像里并没有这段黑名单**。
+   - 或者不改内核，直接重打 `vendor_dlkm`/`vendor_boot`，把 `zram.ko`、`zsmalloc.ko` 拿掉。
+2. 若 1 有效：真机就能进系统，再回来做阶段 B 的功能/性能验证（`/proc/meminfo` 的
+   `SwapTotal=0`、`AnonPages` 下降、没有 `/dev/block/zram0`、`memcomp` 的 sysfs 统计）。
+3. 若 1 无效：说明挂点在 vendor userspace 的其他 insmod 或设备驱动 probe。此时再考虑
+   拿日志的手段（ramoops 显式注册 / 厂商 UART），或者用「能进系统的最小补丁子集 + 真机
+   bisect」——但注意 QEMU 已经证明 `skip 0005` 与全量都正常，离机 bisect 到此为止，
+   剩下的必须真机做。
+4. 如果之后怀疑的是「压力下的 reclaim 路径」而不是启动，跑
+   `-f use_qemu_boot=true -f qemu_init_mode=pressure`：`/init` 会一直吃内存到 OOM，
+   心跳还在但 `touched` 不再前进就是卡在压缩/回收里；这在 TCG 上很慢（本地 6144 MiB
+   要几分钟），但比真机便宜得多。
