@@ -250,6 +250,12 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	KSU_BUILD_SHA="${KSU_BUILD_SHA:-$(git -C "$(dirname "${HERE}")" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
 	KSU_BUILD_BRANCH="${KSU_BUILD_BRANCH:-${GITHUB_REF_NAME:-dada-6.6}}"
 	export KSU_BUILD_SHA KSU_BUILD_BRANCH
+	# The build runs in a later CI step, so the values also have to go through
+	# GITHUB_ENV or the Kbuild sees nothing and prints "v32680-@".
+	{
+		echo "KSU_BUILD_SHA=${KSU_BUILD_SHA}"
+		echo "KSU_BUILD_BRANCH=${KSU_BUILD_BRANCH}"
+	} >>"${GITHUB_ENV:-/dev/null}"
 	KSU_KB="${KDIR}/drivers/kernelsu/Kbuild"
 	if grep -q '^KSU_VERSION_FULL ?=' "${KSU_KB}" 2>/dev/null; then
 		sed -i 's|^KSU_VERSION_FULL ?= .*|KSU_VERSION_FULL ?= v$(KSU_VERSION)-$(KSU_BUILD_SHA)@$(KSU_BUILD_BRANCH)|' "${KSU_KB}"
