@@ -85,6 +85,21 @@ if [ "${KERNEL_SOURCE:-ack}" = "vendor" ]; then
 	# on.  Do not force the ACK settings here.
 	assert_config CONFIG_KSU y
 	assert_config CONFIG_APEX_RELAX_GKI_MODULE_KMI y
+	if [ "${MEMCOMP:-false}" = "true" ]; then
+		# memcomp is the only compression path in this build: zram and zswap
+		# have to be off (its Kconfig says ZRAM=n and !ZSWAP) and the
+		# synchronous zstd backend plus zsmalloc have to be really in.
+		assert_config CONFIG_MEMCOMP y
+		assert_config CONFIG_SWAP y
+		assert_config CONFIG_ZSMALLOC y
+		assert_config CONFIG_CRYPTO_ZSTD y
+		assert_config CONFIG_ZRAM n
+		assert_config CONFIG_ZSWAP n
+	elif [ "${USE_LZ4KD:-true}" != "true" ] && [ "${VENDOR_ZRAM_BUILTIN:-false}" != "true" ]; then
+		# Every build needs at least one way to reclaim anonymous memory.
+		# Without zram (and without memcomp) the phone has no swap at all.
+		assert_config CONFIG_ZRAM y
+	fi
 	if [ "${USE_LZ4KD:-true}" = "true" ]; then
 		# The lz4kd compressor has to be really compiled in, otherwise the
 		# build would be an exact copy of the baseline and the test on the

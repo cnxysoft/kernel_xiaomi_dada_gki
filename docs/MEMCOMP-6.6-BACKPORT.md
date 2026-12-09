@@ -555,3 +555,52 @@ query,refs,resident,scan,span,storage,zero,zero_convert,zero_load}.h`（27 个�
 | 源码快照与合并工具 | `artifacts/recon/memcomp/`（gitignored） |
 | 来源与许可 | `artifacts/recon/memcomp/SOURCES.md` |
 | 本文件 | `docs/MEMCOMP-6.6-BACKPORT.md` |
+
+## 上机验证清单（2026-12-09，离机审查后补）
+
+离机审查结论：静态上没有必炸的缺陷，**可以上机验证，但不建议当日常主力**。
+风险不在「会不会 panic」，而在「压缩后端没起来，整机没有 swap」——本内核
+`CONFIG_ZRAM=n`、`CONFIG_ZSWAP=n`，memcomp 是唯一的匿名页回收手段，而它是在
+`late_initcall` 里才 `crypto_alloc_comp()` 决定可不可用的（`mm/memcomp.c:889-893`、
+`:3343-3387`）；失败时只打印一行 `disabled, no usable compressor`（`:3384`）继续
+启动，表现为杀后台、卡死，很容易误判成别的毛病。
+
+### 刷机后 30 秒内（不合格就别继续用）
+
+```bash
+adb shell 'su -c "cat /sys/kernel/mm/memcomp/compressor"'   # 必须是 zstd
+adb shell 'su -c "dmesg | grep -i memcomp | tail -20"'       # 必须有 using zstd
+adb shell 'su -c "grep -E "MemTotal|Swap" /proc/meminfo"'  # SwapTotal 应为 0
+adb shell 'su -c "ls /dev/block/zram0"'                      # 应不存在（预期）
+```
+
+任何一项不符（尤其 compressor 不是 zstd）→ 立刻回滚到原 boot。
+
+### 灰度顺序
+
+1. **冒烟 10 分钟**：正常开/关十几个常用 app，看有没有卡顿与后台被杀。
+2. **压力 30 分钟**：同时开相机、地图、微信、浏览器，反复切换；观察
+   `/sys/kernel/mm/memcomp/` 下计数是否增长（压缩真的在干活）以及
+   `dmesg` 有没有 soft lockup / RCU stall / kswapd 100%。
+3. **8h soak**：放着不动 + 定时用几个 app，早上看 `dmesg` 与电量。
+
+### 回滚
+
+```bash
+fastboot flash boot_a <原厂或主线 boot.img>   # 设备 slot 是 a
+fastboot reboot
+```
+
+刷之前先 `sha256sum` 备份当前 boot（`scripts/ota-keep-kernel.sh status` 能看两个槽
+当前的镜像哈希）。
+
+### 已知必须在真机观察的点
+
+- **P1-2 同步压缩在 direct reclaim 里执行**：0003 把压缩插进 `shrink_folio_list`
+  （`mm/memcomp.c:2785/2913/2971`），6.6 厂商树 + 高通调度上没有真机数据，压力下
+  可能出现 soft lockup、RCU stall、kswapd 100%。
+- **P1-3 ROM 侧依赖被切断**：没有 `/dev/block/zram0`，`swapon_all` 会报失败（只要
+  `boot_completed=1` 就不致命），lz4kd 的 7 个导出符号也不再存在。
+- 配置不变量已加进 `scripts/60_build.sh`：`MEMCOMP=true` 时必须
+  `MEMCOMP/SWAP/ZSMALLOC/CRYPTO_ZSTD=y` 且 `ZRAM/ZSWAP=n`；否则必须 `ZRAM=y`，
+  不允许产出既无 memcomp 又无 zram 的内核。
