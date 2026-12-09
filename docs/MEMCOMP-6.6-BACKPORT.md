@@ -1257,6 +1257,14 @@ S2 又加五个场景，判据仍写在 `docs/MEMCOMP-WRITEBACK-PLAN.md` §3.3.1
 `/sys/kernel/mm/memcomp/wb_type`（写 `none` 关闭写侧，写入前用 `get_swap_device()`
 + `SWP_WRITEOK` 校验目标设备）。
 
+**验收（全部 `writeback test: pass`）**：
+[release 48423972440](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48423972440)（`swapoff_entries 2048`、`mismatches 0`）、
+[race 48419133661](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48419133661)（`settled 20461`、`read_cached 18763`、`mismatches 0`）、
+[leak 48419165480](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48419165480)（两次 `swapoff` 的 walk 条目数均为 0）、
+[mixed 48427058151](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48427058151)（`trigger rc 28` + `write_errors 1` + `settled 977/reverted 17/skipped 3102/staged 994`，账平）、
+[isolate 48419229149](https://github.com/cnxysoft/kernel_xiaomi_dada_gki/actions/runs/48419229149)（普通盘 `swapoff_entries 0`、关写侧后 `mismatches 0`）。
+逐行日志回填在 `docs/MEMCOMP-WRITEBACK-PLAN.md` §3.4，两个 harness 缺陷记在 §3.3.3。
+
 ### 13.5 仍未移植（显式记录，不静默降级）
 
 - **没有自动触发**：6.12 的 feedback 控制器（`feedback_values/drain_next/budget_values/

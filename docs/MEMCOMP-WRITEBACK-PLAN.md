@@ -1,12 +1,15 @@
 # MEMCOMP 真实回写（writeback）路线与里程碑
 
-状态：**S0 与 S1 已实现并验证**（本分支 `feat/memcomp-wb`，补丁
+状态：**S0、S1、S2 已实现并验证**（本分支 `feat/memcomp-wb`，补丁
 `patches/memcomp/0007-memcomp-writeback-observability.patch` 与
 `patches/memcomp/0008-memcomp-writeback-swap-entries.patch`）。S1 的端到端证据见
-§3.4 的 CI run 48386102744；上表四个性质各有带失败判据的 QEMU 用例，五个场景
+§3.4 的 CI run 48386102744；四个性质各有带失败判据的 QEMU 用例，五个场景
 （basic / control / fail / swapoff / swapfile）在 run 48402854001 / 48402871430 /
-48407786314 / 48402906071 / 48407812481 全部 `pass`。S2 剩下的部分是并发、
-设备隔离与压力驱动的自动触发（§6）。
+48407786314 / 48402906071 / 48407812481 全部 `pass`。S2 的五个场景
+（release / race / leak / mixed / isolate）在 run
+48423972440 / 48419133661 / 48419165480 / 48427058151 / 48419229149 全部 `pass`。
+仍然缺的是**压力驱动的自动回写**（vmscan 高压判定与 feedback/drain worker，§6）
+和真机验证（runbook：`docs/MEMCOMP-WRITEBACK-DEVICE.md`）。
 本文是计划、验收口径与取舍记录，随实现推进更新。
 
 参考：上游 `nakixii/memcomp` main @ `27b3b92`（6.12.23）的
@@ -195,7 +198,7 @@ hang 或 oops 即失败。**补充判据（swapfile-recon 实测）**：内存�
 | `release` | brd + `memcomp.wb_type=0`；settle 后对**每两页中的一页** `madvise(MADV_DONTNEED)`（同一 packed swap 页上的成员先释放一半） | `released members==2048`、另一半 2048 页 `mismatches==0`（先释放者不得拆掉另一成员的载荷）、`swapoff_entries==2048`（释放真发生了）、`swapoff rc==0` | `release-short` / `release-walk-mismatch` / `release-swapoff-failed` / `corrupted` |
 | `race` | brd；4 轮"`MADV_PAGEOUT` → 共享 mm 的 `clone()` 线程反复写 sysfs 触发 drain，同时父线程逐页 touch 全部页 → `wait4`"；最后再 pageout 一次并触发，逐页校验 | `settled>0`、`readback>0`（fault 与回写真的撞上了）、`mismatches==0` | `race-no-writeback` / `race-no-readback` / `corrupted` |
 | `leak` | brd；phase 1 子进程 mmap→pageout→触发后直接 `SYS_exit`（父进程 `wait4`）；phase 2 重新 swapon、tmpfs 上建 16 MiB 文件、`MAP_SHARED` 填充→触发→`ftruncate(0)`；两次都 `swapoff` 作判据 | `child exit status==0`、phase 1 `swapoff rc==0` 且 `swapoff_entries==0`（引用全部释放，walk 无事可做）、phase 2 `truncate rc==0`、`truncate swapoff rc==0` 且 entries 不增长 | `leak-swapoff-failed`（漏引用 → `-EBUSY`）/ `leak-walk-nonzero` / `leak-truncate-swapoff-failed` / `leak-truncate-walk-nonzero` / `leak-child-failed` |
-| `mixed` | virtio-blk 1 MiB 目标（swap 页数远少于 4096）+ `blkdebug` 只拒绝 **sector 0-127** 的写（部分成功、部分 EIO） | `settled>0 && reverted>0 && skipped>0`、`settled+reverted+skipped==4096`、`settled+reverted==staged`、`write_errors>0`、`mismatches==0` | `mixed-incomplete` / `mixed-unbalanced` / `mixed-staged-mismatch` / `mixed-no-error` / `corrupted` |
+| `mixed` | virtio-blk 256 KiB 目标（63 个可用 swap 槽，远少于 4096）+ `blkdebug` 只拒绝**一次**写 `sector=400`（slot 第 50 页）：一趟里既耗尽 swap 页（`-ENOSPC` 提前收手）又丢一页 I/O（该批 flush 时 EIO） | `settled>0 && reverted>0 && skipped>0`、`settled+reverted+skipped==4096`、`settled+reverted==staged`、`write_errors>0`、`mismatches==0` | `mixed-incomplete` / `mixed-unbalanced` / `mixed-staged-mismatch` / `mixed-no-error` / `corrupted` |
 | `isolate` | brd 两块盘：先 `swapon ram1`（先激活 → type 0），再 `swapon ram0`（type 1），`/sys/.../wb_type` 写 `1` 打开回写；应把回写全部落到 ram0 | `type store rc==0`、`settled>0`、`ordinary swapoff rc==0` 且 `swapoff_entries==0`（普通盘没被写进 memcomp 条目）、`disable rc==0`、`reenable rc==0`、全程 `mismatches==0`、ram0 最终 `swapoff rc==0` | `isolate-retarget-failed` / `isolate-no-writeback` / `isolate-ordinary-used` / `isolate-disable-failed` / `isolate-reenable-failed` / `corrupted` |
 
 `fail`/`swapfile` 场景需要把 vendor defconfig 里的 `VIRTIO=m`、`VIRTIO_PCI=m`、
@@ -242,6 +245,14 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
 这也解释了为什么 `basic` 一次就通过（run 48397333271）：它的判据不依赖任何 `rc`
 值，而 control/swapoff 恰好依赖。
 
+### 3.3.3 第二轮（S2 五场景）暴露的 harness 缺陷（内核侧性质仍全部成立）
+
+| 现象 | 根因 | 证据 | 修复 |
+| --- | --- | --- | --- |
+| `release` 判成 `release-walk-mismatch`（run 48419097631，head `8f5259c`） | 场景先校验幸存的一半、再 `swapoff`；校验把每个 SWAPPED 条目 fault 回内存，walk 自然什么都找不到 | v1 日志 `after-swapoff ... swapoff_entries 0`，而 `verified pages 2048 mismatches 0` | 调换顺序：先 `swapoff`（walk 必须数到 2048），再校验幸存页；提交 `5b8b2aa`，run **48423972440** 通过（`swapoff_entries 2048`、`read_io 2048`） |
+| `mixed` 连 QEMU 都没起来（run 48419197905） | `blkdebug` 的 `sector` 只接受**一个**扇区号，不是区间 | `qemu-system-aarch64: ... Parameter 'sector' expects a number` | 改成单扇区 + `once = "on"` |
+| `mixed` v2（run 48422291413）判 pass 但没跑到 ENOSPC | 注入的 EIO 让整趟 drain 在第一个批 flush 就收手（`trigger rc 5`），`skipped 3599` 来自提前退出而不是空间耗尽 | `settled 496 reverted 1 skipped 3599 staged 497`、`device pages 128` | 设备缩到 256 KiB（63 槽）：ENOSPC 先打断 drain，随后最后一版批的 flush 撞上注入的 EIO —— run **48427058151** 一趟同时拿到 `trigger rc 28` 与 `write_errors 1` |
+
 ### 3.4 验收记录（每次 CI/QEMU 后回填）
 
 | 里程碑 | CI run | 关键日志行 | 结论 |
@@ -264,14 +275,21 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
 | 性质③ swapoff（最终） | **48402906071** | `swapoff rc 0`、`after-swapoff swapoff_entries 4096 swapoff_fail 0 read_io 4096`（walk 把每个条目读回）、事后 `read_io` 仍 4096（无新增设备读）、`swapoff used 0`、`mismatches 0`、`pswpout 0 -> 264, pswpin 0 -> 4096` | **pass** |
 | 性质④ swapfile（最终） | **48407812481** | ext4 根盘 + `/mnt/swapfile`：`swapon rc 0`、`settled 4096`、`pswpout 0 -> 264`、`after read_io 264 read_cached 3832`、`mismatches 0`、`vda stat` 读 273 次/2178 扇区、写 297 次/67728 扇区（含建盘时写下的 32 MiB 零页） | **pass** |
 | S1 测试② | — | 写失败注入（`blkdebug`/dm-error + `revert` 回 STORED） | 已完成，见 48407786314 |
-| S1 测试③ | 部分 | swapcache miss 读回已由 `read_io 264` 覆盖；"存活 token 下 swapoff"未做（S2） | 部分 |
+| S1 测试③ | — | swapcache miss 读回由 `read_io 264` 覆盖；"存活 token 下 swapoff"由 S2 的 `swapoff`/`leak` 场景覆盖 | 已完成 |
+| S2 release（packed 邻居交错释放） | **48423972440** | `stats settled 4096`、`released members 2048`、`swapoff rc 0`、`after-swapoff swapoff_entries 2048 swapoff_fail 0 read_io 2048`（walk 把幸存的一半从设备读回）、`verified pages 2048 mismatches 0`、`read_errors 0` | **pass** |
+| S2 race（回写与 fault 撞车） | **48419133661** | `stats settled 20461 skipped 51`（4 轮 + 收尾同步，累计值）、`after read_io 1297 read_cached 18763`（fault 真的撞上了设备读）、`verified pages 4096 mismatches 0` | **pass** |
+| S2 leak（进程退出 / shmem truncate） | **48419165480** | `child exit status 0`、phase 1 `after-swapoff swapoff_entries 0 swapoff_fail 0`（引用全释放）、`truncate rc 0`、`truncate swapoff rc 0`、`after-truncate-swapoff swapoff_entries 0`（truncate 后没有条目悬空）、`mismatches 0` | **pass** |
+| S2 mixed（ENOSPC + 部分 I/O 失败） | **48427058151** | `device pages 64`、`trigger rc 28`（`-ENOSPC`）、`stats settled 977 migrated 24406 written 258048 pool 24576 write_errors 1 reverted 17 skipped 3102 staged 994`（977+17+3102=4096、977+17=994）、`written 258048` 恰好 63 页 = 设备槽数、`mismatches 0`、dmesg `I/O error, dev vda, sector 400 op 0x1:(WRITE)`、`swapoff rc 0` | **pass** |
+| S2 isolate（普通盘隔离 + 运行期改 `wb_type`） | **48419229149** | `type store rc 0`、`settled 4096 target_type 1`、`ordinary swapoff rc 0` 且 `swapoff_entries 0`（ram1 从未被写入）、`disable rc 0`、`verified pages 4096 mismatches 0`（关掉写侧后旧条目仍逐字节可读）、`reenable rc 0`、ram0 最终 `swapoff rc 0` | **pass** |
+| 真机 | — | `/data` swapfile + f2fs pin + 实际回写/读回（runbook：`docs/MEMCOMP-WRITEBACK-DEVICE.md`） | 待用户批准 |
 
 读法：`fail` 场景的 `written 131072` 是"已经提交给块层的写"字节数（提交即计），
 32 个请求全部被 blkdebug 判 EIO，所以它不为 0 反而是"I/O 真到了块层"的证据；
 数据完整性的判据是 `settled 0` + `reverted 497` + `pool 0` + `readback 0` +
 `mismatches 0`。`basic`/`swapfile` 的 `read_io 264`+`read_cached 3832` = 4096 页，
 说明 264 个 packed folio 走了设备、3832 个成员命中 swap cache。
-| 真机 | — | `/data` swapfile + f2fs pin + 实际回写/读回 | 待用户批准 |
+`mixed` 的 `written 258048`（= 63 × 4096）是"设备刚好被写满"的直接证据，
+`skipped 3102` 则是 ENOSPC 之后没被领取的条目数。
 
 **run 48386102744 的关键行**（`use_memcomp=true use_lz4kd=true use_qemu_writeback=true`，
 commit `4317a01`，日志 `artifacts/recon/memcomp-wb/run-48386102744.log`）：
