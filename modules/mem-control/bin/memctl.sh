@@ -1373,7 +1373,10 @@ cmd_zram_config() {
 	case "$_s" in
 	*[!a-z0-9_-]*) fail "invalid secondary compressor name" ;;
 	esac
-	is_uint "$_prio" && [ "$_prio" -ge 1 ] && [ "$_prio" -le 3 ] || fail "the secondary priority must be 1, 2 or 3"
+	case "$_prio" in
+	1 | 2 | 3) ;;
+	*) fail "the secondary priority must be 1, 2 or 3" ;;
+	esac
 	[ -d "$ZRAM_DEV" ] || fail "no zram device at $ZRAM_DEV"
 
 	zram_read_algos
@@ -1396,8 +1399,13 @@ cmd_zram_config() {
 		if [ "$_reset" != "1" ]; then
 			fail "zram is initialized (disksize>0): switching needs a reset that drops the current swap content"
 		fi
+		# The daemon writes idle/recompress while it runs, so it must not be
+		# in the middle of a pass while the device is reset.  Its pid file
+		# and configuration are untouched, so a failed rebuild restarts it.
+		stop_daemon
 		if ! zram_rebuild "$_p" "$_s" "$_prio"; then
-			fail "the zram setup failed: $LAST_ERROR"
+			start_daemon || true
+			fail "the zram setup failed: ${LAST_ERROR:-unknown error}. The previous state was restored when possible; reboot if the swap stays off"
 		fi
 	else
 		if [ -n "$_p" ] && ! printf '%s\n' "$_p" >"$ZRAM_ALGO_FILE" 2>/dev/null; then
@@ -1408,16 +1416,33 @@ cmd_zram_config() {
 		fi
 	fi
 
-	# Read the result back: the kernel's view is the truth.
+	# Read the result back: the kernel's view is the truth.  A mismatch here
+	# means the saved configuration would not describe the running device.
 	zram_read_algos
+	if [ -n "$_p" ] && [ "$ZRAM_ACTIVE" != "$_p" ]; then
+		fail "the primary compressor is ${ZRAM_ACTIVE:-kernel default}, not the requested $_p"
+	fi
+	if [ -n "$_s" ]; then
+		_sec_now=$(zram_secondary_active)
+		if [ "$_sec_now" != "$_s" ]; then
+			fail "the secondary compressor is ${_sec_now:-none}, not the requested $_s"
+		fi
+		_prio_now=$(zram_secondary_active_prio)
+		if [ -n "$_prio_now" ] && [ "$_prio_now" != "$_prio" ]; then
+			fail "the secondary priority is $_prio_now, not the requested $_prio"
+		fi
+	fi
+
 	ZRAM_ALGO_SEL=$_p
 	ZRAM_ALGO2_SEL=$_s
 	ZRAM_ALGO2_PRIO=$_prio
-	save_cfg
+	if ! save_cfg; then
+		fail "the zram setup was applied but $CFG could not be written"
+	fi
 	# Start/stop/restart the daemon right away: a compressor change is a
 	# configuration change, and making the user reboot for the daemon would be
 	# surprising (it also means the UI's daemon status is truthful at once).
-	start_daemon
+	start_daemon || log "zram: the setup is applied but the daemon did not start"
 	log "zram: configured primary=${_p:-kernel default} secondary=${_s:-none} prio=$_prio"
 	cmd_status
 }
@@ -1624,13 +1649,19 @@ cmd_boot() {
 	# A new boot image is a new kernel: a compressor, a level or a limit that
 	# the old one accepted may be gone, so the stored settings are dropped
 	# back to the defaults on this first boot and nothing is applied.
+	# The reset rewrites the whole config, so it must not race another command.
 	_now_id=$(kernel_id)
-	if [ -z "$KERNEL_ID" ]; then
-		KERNEL_ID=$_now_id
-		save_cfg
-	elif [ "$KERNEL_ID" != "$_now_id" ]; then
-		cfg_reset_to_defaults "$KERNEL_ID"
+	if [ -z "$KERNEL_ID" ] || [ "$KERNEL_ID" != "$_now_id" ]; then
+		lock_acquire
 		load_cfg
+		if [ -z "$KERNEL_ID" ]; then
+			KERNEL_ID=$_now_id
+			save_cfg || log "boot: could not write the kernel id to $CFG"
+		elif [ "$KERNEL_ID" != "$_now_id" ]; then
+			cfg_reset_to_defaults "$KERNEL_ID" || true
+			load_cfg
+		fi
+		lock_release
 	fi
 
 	# There is no separate "apply on boot" switch: a saved configuration
@@ -1652,6 +1683,10 @@ cmd_boot() {
 		fi
 	fi
 
+	# The zram side takes the lock: a WebUI command may already be touching
+	# the device, and the daemon start has to be serialized as well.
+	lock_acquire
+	load_cfg
 	# The zstd level is a plain module parameter: restoring it is always safe.
 	if [ -n "$ZSTD_LEVEL" ] && zstd_present; then
 		printf '%s\n' "$ZSTD_LEVEL" >"$ZSTD_PARAM" 2>/dev/null ||
@@ -1664,7 +1699,8 @@ cmd_boot() {
 
 	# Start the cold-page recompression daemon when a secondary compressor is
 	# configured; the helper is also used by zram-config at runtime.
-	start_daemon
+	start_daemon || log "boot: the daemon did not start"
+	lock_release
 
 	log "boot: done"
 	exit 0
@@ -1679,9 +1715,9 @@ cmd_early_boot() {
 	_now_id=$(kernel_id)
 	if [ -z "$KERNEL_ID" ]; then
 		KERNEL_ID=$_now_id
-		save_cfg
+		save_cfg || log "early-boot: could not write the kernel id to $CFG"
 	elif [ "$KERNEL_ID" != "$_now_id" ]; then
-		cfg_reset_to_defaults "$KERNEL_ID"
+		cfg_reset_to_defaults "$KERNEL_ID" || true
 		load_cfg
 	fi
 
@@ -1697,8 +1733,15 @@ cmd_early_boot() {
 		exit 0
 	fi
 	if [ -n "$_secondary" ] && ! zram_secondary_supported; then
-		log "early-boot: $_secondary requested but this kernel has no CONFIG_ZRAM_MULTI_COMP"
-		exit 0
+		# The kernel cannot take a second compressor, but that must not stop
+		# the primary one from being applied: keep the secondary in the config
+		# (a newer kernel may offer it) and configure the primary only.
+		log "early-boot: $_secondary requested but this kernel has no CONFIG_ZRAM_MULTI_COMP, applying the primary only"
+		_secondary=""
+		if [ -z "$_primary" ]; then
+			log "early-boot: no primary compressor either, nothing to apply"
+			exit 0
+		fi
 	fi
 
 	zram_read_algos
@@ -1708,6 +1751,14 @@ cmd_early_boot() {
 	fi
 	if [ -n "$_secondary" ] && [ "$(zram_secondary_active)" != "$_secondary" ]; then
 		_need=1
+	fi
+	if [ -n "$_secondary" ]; then
+		# The priority is part of the setup: same compressor at a different
+		# priority means the cold pages are recompressed to the wrong slot.
+		_prio_now=$(zram_secondary_active_prio)
+		if [ -n "$_prio_now" ] && [ "$_prio_now" != "$ZRAM_ALGO2_PRIO" ]; then
+			_need=1
+		fi
 	fi
 	if [ "$_need" != "1" ]; then
 		log "early-boot: zram already matches the configuration"
@@ -1731,32 +1782,48 @@ cmd_early_boot() {
 case "$1" in
 status | "") cmd_status ;;
 apply)
+	lock_acquire
 	shift
 	cmd_apply "$@"
 	;;
 unlock)
+	lock_acquire
 	shift
 	cmd_unlock "$@"
 	;;
 zram-apply)
+	lock_acquire
 	shift
 	cmd_zram_apply "$@"
 	;;
 zram-config)
+	lock_acquire
 	shift
 	cmd_zram_config "$@"
 	;;
-zram-reset) cmd_zram_reset ;;
+zram-reset)
+	lock_acquire
+	cmd_zram_reset
+	;;
 zstd-apply)
+	lock_acquire
 	shift
 	cmd_zstd_apply "$@"
 	;;
 cfg-set)
+	lock_acquire
 	shift
 	cmd_cfg_set "$@"
 	;;
+stop)
+	lock_acquire
+	cmd_stop
+	;;
 boot) cmd_boot ;;
-early-boot) cmd_early_boot ;;
+early-boot)
+	lock_acquire
+	cmd_early_boot
+	;;
 daemon) cmd_daemon ;;
 *) fail "unknown command" ;;
 esac
