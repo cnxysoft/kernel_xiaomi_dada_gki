@@ -19,6 +19,16 @@
 # copy_to_kernel_nofault, find_get_task_by_vpid), and this vendor tree does
 # not.  See patches/kernelpatch/0001-vendor-symbol-compat.patch.
 #
+# Two patches are always applied to that clone, in this order:
+#   patches/kernelpatch-lkm/sukisu_shim.patch      the SukiSU supercall bridge
+#   patches/kernelpatch-lkm/0002-kpm-only-init.patch
+# The second one is not optional on a device with a built-in root manager: the
+# upstream LKM entry also takes over su (sys_call_table[45] -> APatch
+# supercall, sys_call_table[__NR_execve] -> sucompat, /data manager scan,
+# security_inode_rename hook).  On a device that already has SukiSU built in,
+# those hooks replace the working su channel instead of composing with it, so
+# this .ko ships the KPM loader and hook engine only.
+#
 # Inputs (environment):
 #   WORK        build root                  (default: /home/runner/gki-work)
 #   KDIR        kernel source tree          (default: $WORK/common)
@@ -169,6 +179,37 @@ grep -q 'sukisu_shim.o' "${KP_SRC}/lkm/Kbuild" \
 require_file "${KP_SRC}/lkm/kpm/sukisu_shim.c" "the shim source"
 log "  the shim registers the SukiSU supercall on top of the KernelPatch one"
 
+# ------------------------------------------------------------ KPM-only init
+# Applied after the shim patch because it edits the same function the shim
+# extends.  Upstream's kernelpatch_init() also installs the APatch supercall on
+# sys_call_table[45] (truncate), replaces sys_call_table[__NR_execve] with its
+# sucompat handler (which grants root by redirecting the su binary to
+# /system/bin/kp), reads /data/adb/ap for the su path, scans /data for the
+# trusted APatch manager and hooks security_inode_rename.  On a device with
+# SukiSU built into the Image none of that composes: slot 45 and execve are
+# already owned, and the first insmod on real hardware dropped `su` to uid 2000
+# and made ksud unreachable until reboot.  The patch compiles those stages out
+# behind KP_LKM_KPM_ONLY (default 1 in the patched source) so the .ko is
+# additive: KPM loader + inline-hook engine + symbol infra, nothing else.
+KP_KPM_ONLY_PATCH="${KP_KPM_ONLY_PATCH:-${REPO_ROOT}/patches/kernelpatch-lkm/0002-kpm-only-init.patch}"
+require_file "${KP_KPM_ONLY_PATCH}" "the KPM-only init patch"
+log "applying ${KP_KPM_ONLY_PATCH##*/}"
+git -C "${KP_SRC}" apply "${KP_KPM_ONLY_PATCH}" \
+	|| die "cannot apply ${KP_KPM_ONLY_PATCH} to ${KP_SRC}"
+grep -q 'define KP_LKM_KPM_ONLY 1' "${KP_SRC}/lkm/core/init.c" \
+	|| die "the KPM-only patch did not set the KP_LKM_KPM_ONLY default"
+grep -q 'kpm-only: su hooks skipped' "${KP_SRC}/lkm/core/init.c" \
+	|| die "the KPM-only patch did not add its skip log line"
+# The takeover stages must be inside the #if !KP_LKM_KPM_ONLY block, i.e. the
+# only remaining call to kp_supercall_install() is the one after the #else.
+[ "$(grep -c 'kp_supercall_install();' "${KP_SRC}/lkm/core/init.c")" = "1" ] \
+	|| die "unexpected number of kp_supercall_install() calls in lkm/core/init.c"
+for sym in kp_sucompat_hook_init hook_rename_lsm kp_manager_init kp_su_load_config; do
+	grep -q "${sym}(" "${KP_SRC}/lkm/core/init.c" \
+		|| die "the KPM-only patch removed ${sym} entirely (it must stay under #if)"
+done
+log "  KPM-only init: supercall/su/manager/rename stages compiled out"
+
 # --------------------------------------------------- kernel module support
 # modpost needs the kernel's Module.symvers to link an external module.  It is
 # produced by `make modules`, which the CI does for the vendor tree; build it
@@ -315,7 +356,13 @@ grep -q 'KernelPatch LKM' "${STRINGS_OUT}" \
 	|| die "${KO} has no 'KernelPatch LKM' module description"
 grep -q 'kernelpatch-lkm' "${STRINGS_OUT}" \
 	|| die "${KO} has no 'kernelpatch-lkm' log tag"
+# The KPM-only mode has to be visible in the binary, not just in the tree: the
+# patched kernelpatch_init() logs this when it skips the su takeover, and an
+# unpatched build cannot contain the string.
+grep -q 'kpm-only: su hooks skipped' "${STRINGS_OUT}" \
+	|| die "${KO} is missing the KPM-only init marker (0002-kpm-only-init.patch not applied?)"
 log "  KernelPatch strings/module description present"
+log "  KPM-only init marker present (su/supercall/manager hooks compiled out)"
 
 # ------------------------------------------------------------ collect it
 if [ -z "${KP_TAG:-}" ]; then
@@ -346,6 +393,7 @@ fi
 	echo "symbols:         $(printf '%s' "${REQUIRED_SYMS}" | tr ' ' ',')"
 	echo "altinstructions: none"
 	echo "symbol compat:   ${COMPAT_NOTE}"
+	echo "kpm only:        yes (supercall/su/manager/rename init skipped; KP_LKM_KPM_ONLY=1)"
 } >"${KP_LKM_OUT}/kernelpatch.txt"
 
 log "kernelpatch.ko: ${KP_LKM_OUT}/kernelpatch.ko"
@@ -365,6 +413,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo "| size | ${SIZE} bytes |"
 		echo "| sha256 | \`${SHA256}\` |"
 		echo "| symbol compat | ${COMPAT_NOTE} |"
+		echo "| KPM-only init | yes (no supercall/su/manager/rename hooks) |"
 	} >>"${GITHUB_STEP_SUMMARY}"
 fi
 

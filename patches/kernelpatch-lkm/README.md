@@ -49,6 +49,7 @@ APatch 45 号 handler、KSU 自己的 syscall hook 都不冲突。
 | `sukisu_shim.c` | 556 | 实现。落位 `lkm/kpm/sukisu_shim.c` |
 | `sukisu_shim.h` | 103 | 协议常量 / op 枚举 / init-exit 原型。落位 `lkm/kpm/sukisu_shim.h` |
 | `sukisu_shim.patch` | 765 | 对 `lkm/Kbuild`、`lkm/core/init.c`、`lkm/kpm/module.c` 的最小 diff + 两个新文件 |
+| `0002-kpm-only-init.patch` | 86 | 对 `lkm/core/init.c` 的 diff：`KP_LKM_KPM_ONLY` 默认 1 时跳过 supercall / su / manager / rename 初始化（§11） |
 | `README.md` | 本文件 | 应用方式、ABI、差异说明 |
 | `selftest_shim.md` | — | 上机 / CI 验收步骤 |
 | `selftest_shim.sh` | — | 上述步骤里可自动化的部分（`bash -n` 通过） |
@@ -333,8 +334,10 @@ ksud ──ioctl(KSU_IOCTL_EXTENSION, KPM, IO)──▶ drivers/kernelsu/kpm/kpm
   `truncate()`：`x0` 是一个巨大值（`0x53554b504d000002`），作为 fd 必然越界，
   `ksys_truncate()` 返回 `-EBADF`，**不会误截断任何文件**；但没有桥也就没有 KPM
   能力，这是卸载 LKM 的必然结果。
-- **不碰 `sys_call_table[]`**：45 号仍是 `kp_supercall_handler`，KSU 自己的 hook
-  走 `ni_syscall` 空槽，二者与 inline hook 互不影响。
+- **不碰 `sys_call_table[]`**：KPM-only 模式（§11）下模块**不安装** 45 号
+  supercall，也不替换 `__NR_execve`；整张表完全归 SukiSU。只有非 KPM-only
+  构建（`KP_LKM_KPM_ONLY=0`，仅在纯 APatch 设备上用）才由 KP 占 45 号，
+  此时 KSU 的 hook 走 `ni_syscall` 空槽，二者与 inline hook 互不影响。
 - **只 hook `truncate`**：KSU 只用这一个桩；`truncate64`/`ftruncate`/`ftruncate64`
   不拦（否则每次文件截断都要多进一次回调）。
 
@@ -380,3 +383,68 @@ kpm-lkm-build 的 `feat/kpm-lkm` 负责 `scripts/`、`.github/`、`docs/KPM.md`�
 - 若 `.cfi_jt` 解析不一致导致 probe 恒 `-95`，抓
   `dmesg | grep sukisu_kpm_supercall_install`（打印 target 地址）与 KSU 侧解析日志
   对比。
+
+---
+
+## 11. KPM-only 初始化（`0002-kpm-only-init.patch`，M2.1）
+
+**触发原因**：M2 的 `kernelpatch.ko`（run 48238504404，sha256 `d1d4ce44…c0a6c4`）
+在真机 dada（`6.6.144-android15-8-4k`，**内置 SukiSU**）上 `insmod` 成功、
+`lsmod` 也在，但 root 全丢：`su -c id` → `uid=2000(shell)`，`ksud` 不可达，
+`rmmod` 无权限，只能重启。dmesg 里 KP 自己打了
+`path=/data/adb/ksu/bin/busybox (su_path=/system/bin/kp)`——它把 su 通道换成了
+APatch 的（`__NR_execve` → `/system/bin/kp`）。
+
+**上游 `kernelpatch_init()` 在 KPM 之外还做四件事**（都是「接管执行流」）：
+
+| 阶段 | 位置 | 作用 |
+|---|---|---|
+| `kp_supercall_install()` | `lkm/supercall/supercall.c:52` | `kp_syscall_hook(45, kp_supercall_handler, &kp_orig_truncate)`：拿 `truncate` 当 APatch supercall 桩 |
+| `kp_sucompat_hook_init()` | `lkm/supercall/sucompat_hook.c:301` | 把 `__NR_execve` 换成 `kp_execve_handler`，`su` 被重定向到 `su_path`（本地/`/system/bin/kp`） |
+| `kp_manager_init()` | `lkm/manager/` | 扫 `/data` 找 trusted APatch manager（dmesg 的 `trusted manager not found yet`） |
+| `hook_rename_lsm()` | `lkm/hook/` | inline hook `security_inode_rename`（dmesg 的 `hook security_inode_rename rc: 0`） |
+
+内置 SukiSU 的设备上 `execve` 和 syscall 表已有主人，这四件事只会在别人的表项上
+再盖一层——所以 M2.1 把它们全部**条件编译掉**。
+
+**补丁做法**（只改 `lkm/core/init.c`，不动 `lkm/Kbuild`，避免与
+`patches/kernelpatch/0001-vendor-symbol-compat.patch` 的 Kbuild 两条 hunk 冲突）：
+
+```c
+#ifndef KP_LKM_KPM_ONLY
+#define KP_LKM_KPM_ONLY 1        /* 默认 KPM-only；-DKP_LKM_KPM_ONLY=0 恢复上游 */
+#endif
+```
+
+- `kernelpatch_init()`：`kp_su_load_config()` 与上述四个阶段包在
+  `#if !KP_LKM_KPM_ONLY`，`#else` 只打
+  `logki("kpm-only: su hooks skipped (supercall/su/manager/rename not installed)\n")`。
+- `kernelpatch_exit()`：`kp_sucompat_hook_exit()`、`hook_rename_lsm_exit()`、
+  `kp_supercall_uninstall()` 同样编译掉。**必须一起跳过**——它们会往
+  `sys_call_table[]` 写回「原值」，而那个原值现在是 SukiSU 的。
+- 保留：`kp_symres_init`、`kp_syscall_table_init`（只取地址）、
+  `kp_patch_memory_init`、`kp_kstorage_init`、`kp_accctl_init`、
+  `kp_sucompat_init`（只建数据）、`kp_hook_runtime_init`、`kp_bypass_kcfi`、
+  `kp_kpm_init`、`sukisu_shim_init`。`kstorage`/`sucompat` 对象不能删：
+  `lkm/kpm/symbols.c` 注册的 KPM 兼容符号要用它们。
+
+**应用顺序**：必须**先** `sukisu_shim.patch`（它往 `kernelpatch_init()` 里插
+`sukisu_shim_init`），**再** `0002-kpm-only-init.patch`（它的上下文是打过 shim
+的文件）。顺序反了 `git apply` 会 reject。脚本里就是这个顺序，且两处都 `die`。
+
+**CI 断言**（`scripts/65_build_kp_lkm.sh`）：
+
+- 源码侧：`define KP_LKM_KPM_ONLY 1`、`kpm-only: su hooks skipped` 存在；
+  `grep -c 'kp_supercall_install();'` 必须等于 **1**；
+  `kp_sucompat_hook_init`/`hook_rename_lsm`/`kp_manager_init`/`kp_su_load_config`
+  仍在文件里（只是 `#if` 掉，不许删）。
+- 二进制侧：`llvm-strings kernelpatch.ko | grep 'kpm-only: su hooks skipped'`
+  ——未打补丁的上游构建不可能有这个串。
+- 元数据：`kernelpatch.txt` 里 `kpm only: yes (…)`；Step Summary 一行
+  `| KPM-only init | yes (no supercall/su/manager/rename hooks) |`。
+
+**为什么不再接管 su**：`insmod` 后模块对内核执行流**没有任何写入**——不换
+`sys_call_table[45]`、不换 `__NR_execve`、不钩 `security_inode_rename`，只往
+inline hook 表里加 KPM 自己的条目并导出 `kp_kpm_*`。SukiSU 的 su 通道原样保留，
+所以 `su -c id` 仍是 `uid=0 u:r:ksu:s0`。卸载路径也对称：shim 退出 + inline hook
+还原，不碰别人的表项，`rmmod` 依旧干净。

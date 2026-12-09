@@ -1,0 +1,86 @@
+diff --git a/lkm/core/init.c b/lkm/core/init.c
+index afa78e0..87e6677 100644
+--- a/lkm/core/init.c
++++ b/lkm/core/init.c
+@@ -23,6 +23,31 @@
+ #include "../kpm/sukisu_shim.h"
+ #include "../infra/secpass.h"
+ 
++/*
++ * KPM-only build (this repository's integration).
++ *
++ * Upstream's LKM entry also owns su: it replaces sys_call_table[45] (truncate)
++ * with the APatch supercall ABI, replaces sys_call_table[__NR_execve] so its
++ * sucompat layer intercepts the su binary and grants root, reads
++ * /data/adb/ap for the su path and allowlist, scans /data for the trusted
++ * APatch manager and hooks security_inode_rename to re-read its uid.
++ *
++ * On a device that already ships a root manager (SukiSU built into the Image)
++ * none of that composes: the two supercall ABIs share slot 45 and the execve
++ * hook steals the su path, so insmod silently *replaces* the working channel
++ * (observed on a Mi 15: `su -c id` becomes uid 2000 and ksud is unreachable
++ * until a reboot). What this fork needs from the LKM is only the KPM loader,
++ * the inline-hook engine and the symbol infrastructure that the SukiSU bridge
++ * talks to, so those stages are compiled out here and the built-in manager
++ * keeps its su.
++ *
++ * KP_LKM_KPM_ONLY=1 is the default with this patch; build with
++ * -DKP_LKM_KPM_ONLY=0 to get the upstream behaviour back.
++ */
++#ifndef KP_LKM_KPM_ONLY
++#define KP_LKM_KPM_ONLY 1
++#endif
++
+ /*
+  * Some A12-5.10 third-party kernels advertise CC_HAVE_STACKPROTECTOR_SYSREG but
+  * don't provide __stack_chk_guard for modules; the DDK toolchain then generates
+@@ -84,10 +109,13 @@ int __init kernelpatch_init(void)
+ 	if (rc)
+ 		return rc;
+ 
++#if !KP_LKM_KPM_ONLY
+ 	/* Auto-apply APatch config (su path + package allowlist) from
+ 	 * /data/adb/ap. Only used on jailbroken devices where those files exist
+-	 * at insmod time; the supercall path remains the manager's fallback. */
++	 * at insmod time; the supercall path remains the manager's fallback.
++	 * KPM-only: the su path belongs to the built-in manager. */
+ 	kp_su_load_config();
++#endif
+ 
+ 	rc = kp_hook_runtime_init();
+ 	if (rc)
+@@ -112,6 +140,7 @@ int __init kernelpatch_init(void)
+ 	if (rc)
+ 		logkw("sukisu KPM shim install failed: %d\n", rc);
+ 
++#if !KP_LKM_KPM_ONLY
+ 	rc = kp_supercall_install();
+ 	if (rc)
+ 		return rc;
+@@ -128,6 +157,12 @@ int __init kernelpatch_init(void)
+ 	/* Re-derive the manager uid when the package manager swaps in a fresh
+ 	 * packages.list (e.g. after the manager app is updated/reinstalled). */
+ 	hook_rename_lsm();
++#else
++	/* KPM-only: sys_call_table[45] and __NR_execve stay owned by the root
++	 * manager that is already in the Image; no APatch supercall, no su
++	 * takeover, no /data manager scan and no rename hook are installed. */
++	logki("kpm-only: su hooks skipped (supercall/su/manager/rename not installed)\n");
++#endif
+ 
+ 	logki("KernelPatch LKM ready\n");
+ 	return 0;
+@@ -136,9 +171,13 @@ int __init kernelpatch_init(void)
+ static void __exit kernelpatch_exit(void)
+ {
+ 	sukisu_shim_exit();
++#if !KP_LKM_KPM_ONLY
++	/* Teardown of stages that KPM-only never installed. Running them would
++	 * restore/overwrite sys_call_table slots the built-in manager owns. */
+ 	kp_sucompat_hook_exit();
+ 	hook_rename_lsm_exit();
+ 	kp_supercall_uninstall();
++#endif
+ 	/* Unhook the CFI bypass last so it shields the other teardown from
+ 	 * spurious CFI failures on LKM/KPM text. */
+ 	kp_bypass_kcfi_exit();
