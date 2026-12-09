@@ -85,7 +85,10 @@ log "building the arm64 KernelPatch payload (kpimg)"
 # and __stack_chk_fail would be undefined.  KP's own build.sh builds the
 # payload without the stack protector, so pass it through the environment
 # (the Makefile appends to CFLAGS, a command-line CFLAGS would clobber them).
-CFLAGS="-fno-stack-protector -fno-stack-clash-protection" \
+# Ubuntu's gcc is also configured with --enable-default-pie, which makes the
+# payload reference the GOT; the linker script has no GOT and ld refuses
+# ("Unexpected GOT/PLT entries detected"), so force non-PIE codegen too.
+CFLAGS="-fno-stack-protector -fno-stack-clash-protection -fno-pie" \
 	make -C "${KP_DIR}/kernel" TARGET_COMPILE="${KP_TARGET_COMPILE}" -j"$(nproc)" >/dev/null
 [ -s "${KP_DIR}/kernel/kpimg" ] || die "kpimg was not produced"
 log "kpimg: $(stat -c %s "${KP_DIR}/kernel/kpimg") bytes"
