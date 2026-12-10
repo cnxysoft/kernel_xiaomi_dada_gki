@@ -84,11 +84,12 @@ on:
         type: boolean
         default: false
       qemu_init_mode:
-        description: "use_qemu_boot only: 'idle' just proves the kernel reached userspace; 'pressure' makes /init touch anonymous memory until the kernel reclaims it, which exercises the memcomp compress-on-reclaim path (slow under TCG)"
+        description: "use_qemu_boot only: 'idle' just proves the kernel reached userspace; 'pressure' exercises reclaim; 'a4_a2' runs the A4/A2 parity discriminators"
         type: choice
         options:
           - idle
           - pressure
+          - a4_a2
         default: idle
       qemu_pressure_mib:
         description: "use_qemu_boot only: how many MiB of anonymous memory /init touches in pressure mode"
@@ -278,7 +279,7 @@ jobs:
           QEMU_CHECK_ZRAM: "true"
           QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
         run: |
-          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio util-linux
           bash ./scripts/70_qemu_boot.sh
 
       - name: Upload the QEMU boot log
