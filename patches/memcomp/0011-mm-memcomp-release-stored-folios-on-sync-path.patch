@@ -1,0 +1,43 @@
+Release memcomp-stored folios on the synchronous shrink_folio_list() path.
+
+When memcomp stores an anonymous folio synchronously (either because no
+CRYPTO_ALG_ASYNC compressor exists, as with software zstd where
+memcomp_async_pool.tfm stays NULL, or because nr_pages exceeds
+MEMCOMP_ASYNC_PAGES / all async batches are busy), shrink_folio_list()
+falls through to the __remove_mapping() branch at vendor mm/vmscan.c:2220.
+
+Because a memcomp-compressed anonymous folio is never added to swapcache,
+mapping = folio_mapping(folio) is always NULL there.  Without the
+memcomp_release_folio() hook, the "!mapping || !__remove_mapping(...)"
+test unconditionally jumps to keep_locked:, where 0003 invokes
+memcomp_finish_fail() (incrementing memcomp_anon_finish_fail_pages and
+detaching via mc16_invalidate_folio() without freezing refcount at 0),
+leaves nr_reclaimed unincremented, and bounces the folio onto ret_folios
+instead of freeing it directly through free_it:.
+
+Mirror the upstream v1-0003 mm/vmscan.c hunk (@@ -1472,8 +1734,16 @@):
+when !mapping || !__remove_mapping() triggers, give memcomp_release_folio()
+a chance to freeze and release a stored folio when mapping == NULL before
+falling back to keep_locked:.  For non-memcomp folios with mapping == NULL,
+mc16_release_folio() returns false on !folio_memcomp_reserved(folio),
+preserving original behavior.
+
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2541,8 +2541,16 @@
+ 			count_vm_events(PGLAZYFREED, nr_pages);
+ 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
+ 		} else if (!mapping || !__remove_mapping(mapping, folio, true,
++#ifdef CONFIG_MEMCOMP
++							 sc->target_mem_cgroup)) {
++			if (mapping || !memcomp_release_folio(folio))
++#else
+ 							 sc->target_mem_cgroup))
++#endif
+ 			goto keep_locked;
++#ifdef CONFIG_MEMCOMP
++		}
++#endif
+ 
+ 		folio_unlock(folio);
+ free_it:

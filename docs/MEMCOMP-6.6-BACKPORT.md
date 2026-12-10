@@ -1090,3 +1090,60 @@ QEMU 能跑到 userspace，`zram0` 由内核自己创建，不再依赖 `system_
   `/sys/kernel/mm/memcomp/stat`（stored/compressed/pool）、`/proc/meminfo` 的
   `SwapTotal`/`AnonPages`、`/sys/block/zram0/comp_algorithm`、`pgsteal_direct`、
   `dmesg | grep -iE 'zram|memcomp'`。
+
+## A6 可达性判别实验（2026-12-10，QEMU `QEMU_INIT_MODE=zap_cows`）
+
+parity 审计把 A6 列为「唯一 (a) 可达的数据正确性缺陷」：我们的 `0004` 在
+`zap_pte_range()` 的 `is_memcomp_entry()` 分支漏了上游的
+`if (!nr) nr = 1; if (!should_zap_cows(details)) continue;`。
+`0008-mm-memcomp-keep-the-zap-cow-guard.patch` 修掉了它。本实验用来回答
+「这个缺陷是否真的可达、是否真丢数据」，而不只是形状对齐。
+
+### 触发路径
+
+`even_cows=false` 的 `unmap_mapping_range()` 在 6.6 上有三条路：
+`mm/memory-failure.c:1734`（要 hwpoison 注入）、`invalidate_inode_pages2_range()`
+（`mm/truncate.c:698`，用户态经 O_DIRECT 写或 NFS/PNFS 失效）、以及
+`shmem_fallocate()` 的挖洞分支（`mm/shmem.c:3093-3096`，
+`unmap_mapping_range(mapping, unmap_start, ..., 0)`）。第三条不需要块设备，
+在 initramfs 里挂一个 tmpfs 就能走到。
+
+### 测试设计（分支 `feat/memcomp-zap-verify`，提交 `0a779e1`）
+
+1. `mount tmpfs` → 4 MiB 文件 → `mmap(MAP_PRIVATE)` → 1024 页写低熵可压缩
+   pattern（页头 `ver`/`guard` 唯一，64 B 模板重复；实测 51:1 压缩，不会
+   `-E2BIG` 弹回 zram0）。
+2. `madvise(MADV_PAGEOUT)` 把 1024 页压成 memcomp token，要求
+   `stored_pages >= 256` 才算覆盖成立（实测一次 `MADV_PAGEOUT` 就 1024/1024）。
+3. 对前 512 页 `fallocate(FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE)`，后 512 页
+   作对照。
+4. 逐页读回校验；`PUNCHED_MISMATCH>0` 判 `BUG_REPRODUCED`，全 0 判
+   `PASS_PRESERVED`，`UNPUNCHED_MISMATCH>0` 判 `INVALID`（测试自身坏了）。
+
+### 两条 CI（同一提交，唯一变量 = 0008）
+
+| run | 参数 | 结果 |
+| --- | --- | --- |
+| `48501075723` | 全修（含 0008） | `PUNCHED_MISMATCH=0 UNPUNCHED_MISMATCH=0 STORED=1024` → `VERDICT PASS_PRESERVED` |
+| `48501095297` | `use_memcomp_patch_skip=0008` | `PUNCHED_MISMATCH=512 UNPUNCHED_MISMATCH=0 STORED=1024` → `VERDICT BUG_REPRODUCED` |
+
+跳过 0008 时被 punch 的 512 页**全部丢失**（`first_off=3`：`ver` 最高字节 0x5a 变 0，
+读回的是文件 hole 的零页），未 punch 的 512 页 0 失配；两臂 dmesg
+`WARNING: CPU:|kernel BUG at |BUG: ` 计数均为 0。`AnonPages` 全修 4004 kB
+vs 对照 1940 kB（对照少了约 512 页匿名页）。
+
+### 结论
+
+- **A6 可达，且是真正的私有数据丢失**，`0008` 是 bug 修复而不是防御性加固；
+  它已随 main `91d0417` 合入。
+- 该实验同时修掉一个既有 harness 潜伏 bug：`QEMU_SCUDO_ARM` 原来无条件校验，
+  而 workflow 默认传 `both`，使任何非 `scudo_race` 的 QEMU dispatch
+  （含 `idle`/`pressure`）在启动前就失败；现在只在 `scudo_race` 模式校验。
+- 复现命令：
+
+  ```bash
+  gh workflow run Build_Kernel.yml --ref feat/memcomp-zap-verify \
+    -f use_memcomp=true -f use_lz4kd=true -f use_qemu_boot=true \
+    -f qemu_init_mode=zap_cows -f qemu_scudo_seconds=180
+  # 对照臂再加 -f use_memcomp_patch_skip=0008
+  ```
