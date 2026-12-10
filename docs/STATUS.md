@@ -78,6 +78,11 @@ memcomp 仍**默认关闭**，默认构建与之前完全一致；真机当前�
   **mismatches=0、零 WARN**；跳过 0010 的对照臂（`48489849697`）同样 0 mismatch（57,760 次迁移）
   ⇒ 0010 目前是**防御性加固**，未观测到数据差异。
 - **0008/0009**：CI `48478113743` ✅，补丁逐字节重建校验 + `35_apply_memcomp.sh` fixture 全过。
+- **A6 可达性（2026-12-10，QEMU `qemu_init_mode=zap_cows`）**：tmpfs 挖洞走
+  `shmem_fallocate()→unmap_mapping_range(even_cows=false)`，1024 页 COW 页全部压进
+  memcomp；全修版 `PUNCHED_MISMATCH=0`（`48501075723`），跳过 0008 版
+  `PUNCHED_MISMATCH=512`（`48501095297`）⇒ A6 是**真数据丢失**，0008 是 bug 修复
+  而非加固；harness 在 `feat/memcomp-zap-verify`。
 - **真机全修版**：刷入后 `boot_completed=1`；`dmesg` 无 memcomp 相关 WARNING/BUG、无拒冻；
   `pgmigrate_success` 正常增长。
 - **q0/FPSIMD 假说已证伪**：peer 在事故旧内核真机上跑 7,427 次同步 direct reclaim、
