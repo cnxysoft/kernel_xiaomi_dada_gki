@@ -721,7 +721,7 @@ static void read_stats_snap(struct scudo_stats_snap *st)
 	}
 	if (read_file_buf("/sys/kernel/mm/memcomp/user_events", buf, sizeof(buf)) > 0) {
 		parse_key_u64(buf, "evictions ", &st->evictions);
-		parse_key_u64(buf, "evictions_pages ", &st->evictions_pages);
+		parse_key_u64(buf, "evicted_pages ", &st->evictions_pages);
 		parse_key_u64(buf, "refaults ", &st->refaults);
 		parse_key_u64(buf, "refault_pages ", &st->refault_pages);
 	}
@@ -1134,7 +1134,7 @@ static void scudo_worker_fn(void *arg)
 	u64 wid = (u64)arg;
 	struct scudo_slot *slot = &g_slots[wid];
 	u8 *hot;
-	u64 iter = 0, ver = 1;
+	u64 iter = 0, hot_ver = 1, scudo_ver = 1;
 	u64 p;
 
 	hot = (u8 *)syscall6(SYS_mmap, 0, (long)SCUDO_HOT_SIZE,
@@ -1155,7 +1155,7 @@ static void scudo_worker_fn(void *arg)
 			fill_compressible_page(hot + (p << 12), sd);
 	}
 	write_scudo_sandwich(hot, (u64)hot, (u64)hot, SCUDO_HOT_SIZE,
-			     SCUDO_HOT_SIZE, ver);
+			     SCUDO_HOT_SIZE, hot_ver);
 	slot->hot_len = SCUDO_HOT_SIZE;
 	__atomic_store_n(&slot->hot_addr, (u64)hot, __ATOMIC_RELEASE);
 
@@ -1168,27 +1168,27 @@ static void scudo_worker_fn(void *arg)
 		/* Phase A: persistent hot-page pending-window / torn-write race. */
 		for (b = 0; b < 32 && !__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE); b++) {
 			u64 bad_off = 0, exp = 0, got = 0;
-			u64 check_p = 1 + ((ver + b) % (SCUDO_HOT_PAGES - 1));
+			u64 check_p = 1 + ((hot_ver + b) % (SCUDO_HOT_PAGES - 1));
 
-			if (!verify_scudo_sandwich(hot, "hot_pre", wid, ver,
+			if (!verify_scudo_sandwich(hot, "hot_pre", wid, hot_ver,
 						   (u64)hot, (u64)hot,
-						   SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, ver))
+						   SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, hot_ver))
 				goto out;
-			ver++;
+			hot_ver++;
 			write_scudo_sandwich(hot, (u64)hot, (u64)hot,
-					     SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, ver);
+					     SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, hot_ver);
 			if ((b & 3) == 3)
 				syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
-			if (!verify_scudo_sandwich(hot, "hot_post", wid, ver,
+			if (!verify_scudo_sandwich(hot, "hot_post", wid, hot_ver,
 						   (u64)hot, (u64)hot,
-						   SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, ver))
+						   SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, hot_ver))
 				goto out;
 			if (check_p & 1) {
 				if (!verify_incompressible_page(hot + (check_p << 12),
 								page_seed(wid, 0, check_p),
 								&bad_off, &exp, &got)) {
 					report_mismatch("HOT_INCOMP_CORRUPT", "hot",
-							wid, ver, (u64)hot + (check_p << 12),
+							wid, hot_ver, (u64)hot + (check_p << 12),
 							bad_off, exp, got);
 					goto out;
 				}
@@ -1197,7 +1197,7 @@ static void scudo_worker_fn(void *arg)
 							      page_seed(wid, 0, check_p),
 							      &bad_off, &exp, &got)) {
 					report_mismatch("HOT_COMP_CORRUPT", "hot",
-							wid, ver, (u64)hot + (check_p << 12),
+							wid, hot_ver, (u64)hot + (check_p << 12),
 							bad_off, exp, got);
 					goto out;
 				}
@@ -1215,9 +1215,9 @@ static void scudo_worker_fn(void *arg)
 		slot->transient_len = SCUDO_COMMIT_SIZE;
 		__atomic_store_n(&slot->transient_addr, (u64)commit, __ATOMIC_RELEASE);
 
-		ver++;
+		scudo_ver++;
 		write_scudo_sandwich(commit, (u64)base, (u64)commit,
-				     SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, ver);
+				     SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, scudo_ver);
 
 		/* Fill mixed-entropy payload: odd pages incompressible (-E2BIG ->
 		 * zram0 fallback), even pages compressible (-> SWP_MEMCOMP). */
@@ -1233,7 +1233,7 @@ static void scudo_worker_fn(void *arg)
 				if (!verify_scudo_sandwich(commit, "scudo_mid", wid, iter,
 							   (u64)base, (u64)commit,
 							   SCUDO_COMMIT_SIZE,
-							   SCUDO_RESERVE_SIZE, ver)) {
+							   SCUDO_RESERVE_SIZE, scudo_ver)) {
 					__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
 					syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 					goto out;
@@ -1252,7 +1252,7 @@ static void scudo_worker_fn(void *arg)
 			if (!verify_scudo_sandwich(commit, "scudo_sub", wid, iter,
 						   (u64)base, (u64)commit,
 						   SCUDO_COMMIT_SIZE,
-						   SCUDO_RESERVE_SIZE, ver)) {
+						   SCUDO_RESERVE_SIZE, scudo_ver)) {
 				__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
 				syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 				goto out;
@@ -1282,15 +1282,15 @@ static void scudo_worker_fn(void *arg)
 					}
 				}
 			}
-			ver++;
+			scudo_ver++;
 			write_scudo_sandwich(commit, (u64)base, (u64)commit,
-					     SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, ver);
+					     SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, scudo_ver);
 		}
 
 		/* Final check right before unmap (mirrors MapAllocator::deallocate). */
 		verify_scudo_sandwich(commit, "scudo_pre_unmap", wid, iter,
 				      (u64)base, (u64)commit,
-				      SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, ver);
+				      SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, scudo_ver);
 
 		__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
 		syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
