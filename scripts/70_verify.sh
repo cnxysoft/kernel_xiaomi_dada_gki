@@ -126,13 +126,14 @@ if [ -f "${MEMCMP_OBJ}" ]; then
 	elif command -v aarch64-linux-gnu-objdump >/dev/null 2>&1; then
 		OBJDUMP_BIN="$(command -v aarch64-linux-gnu-objdump)"
 	fi
-	if [ -n "${OBJDUMP_BIN}" ]; then
-		MEMCMP_SIMD_CNT="$("${OBJDUMP_BIN}" -d "${MEMCMP_OBJ}" \
-			| grep -cE '\bv[0-9]+\.16b|ldr[[:space:]]+q[0-9]|stp[[:space:]]+q[0-9]|ldp[[:space:]]+q[0-9]|str[[:space:]]+q[0-9]' || true)"
-		log "  arch/arm64/lib/memcmp.o SIMD instruction count: ${MEMCMP_SIMD_CNT}"
-		[ "${MEMCMP_SIMD_CNT}" -eq 0 ] \
-			|| die "arch/arm64/lib/memcmp.o still contains ${MEMCMP_SIMD_CNT} unguarded SIMD instruction(s)"
+	if [ -z "${OBJDUMP_BIN}" ]; then
+		die "cannot verify arch/arm64/lib/memcmp.o: no llvm-objdump or aarch64-linux-gnu-objdump found"
 	fi
+	MEMCMP_SIMD_CNT="$("${OBJDUMP_BIN}" -d "${MEMCMP_OBJ}" \
+		| grep -cE '\bv[0-9]+\.16b|ldr[[:space:]]+q[0-9]|stp[[:space:]]+q[0-9]|ldp[[:space:]]+q[0-9]|str[[:space:]]+q[0-9]' || true)"
+	log "  arch/arm64/lib/memcmp.o SIMD instruction count: ${MEMCMP_SIMD_CNT} (via ${OBJDUMP_BIN})"
+	[ "${MEMCMP_SIMD_CNT}" -eq 0 ] \
+		|| die "arch/arm64/lib/memcmp.o still contains ${MEMCMP_SIMD_CNT} unguarded SIMD instruction(s)"
 fi
 
 # The zstd compression level is a module parameter, so it only shows up as a
