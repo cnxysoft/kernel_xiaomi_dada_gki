@@ -234,6 +234,7 @@ _Static_assert(sizeof(u64) == 8 && sizeof(u32) == 4, "aarch64 LP64 expected");
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_NORESERVE 0x4000
+#define MADV_HUGEPAGE 14
 #define MADV_PAGEOUT 21
 #define CLOCK_MONOTONIC 1
 #define CLONE_THREAD_FLAGS 0x00010f00L /* VM|FS|FILES|SIGHAND|THREAD */
@@ -490,10 +491,13 @@ static void pressure_test(void)
  *     mc16_load_resident / batched TLB flush windows.
  *   - Runs inside a forked child so SIGBUS/SIGSEGV is caught cleanly by pid 1.
  */
+#define SCUDO_ALIGN_SPAN   0x460000UL
 #define SCUDO_RESERVE_SIZE 0x250000UL
 #define SCUDO_COMMIT_OFF   0x1000UL
 #define SCUDO_COMMIT_SIZE  0x24e000UL
 #define SCUDO_COMMIT_PAGES 590UL
+#define SCUDO_THP_OFF      0x4a000UL /* commit at ...b6000 -> +0x4a000 is 2 MiB aligned! */
+#define SCUDO_THP_SIZE     0x200000UL
 #define SCUDO_HOT_PAGES    16UL
 #define SCUDO_HOT_SIZE     (SCUDO_HOT_PAGES * 4096UL)
 #define SCUDO_HDR_PREV     0xb50UL
@@ -1089,6 +1093,42 @@ static int verify_scudo_sandwich(const u8 *pg0, const char *phase, u64 wid,
 	return 0;
 }
 
+/* Map a 0x24e000 RW VMA flanked by PROT_NONE guards, aligned so commit lands
+ * at ...b6000 (exact 0x70a09b6000 geometry from the 09:42 crash):
+ *   pages   0..73  (0x00000..0x49fff): order-0 (incl. Scudo header page 0) -> SWP_MEMCOMP
+ *   pages  74..585 (0x4a000..0x249fff): exact 2 MiB THP (>16 pages) -> zram0 swap
+ *   pages 586..589 (0x24a000..0x24dfff): order-0 -> SWP_MEMCOMP. */
+static int map_scudo_2m_straddling(u8 **raw_out, u8 **base_out, u8 **commit_out)
+{
+	u8 *raw, *base, *commit;
+	u64 aligned_2m;
+
+	raw = (u8 *)syscall6(SYS_mmap, 0, (long)SCUDO_ALIGN_SPAN,
+			     PROT_NONE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+			     -1, 0);
+	if ((long)raw < 0)
+		return -1;
+	aligned_2m = ((u64)raw + (SCUDO_COMMIT_OFF + SCUDO_THP_OFF) + 0x1fffffUL) &
+		     ~0x1fffffUL;
+	base = (u8 *)(aligned_2m - (SCUDO_COMMIT_OFF + SCUDO_THP_OFF));
+	commit = (u8 *)syscall6(SYS_mmap, (long)(base + SCUDO_COMMIT_OFF),
+				(long)SCUDO_COMMIT_SIZE,
+				PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+				-1, 0);
+	if ((long)commit < 0 || commit != base + SCUDO_COMMIT_OFF) {
+		syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
+		return -1;
+	}
+	syscall6(SYS_madvise, (long)(commit + SCUDO_THP_OFF),
+		 (long)SCUDO_THP_SIZE, MADV_HUGEPAGE, 0, 0, 0);
+	*raw_out = raw;
+	*base_out = base;
+	*commit_out = commit;
+	return 0;
+}
+
 static void scudo_worker_fn(void *arg)
 {
 	u64 wid = (u64)arg;
@@ -1121,7 +1161,7 @@ static void scudo_worker_fn(void *arg)
 
 	while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
 		u64 b;
-		u8 *base, *commit;
+		u8 *raw, *base, *commit;
 		u64 sub;
 
 		iter++;
@@ -1165,22 +1205,8 @@ static void scudo_worker_fn(void *arg)
 			__atomic_add_fetch(&slot->hot_iters, 1, __ATOMIC_RELAXED);
 		}
 
-		/* Phase B: exact 2.41 MiB Scudo Secondary mixed-entropy cycle. */
-		base = (u8 *)syscall6(SYS_mmap, 0, (long)SCUDO_RESERVE_SIZE,
-				      PROT_NONE,
-				      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-				      -1, 0);
-		if ((long)base < 0) {
-			syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
-			continue;
-		}
-		commit = (u8 *)syscall6(SYS_mmap, (long)(base + SCUDO_COMMIT_OFF),
-					(long)SCUDO_COMMIT_SIZE,
-					PROT_READ | PROT_WRITE,
-					MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-					-1, 0);
-		if ((long)commit < 0 || commit != base + SCUDO_COMMIT_OFF) {
-			syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+		/* Phase B: exact 2.41 MiB Scudo Secondary (...b6000 THP-straddling) cycle. */
+		if (map_scudo_2m_straddling(&raw, &base, &commit) != 0) {
 			syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
 			continue;
 		}
@@ -1209,15 +1235,15 @@ static void scudo_worker_fn(void *arg)
 							   SCUDO_COMMIT_SIZE,
 							   SCUDO_RESERVE_SIZE, ver)) {
 					__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
-					syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+					syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 					goto out;
 				}
 			}
 		}
 
 		/* Keep the 2.41 MiB VMA across 4 sub-rounds so attacker's
-		 * MADV_PAGEOUT completes pass 1 (-E2BIG rollback) AND pass 2
-		 * (zram0 swapout), creating adjacent SWP_MEMCOMP + zram0 PTEs. */
+		 * MADV_PAGEOUT puts order-0 pages into SWP_MEMCOMP and the
+		 * 2 MiB interior (plus lease-saturated pages) into zram0. */
 		for (sub = 0; sub < 4 && !__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE); sub++) {
 			u64 bad_off = 0, exp = 0, got = 0;
 			u64 k;
@@ -1228,7 +1254,7 @@ static void scudo_worker_fn(void *arg)
 						   SCUDO_COMMIT_SIZE,
 						   SCUDO_RESERVE_SIZE, ver)) {
 				__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
-				syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+				syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 				goto out;
 			}
 			for (k = 1 + sub; k < SCUDO_COMMIT_PAGES; k += 17) {
@@ -1241,7 +1267,7 @@ static void scudo_worker_fn(void *arg)
 								wid, iter, (u64)commit + (k << 12),
 								bad_off, exp, got);
 						__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
-						syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+						syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 						goto out;
 					}
 				} else {
@@ -1251,7 +1277,7 @@ static void scudo_worker_fn(void *arg)
 								wid, iter, (u64)commit + (k << 12),
 								bad_off, exp, got);
 						__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
-						syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+						syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 						goto out;
 					}
 				}
@@ -1267,7 +1293,7 @@ static void scudo_worker_fn(void *arg)
 				      SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, ver);
 
 		__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
-		syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+		syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 		__atomic_add_fetch(&slot->scudo_iters, 1, __ATOMIC_RELAXED);
 	}
 
@@ -1279,8 +1305,10 @@ out:
 
 static void reclaim_attacker_fn(void *arg)
 {
-	u64 nworkers = (u64)arg;
-	u64 pbytes = ((u64)SCUDO_PRESSURE_MIB & ~1UL) << 20;
+	u64 packed = (u64)arg;
+	u64 aid = packed >> 8;
+	u64 nworkers = packed & 0xffUL;
+	u64 pbytes = (aid == 0) ? (((u64)SCUDO_PRESSURE_MIB & ~1UL) << 20) : 0;
 	u8 *pbuf = NULL;
 	u64 pcursor = 0, round = 0;
 
@@ -1294,9 +1322,10 @@ static void reclaim_attacker_fn(void *arg)
 	}
 
 	while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
-		u64 w;
+		u64 wi;
 
-		for (w = 0; w < nworkers; w++) {
+		for (wi = 0; wi < nworkers; wi++) {
+			u64 w = (aid & 1) ? (nworkers - 1 - wi) : wi;
 			u64 h = __atomic_load_n(&g_slots[w].hot_addr, __ATOMIC_ACQUIRE);
 			u64 t = __atomic_load_n(&g_slots[w].transient_addr, __ATOMIC_ACQUIRE);
 
@@ -1378,26 +1407,13 @@ static void reclaim_attacker_fn(void *arg)
 static int probe_mixed_vma_coexistence(void)
 {
 	struct scudo_stats_snap b, a;
-	u8 *base, *commit;
+	u8 *raw, *base, *commit;
 	u64 p, d_mc_stored, d_mc_compr, d_zram_orig, d_pswpout, d_evict_pg;
 	u64 bad_off = 0, exp = 0, got = 0;
 	int ok = 1;
 
-	base = (u8 *)syscall6(SYS_mmap, 0, (long)SCUDO_RESERVE_SIZE,
-			      PROT_NONE,
-			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-			      -1, 0);
-	if ((long)base < 0)
+	if (map_scudo_2m_straddling(&raw, &base, &commit) != 0)
 		return 0;
-	commit = (u8 *)syscall6(SYS_mmap, (long)(base + SCUDO_COMMIT_OFF),
-				(long)SCUDO_COMMIT_SIZE,
-				PROT_READ | PROT_WRITE,
-				MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-				-1, 0);
-	if ((long)commit < 0 || commit != base + SCUDO_COMMIT_OFF) {
-		syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
-		return 0;
-	}
 
 	memset(commit, 0, 4096);
 	write_scudo_sandwich(commit, (u64)base, (u64)commit,
@@ -1425,7 +1441,9 @@ static int probe_mixed_vma_coexistence(void)
 	d_evict_pg = (a.evictions_pages >= b.evictions_pages) ?
 		     (a.evictions_pages - b.evictions_pages) : 0;
 
-	write_all("SCUDO_RACE: MIXED_VMA_PROBE mc_stored_delta=");
+	write_all("SCUDO_RACE: MIXED_VMA_PROBE commit=");
+	write_hex((u64)commit);
+	write_all(" mc_stored_delta=");
 	write_num(d_mc_stored);
 	write_all(" mc_compr_delta=");
 	write_num(d_mc_compr);
@@ -1464,7 +1482,7 @@ static int probe_mixed_vma_coexistence(void)
 		}
 	}
 
-	syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+	syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 	if (!ok)
 		return 0;
 #if SCUDO_COEXIST
@@ -1477,8 +1495,8 @@ static int probe_mixed_vma_coexistence(void)
 static void scudo_race_child(void)
 {
 	u64 nworkers = SCUDO_WORKERS;
-	u64 w, start, last_hb;
-	u8 *stacks[SCUDO_MAX_WORKERS + 1];
+	u64 w, aid, start, last_hb;
+	u8 *stacks[SCUDO_MAX_WORKERS + 2];
 	struct scudo_stats_snap st_before, st_cur;
 	int probe_ok;
 
@@ -1504,13 +1522,18 @@ static void scudo_race_child(void)
 			syscall6(SYS_exit_group, 2, 0, 0, 0, 0, 0);
 		}
 	}
-	stacks[nworkers] = (u8 *)syscall6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE,
-					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if ((long)stacks[nworkers] < 0 ||
-	    spawn_thread(reclaim_attacker_fn, (void *)nworkers,
-			 (void *)((u64)(stacks[nworkers] + 65536) & ~15UL)) < 0) {
-		write_all("SCUDO_RACE: spawn attacker failed\n");
-		syscall6(SYS_exit_group, 2, 0, 0, 0, 0, 0);
+	for (aid = 0; aid < 2; aid++) {
+		stacks[nworkers + aid] = (u8 *)syscall6(SYS_mmap, 0, 65536,
+							PROT_READ | PROT_WRITE,
+							MAP_PRIVATE | MAP_ANONYMOUS,
+							-1, 0);
+		if ((long)stacks[nworkers + aid] < 0 ||
+		    spawn_thread(reclaim_attacker_fn,
+				 (void *)((aid << 8) | nworkers),
+				 (void *)((u64)(stacks[nworkers + aid] + 65536) & ~15UL)) < 0) {
+			write_all("SCUDO_RACE: spawn attacker failed\n");
+			syscall6(SYS_exit_group, 2, 0, 0, 0, 0, 0);
+		}
 	}
 
 	start = now_secs();
