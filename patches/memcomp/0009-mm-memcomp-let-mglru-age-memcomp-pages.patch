@@ -1,0 +1,28 @@
+Let MGLRU age anon pages when memcomp is available.
+
+can_age_anon_pages() only reports the anon LRU worth aging when swap is
+present or anon pages can be demoted to a slower tier.  memcomp reclaims
+anon pages by compressing them into zsmalloc, without any swap, so with
+CONFIG_LRU_GEN and no swap MGLRU never ages the anon LRU: under pressure
+the pages are not reclaimed and the kernel OOMs instead of compressing
+them.
+
+Mirror the upstream v1-0003 mm/vmscan.c hunk
+(@@ -2582,6 +2876,11 @@ static bool can_age_anon_pages(...)), adding the check after
+"if (total_swap_pages > 0) return true;".  The block is under
+CONFIG_MEMCOMP, like the include and the other hooks 0003 adds to this
+file, so a CONFIG_MEMCOMP=n build is unchanged.
+
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -3778,6 +3778,10 @@
+ 	/* Aging the anon LRU is valuable if swap is present: */
+ 	if (total_swap_pages > 0)
+ 		return true;
++#ifdef CONFIG_MEMCOMP
++	if (memcomp_available())
++		return true;
++#endif
+ 
+ 	/* Also valuable if anon pages can be demoted: */
+ 	return can_demote(pgdat->node_id, sc);

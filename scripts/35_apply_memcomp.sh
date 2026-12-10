@@ -112,18 +112,33 @@ if [ -n "${MEMCOMP_PATCH_SKIP:-}" ]; then
 	PATCHES=("${KEPT[@]}")
 fi
 
-# 0007 patches the reclaim branch 0003 adds, so a diagnostic subset that
-# leaves 0003 out (MEMCOMP_PATCH_SKIP=0003) cannot carry 0007 either.
+# 0007 patches the reclaim branch 0003 adds and 0009 calls the memcomp helper
+# through the include 0003 adds, so a diagnostic subset that leaves 0003 out
+# (MEMCOMP_PATCH_SKIP=0003) cannot carry either of them.  0008 edits the zap
+# branch 0004 adds, and 0010 hooks migrate_folio_extra() through the
+# <linux/memcomp.h> include 0004 adds to mm/migrate.c.
 if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0003-'; then
 	KEPT=()
 	for p in "${PATCHES[@]}"; do
 		case "${p##*/}" in
-		0007-*) log "diagnostic: skipping ${p##*/} (it patches code 0003 adds)" ;;
+		0007-*|0009-*) log "diagnostic: skipping ${p##*/} (it patches code 0003 adds)" ;;
 		*) KEPT+=("${p}") ;;
 		esac
 	done
 	PATCHES=("${KEPT[@]}")
 fi
+if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0004-'; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		case "${p##*/}" in
+		0008-*) log "diagnostic: skipping ${p##*/} (it patches code 0004 adds)" ;;
+		0010-*) log "diagnostic: skipping ${p##*/} (it needs the include 0004 adds)" ;;
+		*) KEPT+=("${p}") ;;
+		esac
+	done
+	PATCHES=("${KEPT[@]}")
+fi
+[ "${#PATCHES[@]}" -gt 0 ] || die "no patch left after dropping the patches that depend on a skipped one"
 
 # mm/memcomp/ is a new directory: git apply creates the missing directories,
 # plain patch(1) does not.  The fetched tree is a git clone, so prefer git
@@ -140,8 +155,10 @@ fi
 
 # Check and apply one patch at a time.  A later patch may edit code that an
 # earlier patch of the series added (0007 extends the memcomp branch in
-# shrink_folio_list() that 0003 introduces), so checking the whole series
-# against the pristine tree before applying any of it would reject 0007.
+# shrink_folio_list() that 0003 introduces, 0008 the zap branch 0004
+# introduces, 0009 calls into the include 0003 adds), so checking the whole
+# series against the pristine tree before applying any of it would reject
+# those patches.
 for p in "${PATCHES[@]}"; do
 	log "checking ${p##*/}"
 	"${APPLY_CHECK[@]}" <"${p}" \
@@ -186,6 +203,31 @@ if [ "${LIMIT_N}" -ge 3 ] && ! skipped 0003; then
 fi
 if [ "${LIMIT_N}" -ge 4 ] && ! skipped 0004; then
 	grep -qF 'is_memcomp_entry' "${KDIR}/mm/memory.c" || die "memcomp handling missing from mm/memory.c"
+fi
+if [ "${LIMIT_N}" -ge 8 ] && ! skipped 0008 && ! skipped 0004; then
+	# The guard has to sit inside the memcomp branch; grep from the batch call
+	# down so the guard of the swap branch next to it cannot satisfy this.
+	grep -A3 -F 'nr = memcomp_pte_batch(pte, max_nr);' "${KDIR}/mm/memory.c" \
+		| grep -qF 'should_zap_cows' || die "the zap COW guard (0008) missing from mm/memory.c"
+fi
+if [ "${LIMIT_N}" -ge 9 ] && ! skipped 0009 && ! skipped 0003; then
+	sed -n '/^static bool can_age_anon_pages/,/^}/p' "${KDIR}/mm/vmscan.c" \
+		| grep -qF 'memcomp_available' || die "the MGLRU anon aging hook (0009) missing from mm/vmscan.c"
+fi
+
+if [ "${LIMIT_N}" -ge 10 ] && ! skipped 0010 && ! skipped 0004; then
+	# Look inside migrate_folio_extra() only, and require the hook before the
+	# mapping call: a mention anywhere else in the file cannot satisfy this.
+	migrate_extra="$(sed -n '/^int migrate_folio_extra(/,/^}/p' "${KDIR}/mm/migrate.c")"
+	printf '%s\n' "${migrate_extra}" | grep -qF 'memcomp_migrate_folio(dst, src);' \
+		|| die "the migration hook (0010) missing from migrate_folio_extra()"
+	printf '%s\n' "${migrate_extra}" | grep -qF 'memcomp_migrate_folio_rollback(dst, src);' \
+		|| die "the migration rollback (0010) missing from migrate_folio_extra()"
+	printf '%s\n' "${migrate_extra}" \
+		| awk '/memcomp_migrate_folio\(dst, src\);/ { hook = NR }
+		       /rc = folio_migrate_mapping\(mapping, dst, src, extra_count\);/ { map = NR }
+		       END { exit !(hook && map && hook < map) }' \
+		|| die "the migration hook (0010) is not wired before folio_migrate_mapping()"
 fi
 
 log "memcomp integrated"
