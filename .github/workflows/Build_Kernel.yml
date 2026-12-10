@@ -291,7 +291,7 @@ jobs:
           # asks zram-control for a device and reports whether /dev/zram0
           # appears, which is the state Android needs before it starts adbd.
           QEMU_CHECK_ZRAM: "true"
-          QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
+          QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ !inputs.use_memcomp && 'nomemcomp' || inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
           if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then

@@ -660,6 +660,7 @@ struct scudo_stats_snap {
 	u64 refault_pages;
 	u64 raw_reject;
 	u64 incomp_marked;
+	u64 incomp_skip;
 	u64 zram_orig;
 	u64 zram_max;
 	u64 pswpout;
@@ -728,6 +729,7 @@ static void read_stats_snap(struct scudo_stats_snap *st)
 	if (read_file_buf("/sys/kernel/mm/memcomp/events", buf, sizeof(buf)) > 0) {
 		parse_key_u64(buf, "raw_reject ", &st->raw_reject);
 		parse_key_u64(buf, "incompressible_marked_pages ", &st->incomp_marked);
+		parse_key_u64(buf, "incompressible_folio_skip_pages ", &st->incomp_skip);
 	}
 	if (read_file_buf("/sys/block/zram0/mm_stat", buf, sizeof(buf)) > 0) {
 		const char *p = buf;
@@ -1070,26 +1072,38 @@ static int verify_scudo_sandwich(const u8 *pg0, const char *phase, u64 wid,
 	    (g_mmbase == 0 || g_mmcap == 0)) {
 		report_mismatch("SANDWICH_ZERO_MEMMAP", phase, wid, iter,
 				commit, SCUDO_HDR_MMBASE, base, g_mmbase);
-		return 0;
-	}
-	if (g_cbase == 0 && g_csize == 0 && g_mmbase == 0 && g_mmcap == 0 &&
-	    g_chunk == 0) {
+	} else if (g_cbase == 0 && g_csize == 0 && g_mmbase == 0 &&
+		   g_mmcap == 0 && g_chunk == 0) {
 		report_mismatch("WHOLE_PAGE_ZERO", phase, wid, iter,
 				commit, SCUDO_HDR_CBASE, commit, 0);
-		return 0;
-	}
-	if (g_mmbase != base)
+	} else if (g_mmbase != base) {
 		report_mismatch("HEADER_MEMMAP_BASE", phase, wid, iter,
 				commit, SCUDO_HDR_MMBASE, base, g_mmbase);
-	else if (g_mmcap != cap)
+	} else if (g_mmcap != cap) {
 		report_mismatch("HEADER_MEMMAP_CAP", phase, wid, iter,
 				commit, SCUDO_HDR_MMCAP, cap, g_mmcap);
-	else if (g_chunk != exp_chunk)
+	} else if (g_chunk != exp_chunk) {
 		report_mismatch("HEADER_STALE_OR_CORRUPT", phase, wid, iter,
 				commit, SCUDO_HDR_CHUNK, exp_chunk, g_chunk);
-	else
+	} else {
 		report_mismatch("HEADER_FIELD_CORRUPT", phase, wid, iter,
 				commit, SCUDO_HDR_CSIZE, csize, g_csize);
+	}
+	if (__atomic_load_n(&g_mismatches, __ATOMIC_RELAXED) <= 4) {
+		log_lock();
+		write_all("SCUDO_RACE: MISMATCH_HDR phase=");
+		write_all(phase);
+		write_all(" prev="); write_hex(g_prev); write_all("/"); write_hex(exp_prev);
+		write_all(" next="); write_hex(g_next); write_all("/"); write_hex(exp_next);
+		write_all(" cbase="); write_hex(g_cbase); write_all("/"); write_hex(commit);
+		write_all(" csize="); write_hex(g_csize); write_all("/"); write_hex(csize);
+		write_all(" mmbase="); write_hex(g_mmbase); write_all("/"); write_hex(base);
+		write_all(" mmcap="); write_hex(g_mmcap); write_all("/"); write_hex(cap);
+		write_all(" chunk="); write_hex(g_chunk); write_all("/"); write_hex(exp_chunk);
+		write_all(" crc="); write_hex(g_crc); write_all("/"); write_hex(exp_crc);
+		write_all("\n");
+		log_unlock();
+	}
 	return 0;
 }
 
@@ -1404,7 +1418,7 @@ static void reclaim_attacker_fn(void *arg)
  * passes, and checks that BOTH memcomp/stat (stored + compressed bytes) AND
  * zram0/mm_stat (orig_data_size, in coexist arm) grow simultaneously from this
  * single VMA, then verifies all 590 pages across refault. */
-static int probe_mixed_vma_coexistence(void)
+static int probe_mixed_vma_coexistence(int has_memcomp)
 {
 	struct scudo_stats_snap b, a;
 	u8 *raw, *base, *commit;
@@ -1485,6 +1499,13 @@ static int probe_mixed_vma_coexistence(void)
 	syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
 	if (!ok)
 		return 0;
+	if (!has_memcomp) {
+#if SCUDO_COEXIST
+		return (d_zram_orig > 0) ? 1 : 0;
+#else
+		return 1;
+#endif
+	}
 #if SCUDO_COEXIST
 	return (d_mc_stored > 0 && d_mc_compr > 0 && d_zram_orig > 0) ? 1 : 0;
 #else
@@ -1498,9 +1519,12 @@ static void scudo_race_child(void)
 	u64 w, aid, start, last_hb;
 	u8 *stacks[SCUDO_MAX_WORKERS + 2];
 	struct scudo_stats_snap st_before, st_cur;
-	int probe_ok;
+	char comp_buf[64];
+	int has_memcomp, probe_ok;
 
-	probe_ok = probe_mixed_vma_coexistence();
+	has_memcomp = (read_file_buf("/sys/kernel/mm/memcomp/compressor",
+				     comp_buf, sizeof(comp_buf)) > 0);
+	probe_ok = probe_mixed_vma_coexistence(has_memcomp);
 	if (__atomic_load_n(&g_mismatches, __ATOMIC_ACQUIRE) > 0) {
 		write_all("SCUDO_RACE: VERDICT FAIL_MISMATCH\n");
 		syscall6(SYS_exit_group, 10, 0, 0, 0, 0, 0);
@@ -1590,7 +1614,7 @@ static void scudo_race_child(void)
 	{
 		u64 siters = 0, hiters = 0;
 		u64 d_evict, d_evict_pg, d_refault, d_refault_pg;
-		u64 d_reject, d_pswpout, d_pswpin, mis;
+		u64 d_reject, d_incomp_skip, d_pswpout, d_pswpin, mis;
 
 		for (w = 0; w < nworkers; w++) {
 			siters += __atomic_load_n(&g_slots[w].scudo_iters, __ATOMIC_RELAXED);
@@ -1607,6 +1631,8 @@ static void scudo_race_child(void)
 			       (st_cur.refault_pages - st_before.refault_pages) : st_cur.refault_pages;
 		d_reject = (st_cur.raw_reject >= st_before.raw_reject) ?
 			   (st_cur.raw_reject - st_before.raw_reject) : st_cur.raw_reject;
+		d_incomp_skip = (st_cur.incomp_skip >= st_before.incomp_skip) ?
+				(st_cur.incomp_skip - st_before.incomp_skip) : st_cur.incomp_skip;
 		d_pswpout = (st_cur.pswpout >= st_before.pswpout) ?
 			    (st_cur.pswpout - st_before.pswpout) : st_cur.pswpout;
 		d_pswpin = (st_cur.pswpin >= st_before.pswpin) ?
@@ -1632,6 +1658,8 @@ static void scudo_race_child(void)
 		write_num(d_refault_pg);
 		write_all(" delta_raw_reject=");
 		write_num(d_reject);
+		write_all(" delta_incomp_skip=");
+		write_num(d_incomp_skip);
 		write_all(" delta_pswpout=");
 		write_num(d_pswpout);
 		write_all(" delta_pswpin=");
@@ -1640,6 +1668,8 @@ static void scudo_race_child(void)
 		write_num(st_cur.zram_orig);
 		write_all(" zram_max=");
 		write_num(st_cur.zram_max);
+		write_all(" has_memcomp=");
+		write_num((u64)has_memcomp);
 		write_all(" mixed_vma_probe=");
 		write_num((u64)probe_ok);
 		write_all(" mismatches=");
@@ -1654,6 +1684,16 @@ static void scudo_race_child(void)
 		if (mis > 0) {
 			write_all("SCUDO_RACE: VERDICT FAIL_MISMATCH\n");
 			syscall6(SYS_exit_group, 10, 0, 0, 0, 0, 0);
+		}
+		if (!has_memcomp) {
+#if SCUDO_COEXIST
+			if (!probe_ok || (d_pswpout == 0 && st_cur.zram_max == 0)) {
+				write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (no-memcomp control needs zram0 swap activity)\n");
+				syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
+			}
+#endif
+			write_all("SCUDO_RACE: VERDICT PASS_NO_MEMCOMP_CONTROL\n");
+			syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
 		}
 #if SCUDO_COEXIST
 		if (!probe_ok || d_evict == 0 || d_refault == 0 ||
