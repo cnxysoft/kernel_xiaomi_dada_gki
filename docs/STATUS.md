@@ -1,6 +1,6 @@
 # 仓库现状
 
-最后更新：2026-12-11 02:45（+0800）。这份文件是**当前状态**，不是历史记录；
+最后更新：2026-12-11 03:00（+0800）。这份文件是**当前状态**，不是历史记录；
 需要历史请看 git log 与各专题文档（`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、
 `docs/EXTENSIONS.md`、`docs/KPM-LKM.md`、`docs/KPM-HOST-MODULE.md`、
 `docs/mem-control-module.md`、`docs/MEMCOMP-6.6-BACKPORT.md`、
@@ -42,8 +42,8 @@
 
 | 项 | 当前值 |
 | --- | --- |
-| 内核 | **修复前默认内核**：`#1 SMP PREEMPT Thu Dec 10 10:53:24 UTC 2026`（`6.6.144-android15-8-4k`，无 memcomp、**无 0012**，待刷 main 修复版） |
-| 镜像 | boot_a 当前为 `artifacts/recon/ab/control-nomemcomp-boot.img`（sha256 `35483285…`） |
+| 内核 | **main 默认修复版**：`#1 SMP PREEMPT Thu Dec 10 18:34:16 UTC 2026`（`6.6.144-android15-8-4k`，无 memcomp，含 0012 memcmp 修复） |
+| 镜像 | boot_a = `artifacts/main-memcmpfix-default-boot.img`（sha256 `f12d5809…`，CI `48617378106`）；旧内核备份 `artifacts/boot_a-backup-before-memcmpfix.img`（`35483285…`） |
 | 启动 | `boot_completed=1`、slot `_a`、green |
 | root | `su -c id` = `uid=0 u:r=ksu:s0`（SukiSU 3.0.0，uapi 6） |
 | zram | 内建 zram0 16 GiB swap（priority −2），默认压缩器 `lz4kd` |
@@ -104,10 +104,9 @@
 
 ## 6. 未闭环
 
-1. **默认内核尚未刷入修复版**：composer 崩溃根因（vendor memcmp NEON，见 §5）已修并合 main，
-   但设备 boot_a 仍是修复前默认内核；且该缺陷在默认内核同样存在（`0x10cc640` 起的 `__pi_memcmp`），
-   历史上 QQ `Scudo invalid chunk state`、keymint `Broken pipe`、system_server 连崩很可能同源。
-   待用户同意后刷 main 修复版（CI `48617378106` 默认 / `48617389823` memcomp 变体）。
+1. **composer 崩溃已修并上机**：vendor memcmp NEON 缺陷（§5）已修、合 main、默认修复版已刷 boot_a；
+   真机 memcomp 修复版 60 万次 `qreg2` 0 命中。剩余：默认修复版本身尚未复跑 `qreg2`（同类修复、置信度高但未实测），
+   历史上 QQ `Scudo invalid chunk state`、keymint `Broken pipe`、system_server 连崩很可能同源，可观察是否消失。
 2. **parity 剩余项未修**：A4（`mapping==NULL` release 钩子）、A2（脏 swapcache 重压缩）、
    A10（shmem 反向回退）、A7（UFFDIO_MOVE 专属性）、A9（reclaim ctx 预检）、A11（hmm 路径）。
 3. **memcomp 回写**：`feat/memcomp-wb` 按上游 v1-0007 packed swap 路线；S0/S1/S2 QEMU 取证完成，
