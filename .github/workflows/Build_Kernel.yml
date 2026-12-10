@@ -84,12 +84,13 @@ on:
         type: boolean
         default: false
       qemu_init_mode:
-        description: "use_qemu_boot only: 'idle' proves the kernel reached userspace; 'pressure' exercises compress-on-reclaim; 'scudo_race' runs the SMP Scudo Secondary mixed-entropy data-integrity verifier"
+        description: "use_qemu_boot only: 'idle' proves the kernel reached userspace; 'pressure' exercises compress-on-reclaim; 'scudo_race' runs the SMP Scudo Secondary mixed-entropy data-integrity verifier; 'zap_cows' checks the memcomp zap_pte_range() COW guard via a tmpfs punch-hole"
         type: choice
         options:
           - idle
           - pressure
           - scudo_race
+          - zap_cows
         default: idle
       qemu_pressure_mib:
         description: "use_qemu_boot only: how many MiB of anonymous memory /init touches in pressure mode"

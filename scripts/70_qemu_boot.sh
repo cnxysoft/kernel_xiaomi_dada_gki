@@ -46,6 +46,13 @@
 #                 compressible page 0 + incompressible payload pages forcing
 #                 -E2BIG -> zram0 fallback) under concurrent MADV_PAGEOUT +
 #                 memory-pressure reclaim storms.
+#                 "zap_cows" is the memcomp zap-COW-guard verifier: it builds a
+#                 4 MiB MAP_PRIVATE COW mapping over a tmpfs file, pushes all
+#                 1024 pages into memcomp with MADV_PAGEOUT, punches the first
+#                 2 MiB with fallocate(FALLOC_FL_PUNCH_HOLE) - which reaches
+#                 unmap_mapping_range(..., even_cows=0) - and reads the range
+#                 back.  Data loss in the punched half means the memcomp branch
+#                 of zap_pte_range() lost its should_zap_cows() guard.
 #   QEMU_PRESSURE_MIB  size of anonymous mapping in pressure mode (default: 6144)
 #   QEMU_SCUDO_ARM  "coexist" (default: formats & swapons /dev/zram0 so
 #                 SWP_MEMCOMP and zram0 swap coexist) or "memcomp_only" (no
@@ -102,8 +109,8 @@ true | false) ;;
 *) die "QEMU_CHECK_ZRAM must be 'true' or 'false', not '${QEMU_CHECK_ZRAM}'" ;;
 esac
 case "${QEMU_INIT_MODE}" in
-idle | pressure | scudo_race) ;;
-*) die "QEMU_INIT_MODE must be 'idle', 'pressure', or 'scudo_race', not '${QEMU_INIT_MODE}'" ;;
+idle | pressure | scudo_race | zap_cows) ;;
+*) die "QEMU_INIT_MODE must be 'idle', 'pressure', 'scudo_race', or 'zap_cows', not '${QEMU_INIT_MODE}'" ;;
 esac
 case "${QEMU_PRESSURE_MIB}" in
 '' | *[!0-9]*) die "QEMU_PRESSURE_MIB must be a number of MiB" ;;
@@ -1848,6 +1855,555 @@ static void scudo_race_test(void)
 }
 #endif
 
+#ifdef ZAP_COWS_TEST
+/*
+ * zap_cows: is the zap COW guard that the memcomp PTE batch path lost actually
+ * reachable?  The ported zap_pte_range() branch
+ *	} else if (is_memcomp_entry(entry)) {
+ *		nr = memcomp_pte_batch(pte, max_nr);
+ *		rss[MM_SWAPENTS] -= nr;
+ *		memcomp_invalidate_nr(swp_offset(entry), nr);
+ * has no "if (!should_zap_cows(details)) continue" in front of the accounting,
+ * unlike the ordinary swap branch right below it.  A caller that asks for
+ * even_cows=false ("zap the file pages but leave private COW pages alone")
+ * therefore invalidates a memcomp-compressed private COW page and clears its
+ * pte, so the next fault reloads the page from the file and the private data
+ * is gone.
+ *
+ * The only userspace way to reach that with no block device is a tmpfs
+ * hole-punch: shmem_fallocate() calls unmap_mapping_range(mapping, start, len,
+ * 0) (mm/shmem.c, "No need to unmap again: hole-punching leaves COWed pages"),
+ * and unmap_mapping_pages() turns the 0 into details.even_cows = false.  A
+ * MAP_PRIVATE mapping of the tmpfs file whose pages have been written is a
+ * plain anonymous COW mapping; MADV_PAGEOUT pushes those pages through
+ * shrink_folio_list() into memcomp and leaves memcomp swap entries in the pte.
+ * Punching the first half of the file then walks exactly that branch for the
+ * first 512 pages.
+ *
+ * The payload has to be *compressible*: a page of random bytes is refused by
+ * memcomp (raw_reject / -E2BIG) and falls back to zram0, which would make the
+ * coverage gate below fail instead of exercising the zap path.  Each page is
+ * therefore one 64-byte template repeated 64 times; the template carries a
+ * per-page version and guard plus a page-derived stream, so every page is
+ * unique while zstd only ever sees a 64-byte period.
+ *
+ * Outcomes:
+ *   PUNCHED_MISMATCH > 0                     -> BUG_REPRODUCED (A6 reachable)
+ *   PUNCHED_MISMATCH == 0 && UNPUNCHED == 0  -> PASS_PRESERVED
+ *   UNPUNCHED_MISMATCH > 0                   -> INVALID (the test is broken)
+ *   stored_pages < ZAP_MIN_STORED            -> SKIP_NO_COVERAGE
+ */
+#define ZAP_TOTAL_PAGES  1024UL
+#define ZAP_HALF_PAGES   512UL
+#define ZAP_PAGE_SHIFT   12
+#define ZAP_PAGE_SIZE    (1UL << ZAP_PAGE_SHIFT)
+#define ZAP_TOTAL_SIZE   (ZAP_TOTAL_PAGES * ZAP_PAGE_SIZE) /* 4 MiB */
+#define ZAP_HALF_SIZE    (ZAP_HALF_PAGES * ZAP_PAGE_SIZE)  /* punched part */
+#define ZAP_TEMPLATE     64UL
+#define ZAP_MIN_STORED   256UL /* of our own pages must be inside memcomp */
+#define ZAP_MAX_ROUNDS   6UL   /* cover attempts, ZAP_POLL_SECS each */
+#define ZAP_POLL_SECS    5UL
+#define ZAP_REPORT_MAX   8UL   /* detailed mismatch lines */
+
+#define SYS_ftruncate 46
+#define SYS_fallocate 47
+#define O_CREAT 0100
+#define FALLOC_FL_KEEP_SIZE 0x01
+#define FALLOC_FL_PUNCH_HOLE 0x02
+
+static void zap_die(const char *what) __attribute__((noreturn));
+
+static u64 zap_mix64(u64 x)
+{
+	x ^= x >> 30;
+	x *= 0xbf58476d1ce4e5b9UL;
+	x ^= x >> 27;
+	x *= 0x94d049bb133111ebUL;
+	x ^= x >> 31;
+	return x;
+}
+
+static void zap_put_u32(u8 *p, u32 v)
+{
+	p[0] = (u8)v;
+	p[1] = (u8)(v >> 8);
+	p[2] = (u8)(v >> 16);
+	p[3] = (u8)(v >> 24);
+}
+
+static void zap_put_u64(u8 *p, u64 v)
+{
+	int i;
+
+	for (i = 0; i < 8; i++)
+		p[i] = (u8)(v >> (i * 8));
+}
+
+/* The 64-byte template of page @idx: version, guard, then a page-derived
+ * 56-byte stream.  Unique per page, but a repeating 64-byte period, so the
+ * compressor can actually store it. */
+static void zap_template(u64 idx, u8 *t)
+{
+	u64 w = zap_mix64(idx + 0x1234UL);
+	int i;
+
+	zap_put_u32(t, 0x5a000000u | (u32)idx);
+	zap_put_u32(t + 4, (u32)(idx * 2654435761u) ^ 0xdeadbeefu);
+	for (i = 8; i < 64; i += 8) {
+		w = zap_mix64(w);
+		zap_put_u64(t + i, w);
+	}
+}
+
+static void zap_fill_page(u8 *pg, u64 idx)
+{
+	u8 t[ZAP_TEMPLATE];
+	unsigned long off;
+
+	zap_template(idx, t);
+	for (off = 0; off < ZAP_PAGE_SIZE; off += ZAP_TEMPLATE)
+		memcpy(pg + off, t, ZAP_TEMPLATE);
+}
+
+/* 1 = intact, 0 = changed, and *bad_off gets the first differing byte.  The
+ * reads are volatile so that the compiler cannot fold the earlier fill into
+ * the check and so that every page is really faulted back in. */
+static int zap_verify_page(const volatile u8 *pg, u64 idx, unsigned long *bad_off)
+{
+	u8 t[ZAP_TEMPLATE];
+	unsigned long off;
+
+	zap_template(idx, t);
+	for (off = 0; off < ZAP_PAGE_SIZE; off++) {
+		if (pg[off] != t[off & (ZAP_TEMPLATE - 1)]) {
+			*bad_off = off;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static u64 zap_now_secs(void)
+{
+	long ts[2];
+
+	ts[0] = 0;
+	ts[1] = 0;
+	if (syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)ts, 0, 0, 0, 0) != 0)
+		return 0;
+	return (u64)ts[0];
+}
+
+static long zap_read_file(const char *path, char *buf, unsigned long cap)
+{
+	long fd, n;
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+	if (fd < 0)
+		return -1;
+	n = syscall6(SYS_read, fd, (long)buf, (long)(cap - 1), 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (n < 0)
+		return -1;
+	buf[n] = 0;
+	return n;
+}
+
+static void zap_write_file_str(const char *path, const char *s)
+{
+	long fd, n, off = 0, len = 0;
+
+	while (s[len])
+		len++;
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_WRONLY, 0, 0, 0);
+	if (fd < 0)
+		return;
+	while (off < len) {
+		n = syscall6(SYS_write, fd, (long)(s + off), len - off, 0, 0, 0);
+		if (n <= 0)
+			break;
+		off += n;
+	}
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
+/* /sys is mounted by the zram check when QEMU_CHECK_ZRAM=true and has to be
+ * brought up here otherwise; a second sysfs mount just fails with EBUSY, which
+ * is fine.  THP must be off: a large anon folio has mapcount != nr_pages and
+ * is skipped by madvise_cold_or_pageout_pte_range(), which would silently turn
+ * the coverage gate below into SKIP_NO_COVERAGE. */
+static void zap_setup_sysfs(void)
+{
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0, 0);
+	syscall6(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0);
+	zap_write_file_str("/sys/kernel/mm/transparent_hugepage/enabled", "never\n");
+	zap_write_file_str("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "never\n");
+}
+
+static void zap_die(const char *what)
+{
+	write_all("ZAP_COWS: VERDICT INVALID (");
+	write_all(what);
+	write_all(")\n");
+	syscall6(SYS_exit_group, 12, 0, 0, 0, 0, 0);
+	for (;;)
+		sleep_secs(3600);
+}
+
+static int zap_stat_read(u64 *stored, u64 *compr, u64 *pool)
+{
+	char buf[256];
+	long n;
+	unsigned long i = 0;
+	u64 v[3];
+	int f = 0;
+
+	v[0] = 0;
+	v[1] = 0;
+	v[2] = 0;
+	n = zap_read_file("/sys/kernel/mm/memcomp/stat", buf, sizeof(buf));
+	if (n < 0)
+		return -1;
+	while ((unsigned long)n > i && f < 3) {
+		if (buf[i] >= '0' && buf[i] <= '9') {
+			u64 x = 0;
+
+			while (buf[i] >= '0' && buf[i] <= '9') {
+				x = x * 10 + (u64)(buf[i] - '0');
+				i++;
+			}
+			v[f++] = x;
+		} else {
+			i++;
+		}
+	}
+	if (f < 3)
+		return -1;
+	*stored = v[0];
+	*compr = v[1];
+	*pool = v[2];
+	return 0;
+}
+
+/* stat_show() prints "%llu %llu %llu": stored bytes, compressed bytes, pool
+ * bytes.  memcomp_stored_bytes_inc() adds PAGE_SIZE per stored page, so the
+ * first field >> 12 is the number of pages memcomp holds. */
+static void zap_dump_stat(const char *tag)
+{
+	u64 stored = 0, compr = 0, pool = 0;
+
+	write_all("ZAP_COWS: STAT ");
+	write_all(tag);
+	if (zap_stat_read(&stored, &compr, &pool) != 0) {
+		write_all(" unreadable\n");
+		return;
+	}
+	write_all(" stored_bytes=");
+	write_num((unsigned long)stored);
+	write_all(" stored_pages=");
+	write_num((unsigned long)(stored >> ZAP_PAGE_SHIFT));
+	write_all(" compressed_bytes=");
+	write_num((unsigned long)compr);
+	write_all(" pool_bytes=");
+	write_num((unsigned long)pool);
+	write_all("\n");
+}
+
+static int zap_lookup_u64(const char *buf, const char *key, u64 *out)
+{
+	unsigned long i, k;
+
+	for (i = 0; buf[i]; i++) {
+		for (k = 0; key[k]; k++) {
+			if (buf[i + k] != key[k])
+				break;
+		}
+		if (key[k] == 0) {
+			unsigned long d = i + k;
+			u64 v = 0;
+
+			while (buf[d] == ':' || buf[d] == '\t' || buf[d] == ' ')
+				d++;
+			if (buf[d] < '0' || buf[d] > '9')
+				continue;
+			while (buf[d] >= '0' && buf[d] <= '9') {
+				v = v * 10 + (u64)(buf[d] - '0');
+				d++;
+			}
+			*out = v;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+static void zap_dump_anon(const char *tag)
+{
+	char buf[2048];
+	u64 kb = 0;
+
+	if (zap_read_file("/proc/meminfo", buf, sizeof(buf) - 16) < 0)
+		return;
+	if (zap_lookup_u64(buf, "AnonPages:", &kb) != 0)
+		return;
+	write_all("ZAP_COWS: ANONPAGES ");
+	write_all(tag);
+	write_all("_kb=");
+	write_num((unsigned long)kb);
+	write_all("\n");
+}
+
+static void zap_path(char *dst, const char *dir, const char *name)
+{
+	unsigned long i = 0, j = 0;
+
+	while (dir[i] && i < 100) {
+		dst[i] = dir[i];
+		i++;
+	}
+	while (name[j] && i < 126) {
+		dst[i] = name[j];
+		i++;
+		j++;
+	}
+	dst[i] = 0;
+}
+
+static const char *zap_mount_tmpfs(void)
+{
+	static const char *const cands[] = { "/mnt", "/qmt" };
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		const char *p = cands[i];
+
+		syscall6(SYS_mkdirat, AT_FDCWD, (long)p, 0755, 0, 0, 0);
+		if (syscall6(SYS_mount, (long)"tmpfs", (long)p, (long)"tmpfs", 0,
+			     (long)"size=64m", 0) == 0)
+			return p;
+	}
+	return NULL;
+}
+
+/* Push the 1024 COW pages through MADV_PAGEOUT into memcomp and report how
+ * many of our pages ended up there (the delta of the stored-pages counter).
+ * madvise(2) itself is synchronous, but the store is accounted on a different
+ * side, so the counter is polled instead of trusted after one call.  No
+ * anonymous pressure array is used on purpose: its pages would be counted in
+ * the same counter and could fake the coverage this test depends on. */
+static u64 zap_cover_pages(u8 *base)
+{
+	u64 stored0 = 0, compr = 0, pool = 0;
+	u64 delta = 0;
+	unsigned long rounds;
+	u64 t0 = zap_now_secs();
+
+	if (zap_stat_read(&stored0, &compr, &pool) != 0) {
+		write_all("ZAP_COWS: warning: /sys/kernel/mm/memcomp/stat is unreadable\n");
+		return 0;
+	}
+	write_all("ZAP_COWS: COVER start stored_pages=");
+	write_num((unsigned long)(stored0 >> ZAP_PAGE_SHIFT));
+	write_all("\n");
+	for (rounds = 0; rounds < ZAP_MAX_ROUNDS; rounds++) {
+		u64 poll;
+
+		syscall6(SYS_madvise, (long)base, (long)ZAP_TOTAL_SIZE, MADV_PAGEOUT,
+			 0, 0, 0);
+		for (poll = 0; poll < ZAP_POLL_SECS; poll++) {
+			u64 stored = 0;
+
+			sleep_secs(1);
+			if (zap_stat_read(&stored, &compr, &pool) != 0)
+				continue;
+			delta = (stored >= stored0) ?
+				((stored - stored0) >> ZAP_PAGE_SHIFT) : 0;
+			if (delta >= ZAP_MIN_STORED)
+				break;
+		}
+		if (delta >= ZAP_MIN_STORED)
+			break;
+	}
+	write_all("ZAP_COWS: COVER rounds=");
+	write_num(rounds + 1);
+	write_all(" stored_pages=");
+	write_num((unsigned long)delta);
+	write_all(" elapsed_s=");
+	write_num((unsigned long)(zap_now_secs() - t0));
+	write_all("\n");
+	return delta;
+}
+
+static void zap_cows_child(void)
+{
+	char path[128];
+	const char *dir;
+	long fd, m, ret;
+	u8 *base;
+	u64 i, stored_pages, code;
+	unsigned long punched = 0, unpunched = 0, reported = 0;
+
+	write_all("ZAP_COWS: armed pages=");
+	write_num(ZAP_TOTAL_PAGES);
+	write_all(" half=");
+	write_num(ZAP_HALF_PAGES);
+	write_all(" min_stored=");
+	write_num(ZAP_MIN_STORED);
+	write_all("\n");
+
+	zap_setup_sysfs();
+	dir = zap_mount_tmpfs();
+	if (dir == NULL)
+		zap_die("setup: no tmpfs could be mounted on /mnt or /qmt");
+	write_all("ZAP_COWS: tmpfs mounted at ");
+	write_all(dir);
+	write_all(" data=size=64m\n");
+
+	zap_path(path, dir, "/cow");
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_RDWR | O_CREAT, 0600, 0, 0);
+	if (fd < 0)
+		zap_die("setup: open /cow failed");
+	write_all("ZAP_COWS: file ");
+	write_all(path);
+	write_all("\n");
+
+	ret = syscall6(SYS_ftruncate, fd, (long)ZAP_TOTAL_SIZE, 0, 0, 0, 0);
+	if (ret != 0)
+		zap_die("setup: ftruncate(4 MiB) failed");
+
+	m = syscall6(SYS_mmap, 0, (long)ZAP_TOTAL_SIZE, PROT_READ | PROT_WRITE,
+		     MAP_PRIVATE, fd, 0);
+	if (m < 0)
+		zap_die("setup: mmap(MAP_PRIVATE, 4 MiB) failed");
+	base = (u8 *)m;
+
+	for (i = 0; i < ZAP_TOTAL_PAGES; i++)
+		zap_fill_page(base + i * ZAP_PAGE_SIZE, i);
+	for (i = 0; i < ZAP_TOTAL_PAGES; i++) {
+		unsigned long bad_off = 0;
+
+		if (!zap_verify_page(base + i * ZAP_PAGE_SIZE, i, &bad_off))
+			zap_die("setup: the freshly written pattern does not read back");
+	}
+	write_all("ZAP_COWS: fill verified pages=");
+	write_num(ZAP_TOTAL_PAGES);
+	write_all(" (every page is a private COW page now)\n");
+
+	zap_dump_stat("before_pageout");
+	zap_dump_anon("before_pageout");
+
+	stored_pages = zap_cover_pages(base);
+	if (stored_pages < ZAP_MIN_STORED) {
+		write_all("ZAP_COWS: SKIP_NO_COVERAGE STORED=");
+		write_num((unsigned long)stored_pages);
+		write_all(" (memcomp did not take enough of our pages; no verdict)\n");
+		write_all("ZAP_COWS: VERDICT SKIP_NO_COVERAGE\n");
+		syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
+	}
+	zap_dump_stat("after_pageout");
+
+	/* even_cows=false: only the file pages of the first half may go. */
+	ret = syscall6(SYS_fallocate, fd,
+		       FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0,
+		       (long)ZAP_HALF_SIZE, 0, 0);
+	if (ret != 0) {
+		write_all("ZAP_COWS: PUNCH rc=");
+		write_num((unsigned long)(-ret));
+		write_all("\n");
+		zap_die("setup: fallocate(PUNCH_HOLE) failed");
+	}
+	write_all("ZAP_COWS: PUNCH offset=0 len=");
+	write_num(ZAP_HALF_SIZE);
+	write_all(" rc=0\n");
+
+	/* Read the mapping back.  A surviving memcomp entry faults the page in
+	 * from the compressed payload; a cleared entry faults the file hole,
+	 * which is a zero page inside i_size (KEEP_SIZE). */
+	for (i = 0; i < ZAP_TOTAL_PAGES; i++) {
+		unsigned long bad_off = 0;
+
+		if (zap_verify_page(base + i * ZAP_PAGE_SIZE, i, &bad_off))
+			continue;
+		if (i < ZAP_HALF_PAGES) {
+			punched++;
+			if (reported < ZAP_REPORT_MAX) {
+				reported++;
+				write_all("ZAP_COWS: MISMATCH half=punched page=");
+				write_num(i);
+				write_all(" first_off=");
+				write_num(bad_off);
+				write_all("\n");
+			}
+		} else {
+			unpunched++;
+			if (reported < ZAP_REPORT_MAX) {
+				reported++;
+				write_all("ZAP_COWS: MISMATCH half=unpunched page=");
+				write_num(i);
+				write_all(" first_off=");
+				write_num(bad_off);
+				write_all("\n");
+			}
+		}
+	}
+
+	zap_dump_stat("after_punch");
+	zap_dump_anon("after_punch");
+	write_all("ZAP_COWS: PUNCHED_MISMATCH=");
+	write_num(punched);
+	write_all(" UNPUNCHED_MISMATCH=");
+	write_num(unpunched);
+	write_all(" STORED=");
+	write_num((unsigned long)stored_pages);
+	write_all("\n");
+
+	if (unpunched != 0) {
+		write_all("ZAP_COWS: VERDICT INVALID (the untouched half changed too, the test itself is broken)\n");
+		code = 12;
+	} else if (punched != 0) {
+		write_all("ZAP_COWS: VERDICT BUG_REPRODUCED (the even_cows=false zap dropped memcomp COW pages)\n");
+		code = 10;
+	} else {
+		write_all("ZAP_COWS: VERDICT PASS_PRESERVED (memcomp COW pages survived the even_cows=false zap)\n");
+		code = 0;
+	}
+	syscall6(SYS_exit_group, (long)code, 0, 0, 0, 0, 0);
+}
+
+static void zap_cows_test(void)
+{
+	long pid, st = 0;
+
+	write_all("ZAP_COWS: start (mode=zap_cows, MAP_PRIVATE tmpfs COW + punch hole)\n");
+	pid = syscall6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+	if (pid == 0) {
+		zap_cows_child();
+		syscall6(SYS_exit_group, 99, 0, 0, 0, 0, 0);
+	}
+	if (pid < 0) {
+		write_all("ZAP_COWS: VERDICT INVALID (fork failed)\n");
+		return;
+	}
+	for (;;) {
+		long r = syscall6(SYS_wait4, pid, (long)&st, WNOHANG, 0, 0, 0);
+
+		if (r != 0)
+			break;
+		sleep_secs(2);
+	}
+	write_all("ZAP_COWS: child exited status=");
+	if ((st & 0x7f) == 0) {
+		write_num((u64)((st >> 8) & 0xff));
+		write_all("\n");
+	} else {
+		write_all("signal_");
+		write_num((u64)(st & 0x7f));
+		write_all("\nZAP_COWS: VERDICT INVALID (child killed by a signal)\n");
+	}
+	write_all("ZAP_COWS: DONE\n");
+}
+#endif
+
 void _start(void)
 {
 	long fd;
@@ -1913,6 +2469,15 @@ void _start(void)
 		 LINUX_REBOOT_CMD_POWER_OFF, 0, 0, 0);
 #endif
 
+#ifdef ZAP_COWS_TEST
+	dump_meminfo_head();
+	zap_cows_test();
+	dump_meminfo_head();
+	write_all("QEMU-BOOT: zap_cows complete, powering off guest\n");
+	syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+		 LINUX_REBOOT_CMD_POWER_OFF, 0, 0, 0);
+#endif
+
 	write_all("QEMU-BOOT: init is idle, everything above is complete\n");
 	for (;;)
 		sleep_secs(3600);
@@ -1944,6 +2509,8 @@ elif [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
 		-DSCUDO_PRESSURE_MIB="${QEMU_SCUDO_PRESSURE_MIB}"
 		-DSCUDO_THP_STR="\"${QEMU_SCUDO_THP}\""
 	)
+elif [ "${QEMU_INIT_MODE}" = "zap_cows" ]; then
+	CFLAGS+=(-DZAP_COWS_TEST)
 fi
 if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
 	CFLAGS+=(-DCHECK_ZRAM)
@@ -2047,6 +2614,14 @@ SCUDO_VERDICT_LINE="$(grep -E 'SCUDO_RACE: VERDICT ' "${LOG}" | tail -n1 || true
 SCUDO_PROBE_LINE="$(grep -m1 -E 'SCUDO_RACE: MIXED_VMA_PROBE ' "${LOG}" || true)"
 SCUDO_FINAL_LINE="$(grep -E 'SCUDO_RACE: FINAL ' "${LOG}" | tail -n1 || true)"
 SCUDO_MISMATCH_LINE="$(grep -m1 -E 'SCUDO_RACE: MISMATCH ' "${LOG}" || true)"
+ZAP_COWS_VERDICT_LINE="$(grep -E 'ZAP_COWS: VERDICT ' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_MISMATCH_LINE="$(grep -E 'ZAP_COWS: PUNCHED_MISMATCH=' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_COVER_LINE="$(grep -m1 -E 'ZAP_COWS: COVER ' "${LOG}" || true)"
+ZAP_COWS_FIRST_MISMATCH_LINE="$(grep -m1 -E 'ZAP_COWS: MISMATCH ' "${LOG}" || true)"
+ZAP_COWS_STAT_BEFORE_LINE="$(grep -m1 -E 'ZAP_COWS: STAT before_pageout' "${LOG}" || true)"
+ZAP_COWS_STAT_AFTER_LINE="$(grep -E 'ZAP_COWS: STAT after_punch' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_ANON_LINE="$(grep -E 'ZAP_COWS: ANONPAGES ' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_SKIP_LINE="$(grep -m1 -E 'ZAP_COWS: SKIP_NO_COVERAGE' "${LOG}" || true)"
 KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" || true)"
 
 {
@@ -2109,6 +2684,23 @@ KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" ||
 			echo "kernel warning/BUG: ${KERNEL_WARN_LINE}"
 		fi
 	fi
+	if [ "${QEMU_INIT_MODE}" = "zap_cows" ]; then
+		echo "zap_cows verdict: ${ZAP_COWS_VERDICT_LINE:-<incomplete/timeout>}"
+		echo "zap_cows mismatch: ${ZAP_COWS_MISMATCH_LINE:-<none>}"
+		echo "zap_cows coverage: ${ZAP_COWS_COVER_LINE:-<none>}"
+		if [ -n "${ZAP_COWS_SKIP_LINE}" ]; then
+			echo "zap_cows skip: ${ZAP_COWS_SKIP_LINE}"
+		fi
+		echo "zap_cows memcomp stat before: ${ZAP_COWS_STAT_BEFORE_LINE:-<none>}"
+		echo "zap_cows memcomp stat after: ${ZAP_COWS_STAT_AFTER_LINE:-<none>}"
+		echo "zap_cows ${ZAP_COWS_ANON_LINE:-<no AnonPages line>}"
+		if [ -n "${ZAP_COWS_FIRST_MISMATCH_LINE}" ]; then
+			echo "zap_cows first mismatch: ${ZAP_COWS_FIRST_MISMATCH_LINE}"
+		fi
+		if [ -n "${KERNEL_WARN_LINE}" ]; then
+			echo "kernel warning/BUG: ${KERNEL_WARN_LINE}"
+		fi
+	fi
 	echo
 	echo "last 20 log lines:"
 	tail -n 20 "${LOG}"
@@ -2149,6 +2741,24 @@ if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
 	fi
 	if [ -n "${SCUDO_MISMATCH_LINE}" ]; then
 		report "  ${SCUDO_MISMATCH_LINE}"
+	fi
+	if [ -n "${KERNEL_WARN_LINE}" ]; then
+		report "  kernel warning/BUG: ${KERNEL_WARN_LINE}"
+	fi
+fi
+if [ "${QEMU_INIT_MODE}" = "zap_cows" ]; then
+	report "  zap_cows verdict: ${ZAP_COWS_VERDICT_LINE:-<incomplete>}"
+	if [ -n "${ZAP_COWS_MISMATCH_LINE}" ]; then
+		report "  ${ZAP_COWS_MISMATCH_LINE}"
+	fi
+	if [ -n "${ZAP_COWS_COVER_LINE}" ]; then
+		report "  ${ZAP_COWS_COVER_LINE}"
+	fi
+	if [ -n "${ZAP_COWS_SKIP_LINE}" ]; then
+		report "  ${ZAP_COWS_SKIP_LINE}"
+	fi
+	if [ -n "${ZAP_COWS_FIRST_MISMATCH_LINE}" ]; then
+		report "  ${ZAP_COWS_FIRST_MISMATCH_LINE}"
 	fi
 	if [ -n "${KERNEL_WARN_LINE}" ]; then
 		report "  kernel warning/BUG: ${KERNEL_WARN_LINE}"
@@ -2196,6 +2806,21 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 			fi
 			if [ -n "${SCUDO_MISMATCH_LINE}" ]; then
 				echo "| scudo_race mismatch | \`${SCUDO_MISMATCH_LINE}\` |"
+			fi
+			if [ -n "${KERNEL_WARN_LINE}" ]; then
+				echo "| kernel warning/BUG | \`${KERNEL_WARN_LINE}\` |"
+			fi
+		fi
+		if [ "${QEMU_INIT_MODE}" = "zap_cows" ]; then
+			echo "| zap_cows verdict | \`${ZAP_COWS_VERDICT_LINE:-incomplete}\` |"
+			if [ -n "${ZAP_COWS_MISMATCH_LINE}" ]; then
+				echo "| zap_cows mismatch | \`${ZAP_COWS_MISMATCH_LINE}\` |"
+			fi
+			if [ -n "${ZAP_COWS_COVER_LINE}" ]; then
+				echo "| zap_cows coverage | \`${ZAP_COWS_COVER_LINE}\` |"
+			fi
+			if [ -n "${ZAP_COWS_STAT_AFTER_LINE}" ]; then
+				echo "| zap_cows memcomp stat after | \`${ZAP_COWS_STAT_AFTER_LINE}\` |"
 			fi
 			if [ -n "${KERNEL_WARN_LINE}" ]; then
 				echo "| kernel warning/BUG | \`${KERNEL_WARN_LINE}\` |"
