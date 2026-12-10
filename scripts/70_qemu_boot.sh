@@ -116,10 +116,16 @@ case "${QEMU_PRESSURE_MIB}" in
 '' | *[!0-9]*) die "QEMU_PRESSURE_MIB must be a number of MiB" ;;
 *) [ "${QEMU_PRESSURE_MIB}" -ge 256 ] || die "QEMU_PRESSURE_MIB must be at least 256" ;;
 esac
-case "${QEMU_SCUDO_ARM}" in
-coexist | memcomp_only) ;;
-*) die "QEMU_SCUDO_ARM must be 'coexist' or 'memcomp_only', not '${QEMU_SCUDO_ARM}'" ;;
-esac
+# QEMU_SCUDO_ARM is only consumed by scudo_race: the workflow defaults it to
+# "both", a value the script itself only accepts for that mode, so validating
+# it unconditionally made every zap_cows/idle/pressure dispatch through CI die
+# with "QEMU_SCUDO_ARM must be 'coexist' or 'memcomp_only', not 'both'".
+if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
+	case "${QEMU_SCUDO_ARM}" in
+	coexist | memcomp_only) ;;
+	*) die "QEMU_SCUDO_ARM must be 'coexist' or 'memcomp_only', not '${QEMU_SCUDO_ARM}'" ;;
+	esac
+fi
 case "${QEMU_SCUDO_SECONDS}" in
 '' | *[!0-9]*) die "QEMU_SCUDO_SECONDS must be a positive integer" ;;
 *) [ "${QEMU_SCUDO_SECONDS}" -ge 5 ] || die "QEMU_SCUDO_SECONDS must be at least 5" ;;
@@ -2195,6 +2201,7 @@ static u64 zap_cover_pages(u8 *base)
 {
 	u64 stored0 = 0, compr = 0, pool = 0;
 	u64 delta = 0;
+	long rc = 0;
 	unsigned long rounds;
 	u64 t0 = zap_now_secs();
 
@@ -2208,8 +2215,8 @@ static u64 zap_cover_pages(u8 *base)
 	for (rounds = 0; rounds < ZAP_MAX_ROUNDS; rounds++) {
 		u64 poll;
 
-		syscall6(SYS_madvise, (long)base, (long)ZAP_TOTAL_SIZE, MADV_PAGEOUT,
-			 0, 0, 0);
+		rc = syscall6(SYS_madvise, (long)base, (long)ZAP_TOTAL_SIZE,
+			      MADV_PAGEOUT, 0, 0, 0);
 		for (poll = 0; poll < ZAP_POLL_SECS; poll++) {
 			u64 stored = 0;
 
@@ -2226,6 +2233,8 @@ static u64 zap_cover_pages(u8 *base)
 	}
 	write_all("ZAP_COWS: COVER rounds=");
 	write_num(rounds + 1);
+	write_all(" madvise_rc=");
+	write_num((unsigned long)(rc < 0 ? -rc : rc));
 	write_all(" stored_pages=");
 	write_num((unsigned long)delta);
 	write_all(" elapsed_s=");
