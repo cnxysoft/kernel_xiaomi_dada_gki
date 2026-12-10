@@ -1,6 +1,6 @@
 # 仓库现状
 
-最后更新：2026-12-10 15:2x（+0800）。这份文件是**当前状态**，不是历史记录；
+最后更新：2026-12-11 02:45（+0800）。这份文件是**当前状态**，不是历史记录；
 需要历史请看 git log 与各专题文档（`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、
 `docs/EXTENSIONS.md`、`docs/KPM-LKM.md`、`docs/KPM-HOST-MODULE.md`、
 `docs/mem-control-module.md`、`docs/MEMCOMP-6.6-BACKPORT.md`、
@@ -8,11 +8,14 @@
 
 ## 1. 一句话
 
-主线（`origin/main` = **`91d0417`**）在 441abf5（memcomp + 内建 zram 共存基线）
-之上合入了 **memcomp 移植 parity 修复 0007–0010**：不可压缩页回退 zram0
-（0007）、zap COW 守卫（0008）、MGLRU aging（0009）、migration hook（0010）。
-memcomp 仍**默认关闭**，默认构建与之前完全一致；真机当前运行的就是这套全修版
-内核（`artifacts/memcomp-migrate-v4-avbf.img`）。
+主线（`origin/main` = **`e529c14`**）在 441abf5（memcomp + 内建 zram 共存基线）
+之上合入了 memcomp parity 修复 0007–0012（含上游迁移 hook 与脏 swapcache 重压缩），
+以及**本轮最重要的修复**：vendor `arch/arm64/lib/memcmp.S` 里一段未受
+`kernel_neon_begin()/kernel_neon_end()` 保护的 NEON 循环被删除（`patches/vendor/0012`）。
+这段 vendor 底座缺陷会在深压 + 缺页/直接回收时**静默清零用户态 FPSIMD 寄存器 q0–q5**，
+正是 composer 反复 `Scudo ERROR: internal unmap failure Addr 0x0 Size 0` 的根因
+（09:42、13:01、18:42、00:11 四次签名逐字节相同）。memcomp 只是把它触发频率放大；
+**默认内核（memcomp 关闭）同样带着该缺陷**。memcomp 仍默认关闭，默认构建行为不变。
 
 ## 2. 主线关键提交
 
@@ -32,13 +35,15 @@ memcomp 仍**默认关闭**，默认构建与之前完全一致；真机当前�
 | `9f114d1` | 0008 zap COW 守卫 + 0009 MGLRU aging |
 | `5e5cedd` | 0010：`migrate_folio_extra()` 迁移 hook（三态契约） |
 | `91d0417` | **合入 main**：memcomp parity 修复 0007–0010（5 文件 +236/−3） |
+| `ad2ab76` | vendor `arch/arm64/lib/memcmp.S` 删除未保护 NEON 循环（composer 崩溃根因，0012） |
+| `e529c14` | **合入 main**：0012 + `70_verify.sh` 断言 `memcmp.o` SIMD=0（并打印 objdump 路径） |
 
 ## 3. 设备现状（USB `82481a60`，小米 15 / dada）
 
 | 项 | 当前值 |
 | --- | --- |
-| 内核 | **全修版**：`#1 SMP PREEMPT Thu Dec 10 05:47:18 UTC 2026`（`6.6.144-android15-8-4k`） |
-| 镜像 | `artifacts/memcomp-migrate-v4-avbf.img`，sha256 `7ec6ea82…1fac42`，v4 header + AVB/链式 vbmeta OK |
+| 内核 | **修复前默认内核**：`#1 SMP PREEMPT Thu Dec 10 10:53:24 UTC 2026`（`6.6.144-android15-8-4k`，无 memcomp、**无 0012**，待刷 main 修复版） |
+| 镜像 | boot_a 当前为 `artifacts/recon/ab/control-nomemcomp-boot.img`（sha256 `35483285…`） |
 | 启动 | `boot_completed=1`、slot `_a`、green |
 | root | `su -c id` = `uid=0 u:r=ksu:s0`（SukiSU 3.0.0，uapi 6） |
 | zram | 内建 zram0 16 GiB swap（priority −2），默认压缩器 `lz4kd` |
@@ -54,7 +59,8 @@ memcomp 仍**默认关闭**，默认构建与之前完全一致；真机当前�
 
 | 分支 | 状态 |
 | --- | --- |
-| `main` = `91d0417` | 可刷主线；含 0007–0010 parity 修复；memcomp 默认关闭 |
+| `main` = `e529c14` | 可刷主线；含 0007–0012 parity 修复与 arm64 memcmp NEON 修复；memcomp 默认关闭 |
+| `fix/arm64-memcmp-no-neon` @ `e529c14` | 已合 main（0012） |
 | `fix/memcomp-migrate-hook` @ `5e5cedd` | 已合 main |
 | `fix/memcomp-zap-and-mglru` @ `9f114d1` | 已合 main |
 | `fix/memcomp-incompressible-off-main` @ `c77239a` | 已合 main |
@@ -91,15 +97,17 @@ memcomp 仍**默认关闭**，默认构建与之前完全一致；真机当前�
 - AVB footer + header v4 是「从 boot 分区启动」的充分条件（`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`）。
 - 扩展页六项全部 supported；KPM 管理器宿主模块加载后 `ksud kpm load` 可用且 su 不坏。
 - 双压缩器 zram、Mem Control v2.1.5 真机验过。
+- **composer 崩溃根因已闭环**：vendor `arch/arm64/lib/memcmp.S` 的 `L(loop64)` NEON 循环未保护，
+  深压缺页时清零用户 q0–q5；修复内核（`de210d4b…`）真机 12×1 GiB + `qreg2` **60 万次迭代 0 命中**
+  （基线 116 次/3 万次）；补丁语义经用户态 qemu 12,350 组用例 `fails=0`；详见
+  `artifacts/recon/reboot-20261210-0942-lead-report.md` 附录 H.2–H.4。
 
 ## 6. 未闭环
 
-1. **09:42 / 13:01 两次 composer 崩溃（`Scudo ERROR: internal unmap failure Addr 0x0 Size 0`）未归因**。
-   两次签名逐字节相同、只清掉 `H->MemMap` 的 16 字节；已排除：libc double-free/poisoning、
-   0003 store 漏 flush、TLB 硬件序、QEMU 通用路径丢写、q0/FPSIMD。剩余怀疑面：
-   全局低内存时 `alloc_pages_slowpath` + compaction（0010 已补）+ 小米 vendor 模块
-   （`mi_reclaim`/`mi_mempool`/`mi_low_lat_mem`）；证据与报告见
-   `artifacts/recon/reboot-20261210-0942-lead-report.md`（含附录 A 插电/dshGo、附录 B 0007 缺陷）。
+1. **默认内核尚未刷入修复版**：composer 崩溃根因（vendor memcmp NEON，见 §5）已修并合 main，
+   但设备 boot_a 仍是修复前默认内核；且该缺陷在默认内核同样存在（`0x10cc640` 起的 `__pi_memcmp`），
+   历史上 QQ `Scudo invalid chunk state`、keymint `Broken pipe`、system_server 连崩很可能同源。
+   待用户同意后刷 main 修复版（CI `48617378106` 默认 / `48617389823` memcomp 变体）。
 2. **parity 剩余项未修**：A4（`mapping==NULL` release 钩子）、A2（脏 swapcache 重压缩）、
    A10（shmem 反向回退）、A7（UFFDIO_MOVE 专属性）、A9（reclaim ctx 预检）、A11（hmm 路径）。
 3. **memcomp 回写**：`feat/memcomp-wb` 按上游 v1-0007 packed swap 路线；S0/S1/S2 QEMU 取证完成，
