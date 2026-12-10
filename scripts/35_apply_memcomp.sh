@@ -112,16 +112,16 @@ if [ -n "${MEMCOMP_PATCH_SKIP:-}" ]; then
 	PATCHES=("${KEPT[@]}")
 fi
 
-# 0007 patches the reclaim branch 0003 adds and 0009 calls the memcomp helper
-# through the include 0003 adds, so a diagnostic subset that leaves 0003 out
-# (MEMCOMP_PATCH_SKIP=0003) cannot carry either of them.  0008 edits the zap
-# branch 0004 adds, and 0010 hooks migrate_folio_extra() through the
-# <linux/memcomp.h> include 0004 adds to mm/migrate.c.
+# 0007, 0009, 0011, and 0012 all touch mm/vmscan.c on top of code or includes
+# 0003 adds, so a diagnostic subset that leaves 0003 out (MEMCOMP_PATCH_SKIP=0003)
+# cannot carry any of them.  0008 edits the zap branch 0004 adds, and 0010 hooks
+# migrate_folio_extra() through the <linux/memcomp.h> include 0004 adds to
+# mm/migrate.c.
 if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0003-'; then
 	KEPT=()
 	for p in "${PATCHES[@]}"; do
 		case "${p##*/}" in
-		0007-*|0009-*) log "diagnostic: skipping ${p##*/} (it patches code 0003 adds)" ;;
+		0007-*|0009-*|0011-*|0012-*) log "diagnostic: skipping ${p##*/} (it patches code 0003 adds)" ;;
 		*) KEPT+=("${p}") ;;
 		esac
 	done
@@ -228,6 +228,30 @@ if [ "${LIMIT_N}" -ge 10 ] && ! skipped 0010 && ! skipped 0004; then
 		       /rc = folio_migrate_mapping\(mapping, dst, src, extra_count\);/ { map = NR }
 		       END { exit !(hook && map && hook < map) }' \
 		|| die "the migration hook (0010) is not wired before folio_migrate_mapping()"
+fi
+
+if [ "${LIMIT_N}" -ge 11 ] && ! skipped 0011 && ! skipped 0003; then
+	# Look inside shrink_folio_list() only: memcomp_store_deferred() already
+	# calls memcomp_release_folio(), so only the inline __remove_mapping()
+	# fallback satisfies A4 (0011).
+	shrink_fn="$(sed -n '/^static unsigned int shrink_folio_list(/,/^}/p' "${KDIR}/mm/vmscan.c")"
+	printf '%s\n' "${shrink_fn}" \
+		| grep -A4 -F '!__remove_mapping(mapping, folio, true,' \
+		| grep -qF 'if (mapping || !memcomp_release_folio(folio))' \
+		|| die "the sync-path release hook (0011/A4) missing from shrink_folio_list()"
+fi
+
+if [ "${LIMIT_N}" -ge 12 ] && ! skipped 0012 && ! skipped 0003; then
+	# Require memcomp_folio_dirty() + folio_free_swap() inside
+	# shrink_folio_list() before the !folio_test_swapcache() memcomp entry.
+	shrink_fn="$(sed -n '/^static unsigned int shrink_folio_list(/,/^}/p' "${KDIR}/mm/vmscan.c")"
+	printf '%s\n' "${shrink_fn}" | grep -qF 'memcomp_folio_dirty(folio)' \
+		|| die "the dirty swapcache hook (0012/A2) missing from shrink_folio_list()"
+	printf '%s\n' "${shrink_fn}" \
+		| awk '/memcomp_folio_dirty\(folio\)/ { dirty = NR }
+		       /if \(!folio_test_swapcache\(folio\) && memcomp_available\(\)/ { reserve = NR }
+		       END { exit !(dirty && reserve && dirty < reserve) }' \
+		|| die "the dirty swapcache hook (0012/A2) is not placed before memcomp reserve"
 fi
 
 log "memcomp integrated"
