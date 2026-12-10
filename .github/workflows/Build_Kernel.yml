@@ -96,12 +96,13 @@ on:
         type: string
         default: "6144"
       qemu_scudo_arm:
-        description: "use_qemu_boot + scudo_race only: 'both' runs coexist (memcomp+zram0) and memcomp_only back-to-back; or pick a single arm"
+        description: "use_qemu_boot + scudo_race only: 'both' runs coexist and memcomp_only; 'coexist_compact' adds checkerboard fragmentation + /proc/sys/vm/compact_memory stress"
         type: choice
         options:
           - both
           - coexist
           - memcomp_only
+          - coexist_compact
         default: both
       qemu_scudo_seconds:
         description: "use_qemu_boot + scudo_race only: runtime budget in seconds per arm"
@@ -300,6 +301,8 @@ jobs:
             if [ "${QEMU_SCUDO_ARM}" = "both" ]; then
               QEMU_SCUDO_ARM=coexist bash ./scripts/70_qemu_boot.sh
               QEMU_SCUDO_ARM=memcomp_only bash ./scripts/70_qemu_boot.sh
+            elif [ "${QEMU_SCUDO_ARM}" = "coexist_compact" ]; then
+              QEMU_SCUDO_ARM=coexist QEMU_SCUDO_COMPACT=true bash ./scripts/70_qemu_boot.sh
             else
               bash ./scripts/70_qemu_boot.sh
             fi

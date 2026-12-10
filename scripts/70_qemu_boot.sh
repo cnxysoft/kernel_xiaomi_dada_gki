@@ -96,6 +96,7 @@ QEMU_SCUDO_WORKERS="${QEMU_SCUDO_WORKERS:-3}"
 QEMU_SCUDO_ZRAM_MIB="${QEMU_SCUDO_ZRAM_MIB:-512}"
 QEMU_SCUDO_PRESSURE_MIB="${QEMU_SCUDO_PRESSURE_MIB:-0}"
 QEMU_SCUDO_THP="${QEMU_SCUDO_THP:-always}"
+QEMU_SCUDO_COMPACT="${QEMU_SCUDO_COMPACT:-false}"
 case "${QEMU_CHECK_ZRAM}" in
 true | false) ;;
 *) die "QEMU_CHECK_ZRAM must be 'true' or 'false', not '${QEMU_CHECK_ZRAM}'" ;;
@@ -132,6 +133,10 @@ case "${QEMU_SCUDO_THP}" in
 always | madvise | never) ;;
 *) die "QEMU_SCUDO_THP must be 'always', 'madvise', or 'never', not '${QEMU_SCUDO_THP}'" ;;
 esac
+case "${QEMU_SCUDO_COMPACT}" in
+true | false) ;;
+*) die "QEMU_SCUDO_COMPACT must be 'true' or 'false', not '${QEMU_SCUDO_COMPACT}'" ;;
+esac
 if [ "${QEMU_INIT_MODE}" = "scudo_race" ] && [ "${QEMU_SCUDO_PRESSURE_MIB}" -eq 0 ]; then
 	if [ "${QEMU_MEM}" -gt 384 ]; then
 		QEMU_SCUDO_PRESSURE_MIB=$((QEMU_MEM - 256))
@@ -149,6 +154,9 @@ KREL="$(kernel_release "${IMAGE}")"
 LABEL="${QEMU_LABEL:-${KREL:-unknown}}${QEMU_INIT_MODE:+-${QEMU_INIT_MODE}}"
 if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
 	LABEL="${LABEL}-${QEMU_SCUDO_ARM}"
+	if [ "${QEMU_SCUDO_COMPACT}" = "true" ]; then
+		LABEL="${LABEL}-compact"
+	fi
 fi
 LABEL="$(printf '%s' "${LABEL}" | tr -c 'A-Za-z0-9._-' '-')"
 LABEL="${LABEL:-unknown}"
@@ -234,6 +242,7 @@ _Static_assert(sizeof(u64) == 8 && sizeof(u32) == 4, "aarch64 LP64 expected");
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_NORESERVE 0x4000
+#define MADV_DONTNEED 4
 #define MADV_HUGEPAGE 14
 #define MADV_PAGEOUT 21
 #define CLOCK_MONOTONIC 1
@@ -526,6 +535,7 @@ static volatile u64 g_mismatches;
 static volatile u64 g_madvise_ok;
 static volatile u64 g_madvise_err;
 static volatile u64 g_pressure_sweeps;
+static volatile u64 g_compact_triggers;
 static volatile u32 g_log_lock;
 
 static void log_lock(void)
@@ -667,6 +677,9 @@ struct scudo_stats_snap {
 	u64 pswpin;
 	u64 pgsteal_kswapd;
 	u64 pgsteal_direct;
+	u64 compact_scanned;
+	u64 pgmigrate_ok;
+	u64 pgmigrate_fail;
 };
 
 static void read_vmstat_swap(struct scudo_stats_snap *st)
@@ -698,6 +711,9 @@ static void read_vmstat_swap(struct scudo_stats_snap *st)
 		parse_key_u64(buf, "pswpin ", &st->pswpin);
 		parse_key_u64(buf, "pgsteal_kswapd ", &st->pgsteal_kswapd);
 		parse_key_u64(buf, "pgsteal_direct ", &st->pgsteal_direct);
+		parse_key_u64(buf, "compact_migrate_scanned ", &st->compact_scanned);
+		parse_key_u64(buf, "pgmigrate_success ", &st->pgmigrate_ok);
+		parse_key_u64(buf, "pgmigrate_fail ", &st->pgmigrate_fail);
 		carry = total - last_nl;
 		for (i = 0; i < carry; i++)
 			buf[i] = buf[last_nl + i];
@@ -1317,6 +1333,10 @@ out:
 	__atomic_store_n(&slot->done, 1, __ATOMIC_RELEASE);
 }
 
+#ifndef SCUDO_COMPACT
+#define SCUDO_COMPACT 0
+#endif
+
 static void reclaim_attacker_fn(void *arg)
 {
 	u64 packed = (u64)arg;
@@ -1324,6 +1344,10 @@ static void reclaim_attacker_fn(void *arg)
 	u64 nworkers = packed & 0xffUL;
 	u64 pbytes = (aid == 0) ? (((u64)SCUDO_PRESSURE_MIB & ~1UL) << 20) : 0;
 	u8 *pbuf = NULL;
+#if SCUDO_COMPACT
+	u64 fbytes = (aid == 1) ? (48UL << 20) : 0;
+	u8 *fbuf = NULL;
+#endif
 	u64 pcursor = 0, round = 0;
 
 	if (pbytes) {
@@ -1334,6 +1358,16 @@ static void reclaim_attacker_fn(void *arg)
 		if ((long)pbuf < 0)
 			pbuf = NULL;
 	}
+#if SCUDO_COMPACT
+	if (fbytes) {
+		fbuf = (u8 *)syscall6(SYS_mmap, 0, (long)fbytes,
+				      PROT_READ | PROT_WRITE,
+				      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+				      -1, 0);
+		if ((long)fbuf < 0)
+			fbuf = NULL;
+	}
+#endif
 
 	while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
 		u64 wi;
@@ -1405,9 +1439,39 @@ static void reclaim_attacker_fn(void *arg)
 			pcursor = (pcursor + (2UL << 20)) % pbytes;
 			__atomic_add_fetch(&g_pressure_sweeps, 1, __ATOMIC_RELAXED);
 		}
+#if SCUDO_COMPACT
+		/* Checkerboard fragmentation + synchronous /proc/sys/vm/compact_memory
+		 * to drive real migrate_folio_extra() -> memcomp_migrate_folio() (0010)
+		 * concurrently against Scudo Secondary VMAs and memcomp reclaim. */
+		if (fbuf && (round & 31) == 0) {
+			u64 npg = fbytes >> 12, i;
+
+			for (i = 0; i < npg; i++) {
+				if ((i & 7) == 0)
+					fill_incompressible_page(fbuf + (i << 12), round + i + 1);
+				else
+					fbuf[i << 12] = (u8)(round + i);
+			}
+			/* One MADV_PAGEOUT pass marks incompressible pages before compaction. */
+			syscall6(SYS_madvise, (long)fbuf, (long)(8UL << 20),
+				 MADV_PAGEOUT, 0, 0, 0);
+			/* Punch alternating 4 KiB holes to fragment physical memory. */
+			for (i = 1; i < npg; i += 2)
+				syscall6(SYS_madvise, (long)(fbuf + (i << 12)),
+					 4096, MADV_DONTNEED, 0, 0, 0);
+		}
+		if (aid == 1 && (round & 7) == 3) {
+			if (write_file_str("/proc/sys/vm/compact_memory", "1\n") > 0)
+				__atomic_add_fetch(&g_compact_triggers, 1, __ATOMIC_RELAXED);
+		}
+#endif
 		round++;
 	}
 
+#if SCUDO_COMPACT
+	if (fbuf)
+		syscall6(SYS_munmap, (long)fbuf, (long)fbytes, 0, 0, 0, 0);
+#endif
 	if (pbuf)
 		syscall6(SYS_munmap, (long)pbuf, (long)pbytes, 0, 0, 0, 0);
 }
@@ -1614,7 +1678,8 @@ static void scudo_race_child(void)
 	{
 		u64 siters = 0, hiters = 0;
 		u64 d_evict, d_evict_pg, d_refault, d_refault_pg;
-		u64 d_reject, d_incomp_skip, d_pswpout, d_pswpin, mis;
+		u64 d_reject, d_incomp_skip, d_pswpout, d_pswpin;
+		u64 d_compact_scan, d_pgmig_ok, d_pgmig_fail, mis;
 
 		for (w = 0; w < nworkers; w++) {
 			siters += __atomic_load_n(&g_slots[w].scudo_iters, __ATOMIC_RELAXED);
@@ -1637,6 +1702,12 @@ static void scudo_race_child(void)
 			    (st_cur.pswpout - st_before.pswpout) : st_cur.pswpout;
 		d_pswpin = (st_cur.pswpin >= st_before.pswpin) ?
 			   (st_cur.pswpin - st_before.pswpin) : st_cur.pswpin;
+		d_compact_scan = (st_cur.compact_scanned >= st_before.compact_scanned) ?
+				 (st_cur.compact_scanned - st_before.compact_scanned) : st_cur.compact_scanned;
+		d_pgmig_ok = (st_cur.pgmigrate_ok >= st_before.pgmigrate_ok) ?
+			     (st_cur.pgmigrate_ok - st_before.pgmigrate_ok) : st_cur.pgmigrate_ok;
+		d_pgmig_fail = (st_cur.pgmigrate_fail >= st_before.pgmigrate_fail) ?
+			       (st_cur.pgmigrate_fail - st_before.pgmigrate_fail) : st_cur.pgmigrate_fail;
 		mis = __atomic_load_n(&g_mismatches, __ATOMIC_ACQUIRE);
 
 		log_lock();
@@ -1668,6 +1739,14 @@ static void scudo_race_child(void)
 		write_num(st_cur.zram_orig);
 		write_all(" zram_max=");
 		write_num(st_cur.zram_max);
+		write_all(" compact_triggers=");
+		write_num(__atomic_load_n(&g_compact_triggers, __ATOMIC_RELAXED));
+		write_all(" delta_compact_scanned=");
+		write_num(d_compact_scan);
+		write_all(" delta_pgmigrate_ok=");
+		write_num(d_pgmig_ok);
+		write_all(" delta_pgmigrate_fail=");
+		write_num(d_pgmig_fail);
 		write_all(" has_memcomp=");
 		write_num((u64)has_memcomp);
 		write_all(" mixed_vma_probe=");
@@ -1704,6 +1783,12 @@ static void scudo_race_child(void)
 #else
 		if (!probe_ok || d_evict == 0 || d_refault == 0) {
 			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (need memcomp probe AND ongoing evictions/refaults)\n");
+			syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
+		}
+#endif
+#if SCUDO_COMPACT
+		if (d_pgmig_ok == 0) {
+			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (compact arm needs pgmigrate_success > 0)\n");
 			syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
 		}
 #endif
@@ -1847,9 +1932,12 @@ if [ "${QEMU_INIT_MODE}" = "pressure" ]; then
 elif [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
 	SCUDO_COEXIST=1
 	[ "${QEMU_SCUDO_ARM}" = "memcomp_only" ] && SCUDO_COEXIST=0
+	SCUDO_COMPACT=0
+	[ "${QEMU_SCUDO_COMPACT}" = "true" ] && SCUDO_COMPACT=1
 	CFLAGS+=(
 		-DSCUDO_RACE_TEST
 		-DSCUDO_COEXIST="${SCUDO_COEXIST}"
+		-DSCUDO_COMPACT="${SCUDO_COMPACT}"
 		-DSCUDO_SECONDS="${QEMU_SCUDO_SECONDS}"
 		-DSCUDO_WORKERS="${QEMU_SCUDO_WORKERS}"
 		-DSCUDO_ZRAM_MIB="${QEMU_SCUDO_ZRAM_MIB}"
