@@ -648,6 +648,8 @@ static int parse_key_u64(const char *buf, const char *key, u64 *out)
 }
 
 struct scudo_stats_snap {
+	u64 mc_stored;
+	u64 mc_compr;
 	u64 evictions;
 	u64 evictions_pages;
 	u64 refaults;
@@ -703,6 +705,16 @@ static void read_stats_snap(struct scudo_stats_snap *st)
 	char buf[4096];
 
 	memset(st, 0, sizeof(*st));
+	if (read_file_buf("/sys/kernel/mm/memcomp/stat", buf, sizeof(buf)) > 0) {
+		const char *p = buf;
+
+		st->mc_stored = parse_u64_at(p);
+		while (*p == ' ' || *p == '\t')
+			p++;
+		while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+			p++;
+		st->mc_compr = parse_u64_at(p);
+	}
 	if (read_file_buf("/sys/kernel/mm/memcomp/user_events", buf, sizeof(buf)) > 0) {
 		parse_key_u64(buf, "evictions ", &st->evictions);
 		parse_key_u64(buf, "evictions_pages ", &st->evictions_pages);
@@ -1357,13 +1369,124 @@ static void reclaim_attacker_fn(void *arg)
 		syscall6(SYS_munmap, (long)pbuf, (long)pbytes, 0, 0, 0, 0);
 }
 
+/* Deterministic single-VMA proof before background pressure starts:
+ * maps ONE exact 2.41 MiB Scudo Secondary VMA (page 0 + even pages compressible,
+ * odd pages high-entropy incompressible), runs 2 back-to-back MADV_PAGEOUT
+ * passes, and checks that BOTH memcomp/stat (stored + compressed bytes) AND
+ * zram0/mm_stat (orig_data_size, in coexist arm) grow simultaneously from this
+ * single VMA, then verifies all 590 pages across refault. */
+static int probe_mixed_vma_coexistence(void)
+{
+	struct scudo_stats_snap b, a;
+	u8 *base, *commit;
+	u64 p, d_mc_stored, d_mc_compr, d_zram_orig, d_pswpout, d_evict_pg;
+	u64 bad_off = 0, exp = 0, got = 0;
+	int ok = 1;
+
+	base = (u8 *)syscall6(SYS_mmap, 0, (long)SCUDO_RESERVE_SIZE,
+			      PROT_NONE,
+			      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+			      -1, 0);
+	if ((long)base < 0)
+		return 0;
+	commit = (u8 *)syscall6(SYS_mmap, (long)(base + SCUDO_COMMIT_OFF),
+				(long)SCUDO_COMMIT_SIZE,
+				PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+				-1, 0);
+	if ((long)commit < 0 || commit != base + SCUDO_COMMIT_OFF) {
+		syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+		return 0;
+	}
+
+	memset(commit, 0, 4096);
+	write_scudo_sandwich(commit, (u64)base, (u64)commit,
+			     SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, 0x7777UL);
+	for (p = 1; p < SCUDO_COMMIT_PAGES; p++) {
+		u64 sd = page_seed(99, 1, p);
+
+		if (p & 1)
+			fill_incompressible_page(commit + (p << 12), sd);
+		else
+			fill_compressible_page(commit + (p << 12), sd);
+	}
+
+	read_stats_snap(&b);
+	syscall6(SYS_madvise, (long)commit, (long)SCUDO_COMMIT_SIZE,
+		 MADV_PAGEOUT, 0, 0, 0);
+	syscall6(SYS_madvise, (long)commit, (long)SCUDO_COMMIT_SIZE,
+		 MADV_PAGEOUT, 0, 0, 0);
+	read_stats_snap(&a);
+
+	d_mc_stored = (a.mc_stored >= b.mc_stored) ? (a.mc_stored - b.mc_stored) : 0;
+	d_mc_compr = (a.mc_compr >= b.mc_compr) ? (a.mc_compr - b.mc_compr) : 0;
+	d_zram_orig = (a.zram_orig >= b.zram_orig) ? (a.zram_orig - b.zram_orig) : 0;
+	d_pswpout = (a.pswpout >= b.pswpout) ? (a.pswpout - b.pswpout) : 0;
+	d_evict_pg = (a.evictions_pages >= b.evictions_pages) ?
+		     (a.evictions_pages - b.evictions_pages) : 0;
+
+	write_all("SCUDO_RACE: MIXED_VMA_PROBE mc_stored_delta=");
+	write_num(d_mc_stored);
+	write_all(" mc_compr_delta=");
+	write_num(d_mc_compr);
+	write_all(" zram_orig_delta=");
+	write_num(d_zram_orig);
+	write_all(" pswpout_delta=");
+	write_num(d_pswpout);
+	write_all(" evict_pages_delta=");
+	write_num(d_evict_pg);
+	write_all("\n");
+
+	if (!verify_scudo_sandwich(commit, "probe_refault", 99, 1,
+				   (u64)base, (u64)commit,
+				   SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE,
+				   0x7777UL))
+		ok = 0;
+	for (p = 1; ok && p < SCUDO_COMMIT_PAGES; p++) {
+		u64 sd = page_seed(99, 1, p);
+
+		if (p & 1) {
+			if (!verify_incompressible_page(commit + (p << 12), sd,
+							&bad_off, &exp, &got)) {
+				report_mismatch("PROBE_INCOMP_CORRUPT", "probe",
+						99, 1, (u64)commit + (p << 12),
+						bad_off, exp, got);
+				ok = 0;
+			}
+		} else {
+			if (!verify_compressible_page(commit + (p << 12), sd,
+						      &bad_off, &exp, &got)) {
+				report_mismatch("PROBE_COMP_CORRUPT", "probe",
+						99, 1, (u64)commit + (p << 12),
+						bad_off, exp, got);
+				ok = 0;
+			}
+		}
+	}
+
+	syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+	if (!ok)
+		return 0;
+#if SCUDO_COEXIST
+	return (d_mc_stored > 0 && d_mc_compr > 0 && d_zram_orig > 0) ? 1 : 0;
+#else
+	return (d_mc_stored > 0 && d_mc_compr > 0) ? 1 : 0;
+#endif
+}
+
 static void scudo_race_child(void)
 {
 	u64 nworkers = SCUDO_WORKERS;
 	u64 w, start, last_hb;
 	u8 *stacks[SCUDO_MAX_WORKERS + 1];
 	struct scudo_stats_snap st_before, st_cur;
+	int probe_ok;
 
+	probe_ok = probe_mixed_vma_coexistence();
+	if (__atomic_load_n(&g_mismatches, __ATOMIC_ACQUIRE) > 0) {
+		write_all("SCUDO_RACE: VERDICT FAIL_MISMATCH\n");
+		syscall6(SYS_exit_group, 10, 0, 0, 0, 0, 0);
+	}
 	read_stats_snap(&st_before);
 	dump_stats_snap("start", &st_before);
 	dump_file_inline("memcomp_stat_start", "/sys/kernel/mm/memcomp/stat");
@@ -1494,6 +1617,8 @@ static void scudo_race_child(void)
 		write_num(st_cur.zram_orig);
 		write_all(" zram_max=");
 		write_num(st_cur.zram_max);
+		write_all(" mixed_vma_probe=");
+		write_num((u64)probe_ok);
 		write_all(" mismatches=");
 		write_num(mis);
 		write_all("\n");
@@ -1508,13 +1633,14 @@ static void scudo_race_child(void)
 			syscall6(SYS_exit_group, 10, 0, 0, 0, 0, 0);
 		}
 #if SCUDO_COEXIST
-		if (d_evict == 0 || d_refault == 0 || (d_pswpout == 0 && st_cur.zram_max == 0)) {
-			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (need memcomp evictions/refaults AND zram0 fallback)\n");
+		if (!probe_ok || d_evict == 0 || d_refault == 0 ||
+		    (d_pswpout == 0 && st_cur.zram_max == 0)) {
+			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (need single-VMA mixed memcomp+zram0 probe AND ongoing evictions/refaults/zram0)\n");
 			syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
 		}
 #else
-		if (d_evict == 0 || d_refault == 0) {
-			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (need memcomp evictions/refaults)\n");
+		if (!probe_ok || d_evict == 0 || d_refault == 0) {
+			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (need memcomp probe AND ongoing evictions/refaults)\n");
 			syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
 		}
 #endif
@@ -1767,6 +1893,7 @@ ZRAM_FAIL_LINE="$(grep -m1 -E 'QEMU-BOOT: ZRAM: (FAILED|warning)' "${LOG}" || tr
 ZRAM_SIZE_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM: /sys/block/zram0/disksize=' "${LOG}" || true)"
 MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' "${LOG}" || true)"
 SCUDO_VERDICT_LINE="$(grep -E 'SCUDO_RACE: VERDICT ' "${LOG}" | tail -n1 || true)"
+SCUDO_PROBE_LINE="$(grep -m1 -E 'SCUDO_RACE: MIXED_VMA_PROBE ' "${LOG}" || true)"
 SCUDO_FINAL_LINE="$(grep -E 'SCUDO_RACE: FINAL ' "${LOG}" | tail -n1 || true)"
 SCUDO_MISMATCH_LINE="$(grep -m1 -E 'SCUDO_RACE: MISMATCH ' "${LOG}" || true)"
 KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" || true)"
@@ -1822,6 +1949,7 @@ KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" ||
 	if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
 		echo "scudo_race arm: ${QEMU_SCUDO_ARM} (workers=${QEMU_SCUDO_WORKERS}, seconds=${QEMU_SCUDO_SECONDS}, zram_mib=${QEMU_SCUDO_ZRAM_MIB}, pressure_mib=${QEMU_SCUDO_PRESSURE_MIB}, thp=${QEMU_SCUDO_THP})"
 		echo "scudo_race verdict: ${SCUDO_VERDICT_LINE:-<incomplete/timeout>}"
+		echo "scudo_race probe: ${SCUDO_PROBE_LINE:-<none>}"
 		echo "scudo_race final: ${SCUDO_FINAL_LINE:-<none>}"
 		if [ -n "${SCUDO_MISMATCH_LINE}" ]; then
 			echo "scudo_race first mismatch: ${SCUDO_MISMATCH_LINE}"
@@ -1862,6 +1990,9 @@ if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
 fi
 if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
 	report "  scudo_race: arm=${QEMU_SCUDO_ARM} verdict=${SCUDO_VERDICT_LINE:-<incomplete>}"
+	if [ -n "${SCUDO_PROBE_LINE}" ]; then
+		report "  ${SCUDO_PROBE_LINE}"
+	fi
 	if [ -n "${SCUDO_FINAL_LINE}" ]; then
 		report "  ${SCUDO_FINAL_LINE}"
 	fi
@@ -1906,6 +2037,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
 			echo "| scudo_race arm | \`${QEMU_SCUDO_ARM}\` |"
 			echo "| scudo_race verdict | \`${SCUDO_VERDICT_LINE:-incomplete}\` |"
+			if [ -n "${SCUDO_PROBE_LINE}" ]; then
+				echo "| scudo_race probe | \`${SCUDO_PROBE_LINE}\` |"
+			fi
 			if [ -n "${SCUDO_FINAL_LINE}" ]; then
 				echo "| scudo_race final | \`${SCUDO_FINAL_LINE}\` |"
 			fi
