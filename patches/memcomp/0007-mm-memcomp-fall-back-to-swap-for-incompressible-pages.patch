@@ -1,0 +1,58 @@
+Fall back to the swap path for pages memcomp marked incompressible.
+
+memcomp_rollback_folio() marks a folio incompressible when the store fails
+with -E2BIG and the folio still holds the contents it was hashed with.  The
+reclaim hook dropped that state and reserved every eligible anon folio
+again, so such a page was unmapped and handed to the compressor on every
+reclaim pass and never reached add_to_swap(): under pressure that is a
+livelock that burns CPU in the compressor while zram stays idle.
+
+Skip the reservation when memcomp_folio_incompressible() says the folio is
+still the one that failed, count the skip (MEMCOMP_ANON_INCOMPRESSIBLE_SKIP
+is already wired to memcomp_incompressible_folio_skip_pages and its sysfs
+stat), and let the normal swap path take the folio.  A folio written to
+since loses the mark in memcomp_folio_incompressible() and is compressed
+again as before.
+
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2231,20 +2231,25 @@
+ #ifdef CONFIG_MEMCOMP
+ 			if (!folio_test_swapcache(folio) && memcomp_available() &&
+ 			    (sc->gfp_mask & __GFP_IO) &&
+-			    memcomp_reserve_eligible(folio) &&
+-			    memcomp_reserve(folio)) {
+-				memcomp_reserved = true;
+-				memcomp_defer_room(&mc_deferred, nr_pages);
+-				memcomp_source = current_is_kswapd() ?
+-					MEMCOMP_RECLAIM_KSWAPD :
+-					MEMCOMP_RECLAIM_DIRECT;
+-				memcomp_ctx = memcomp_reclaim_ctx_get(nr_pages,
+-								      memcomp_source);
+-				if (!memcomp_ctx) {
+-					memcomp_rollback_folio(folio);
+-					memcomp_reserved = false;
+-				} else {
+-					goto anon_backing_ready;
++			    memcomp_reserve_eligible(folio)) {
++				if (memcomp_folio_incompressible(folio))
++					memcomp_count_anon_fail(
++						MEMCOMP_ANON_INCOMPRESSIBLE_SKIP,
++						nr_pages);
++				else if (memcomp_reserve(folio)) {
++					memcomp_reserved = true;
++					memcomp_defer_room(&mc_deferred, nr_pages);
++					memcomp_source = current_is_kswapd() ?
++						MEMCOMP_RECLAIM_KSWAPD :
++						MEMCOMP_RECLAIM_DIRECT;
++					memcomp_ctx = memcomp_reclaim_ctx_get(nr_pages,
++										memcomp_source);
++					if (!memcomp_ctx) {
++						memcomp_rollback_folio(folio);
++						memcomp_reserved = false;
++					} else {
++						goto anon_backing_ready;
++					}
+ 				}
+ 			}
+ #endif

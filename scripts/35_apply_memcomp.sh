@@ -112,6 +112,19 @@ if [ -n "${MEMCOMP_PATCH_SKIP:-}" ]; then
 	PATCHES=("${KEPT[@]}")
 fi
 
+# 0007 patches the reclaim branch 0003 adds, so a diagnostic subset that
+# leaves 0003 out (MEMCOMP_PATCH_SKIP=0003) cannot carry 0007 either.
+if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0003-'; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		case "${p##*/}" in
+		0007-*) log "diagnostic: skipping ${p##*/} (it patches code 0003 adds)" ;;
+		*) KEPT+=("${p}") ;;
+		esac
+	done
+	PATCHES=("${KEPT[@]}")
+fi
+
 # mm/memcomp/ is a new directory: git apply creates the missing directories,
 # plain patch(1) does not.  The fetched tree is a git clone, so prefer git
 # apply and fall back to mkdir + patch for a non-git source tree.
@@ -125,13 +138,14 @@ else
 	APPLY_CHECK=(patch -p1 --dry-run -d "${KDIR}" -F 3)
 fi
 
+# Check and apply one patch at a time.  A later patch may edit code that an
+# earlier patch of the series added (0007 extends the memcomp branch in
+# shrink_folio_list() that 0003 introduces), so checking the whole series
+# against the pristine tree before applying any of it would reject 0007.
 for p in "${PATCHES[@]}"; do
 	log "checking ${p##*/}"
 	"${APPLY_CHECK[@]}" <"${p}" \
 		|| die "${p##*/} does not apply: the tree is not the expected vendor 6.6.144 base"
-done
-
-for p in "${PATCHES[@]}"; do
 	log "applying ${p##*/}"
 	"${APPLY[@]}" <"${p}" || die "cannot apply ${p##*/}"
 done
