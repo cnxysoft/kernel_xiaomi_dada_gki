@@ -536,6 +536,7 @@ static volatile u64 g_madvise_ok;
 static volatile u64 g_madvise_err;
 static volatile u64 g_pressure_sweeps;
 static volatile u64 g_compact_triggers;
+static volatile u64 g_max_iter_ms;
 static volatile u32 g_log_lock;
 
 static void log_lock(void)
@@ -572,6 +573,38 @@ static u64 now_secs(void)
 	if (syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)ts, 0, 0, 0, 0) != 0)
 		return 0;
 	return (u64)ts[0];
+}
+
+static u64 now_ms(void)
+{
+	long ts[2];
+
+	ts[0] = 0;
+	ts[1] = 0;
+	if (syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)ts, 0, 0, 0, 0) != 0)
+		return 0;
+	return (u64)ts[0] * 1000UL + (u64)ts[1] / 1000000UL;
+}
+
+static void record_max_u64(volatile u64 *dst, u64 v)
+{
+	u64 cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
+
+	while (v > cur && !__atomic_compare_exchange_n(dst, &cur, v, 1,
+						       __ATOMIC_RELAXED,
+						       __ATOMIC_RELAXED))
+		;
+}
+
+static void write_fixed2(u64 x100)
+{
+	u64 frac = x100 % 100;
+
+	write_num(x100 / 100);
+	write_all(".");
+	if (frac < 10)
+		write_all("0");
+	write_num(frac);
 }
 
 static long write_file_str(const char *path, const char *s)
@@ -671,16 +704,82 @@ struct scudo_stats_snap {
 	u64 raw_reject;
 	u64 incomp_marked;
 	u64 incomp_skip;
+	u64 anon_finish_fail;
 	u64 zram_orig;
 	u64 zram_max;
 	u64 pswpout;
 	u64 pswpin;
+	u64 pgscan_anon;
+	u64 pgsteal_anon;
 	u64 pgsteal_kswapd;
 	u64 pgsteal_direct;
 	u64 compact_scanned;
 	u64 pgmigrate_ok;
 	u64 pgmigrate_fail;
+	u64 psi_some_avg10_x100;
+	u64 psi_some_total;
+	u64 psi_full_avg10_x100;
+	u64 psi_full_total;
 };
+
+static u64 parse_fixed2_at(const char *p)
+{
+	u64 whole = 0, frac = 0;
+	int fdigits = 0;
+
+	while (*p >= '0' && *p <= '9') {
+		whole = whole * 10 + (u64)(*p - '0');
+		p++;
+	}
+	if (*p == '.') {
+		p++;
+		while (*p >= '0' && *p <= '9' && fdigits < 2) {
+			frac = frac * 10 + (u64)(*p - '0');
+			fdigits++;
+			p++;
+		}
+	}
+	while (fdigits < 2) {
+		frac *= 10;
+		fdigits++;
+	}
+	return whole * 100 + frac;
+}
+
+static void parse_psi_line(const char *line, u64 *avg10_x100, u64 *total)
+{
+	const char *p = line;
+
+	while (*p && *p != '\n') {
+		if (p[0] == 'a' && p[1] == 'v' && p[2] == 'g' &&
+		    p[3] == '1' && p[4] == '0' && p[5] == '=') {
+			*avg10_x100 = parse_fixed2_at(p + 6);
+		} else if (p[0] == 't' && p[1] == 'o' && p[2] == 't' &&
+			   p[3] == 'a' && p[4] == 'l' && p[5] == '=') {
+			*total = parse_u64_at(p + 6);
+		}
+		p++;
+	}
+}
+
+static void read_psi_mem(struct scudo_stats_snap *st)
+{
+	char buf[512];
+	const char *p = buf;
+
+	if (read_file_buf("/proc/pressure/memory", buf, sizeof(buf)) <= 0)
+		return;
+	while (*p) {
+		if (p[0] == 's' && p[1] == 'o' && p[2] == 'm' && p[3] == 'e' && p[4] == ' ')
+			parse_psi_line(p + 5, &st->psi_some_avg10_x100, &st->psi_some_total);
+		else if (p[0] == 'f' && p[1] == 'u' && p[2] == 'l' && p[3] == 'l' && p[4] == ' ')
+			parse_psi_line(p + 5, &st->psi_full_avg10_x100, &st->psi_full_total);
+		while (*p && *p != '\n')
+			p++;
+		if (*p == '\n')
+			p++;
+	}
+}
 
 static void read_vmstat_swap(struct scudo_stats_snap *st)
 {
@@ -709,6 +808,8 @@ static void read_vmstat_swap(struct scudo_stats_snap *st)
 		buf[last_nl] = 0;
 		parse_key_u64(buf, "pswpout ", &st->pswpout);
 		parse_key_u64(buf, "pswpin ", &st->pswpin);
+		parse_key_u64(buf, "pgscan_anon ", &st->pgscan_anon);
+		parse_key_u64(buf, "pgsteal_anon ", &st->pgsteal_anon);
 		parse_key_u64(buf, "pgsteal_kswapd ", &st->pgsteal_kswapd);
 		parse_key_u64(buf, "pgsteal_direct ", &st->pgsteal_direct);
 		parse_key_u64(buf, "compact_migrate_scanned ", &st->compact_scanned);
@@ -746,6 +847,7 @@ static void read_stats_snap(struct scudo_stats_snap *st)
 		parse_key_u64(buf, "raw_reject ", &st->raw_reject);
 		parse_key_u64(buf, "incompressible_marked_pages ", &st->incomp_marked);
 		parse_key_u64(buf, "incompressible_folio_skip_pages ", &st->incomp_skip);
+		parse_key_u64(buf, "anon_finish_fail_pages ", &st->anon_finish_fail);
 	}
 	if (read_file_buf("/sys/block/zram0/mm_stat", buf, sizeof(buf)) > 0) {
 		const char *p = buf;
@@ -761,6 +863,7 @@ static void read_stats_snap(struct scudo_stats_snap *st)
 		st->zram_max = parse_u64_at(p);
 	}
 	read_vmstat_swap(st);
+	read_psi_mem(st);
 }
 
 static void dump_stats_snap(const char *tag, const struct scudo_stats_snap *st)
@@ -1193,6 +1296,7 @@ static void scudo_worker_fn(void *arg)
 		u64 b;
 		u8 *raw, *base, *commit;
 		u64 sub;
+		u64 iter_t0 = now_ms();
 
 		iter++;
 		/* Phase A: persistent hot-page pending-window / torn-write race. */
@@ -1324,6 +1428,11 @@ static void scudo_worker_fn(void *arg)
 
 		__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
 		syscall6(SYS_munmap, (long)raw, (long)SCUDO_ALIGN_SPAN, 0, 0, 0, 0);
+		{
+			u64 iter_dt = now_ms() - iter_t0;
+
+			record_max_u64(&g_max_iter_ms, iter_dt);
+		}
 		__atomic_add_fetch(&slot->scudo_iters, 1, __ATOMIC_RELAXED);
 	}
 
@@ -1626,6 +1735,9 @@ static void scudo_race_child(void)
 
 	start = now_secs();
 	last_hb = start;
+	{
+		u64 peak_some_x100 = 0, peak_full_x100 = 0;
+
 	for (;;) {
 		u64 now = now_secs();
 		u64 elapsed = (now >= start) ? (now - start) : 0;
@@ -1634,6 +1746,16 @@ static void scudo_race_child(void)
 			break;
 		if (elapsed >= (u64)SCUDO_SECONDS)
 			break;
+		{
+			struct scudo_stats_snap psi_s;
+
+			memset(&psi_s, 0, sizeof(psi_s));
+			read_psi_mem(&psi_s);
+			if (psi_s.psi_some_avg10_x100 > peak_some_x100)
+				peak_some_x100 = psi_s.psi_some_avg10_x100;
+			if (psi_s.psi_full_avg10_x100 > peak_full_x100)
+				peak_full_x100 = psi_s.psi_full_avg10_x100;
+		}
 		if (now - last_hb >= 15) {
 			u64 siters = 0, hiters = 0;
 
@@ -1656,8 +1778,14 @@ static void scudo_race_child(void)
 			write_num(__atomic_load_n(&g_madvise_ok, __ATOMIC_RELAXED));
 			write_all(" sweeps=");
 			write_num(__atomic_load_n(&g_pressure_sweeps, __ATOMIC_RELAXED));
+			write_all(" psi_some=");
+			write_fixed2(st_cur.psi_some_avg10_x100);
+			write_all(" peak_some=");
+			write_fixed2(peak_some_x100);
+			write_all(" max_iter_ms=");
+			write_num(__atomic_load_n(&g_max_iter_ms, __ATOMIC_RELAXED));
 			write_all(" mismatches=");
-			write_num(__atomic_load_n(&g_mismatches, __ATOMIC_RELAXED));
+			write_num(__atomic_load_n(&g_mismatches, __ATOMIC_ACQUIRE));
 			write_all("\n");
 			dump_stats_snap("hb", &st_cur);
 			log_unlock();
@@ -1680,12 +1808,18 @@ static void scudo_race_child(void)
 		u64 d_evict, d_evict_pg, d_refault, d_refault_pg;
 		u64 d_reject, d_incomp_skip, d_pswpout, d_pswpin;
 		u64 d_compact_scan, d_pgmig_ok, d_pgmig_fail, mis;
+		u64 d_psi_some_us, d_psi_full_us, d_finish_fail;
+		u64 d_pgscan_anon, d_pgsteal_anon, d_pgsteal_dir, d_pgsteal_ksw;
 
 		for (w = 0; w < nworkers; w++) {
 			siters += __atomic_load_n(&g_slots[w].scudo_iters, __ATOMIC_RELAXED);
 			hiters += __atomic_load_n(&g_slots[w].hot_iters, __ATOMIC_RELAXED);
 		}
 		read_stats_snap(&st_cur);
+		if (st_cur.psi_some_avg10_x100 > peak_some_x100)
+			peak_some_x100 = st_cur.psi_some_avg10_x100;
+		if (st_cur.psi_full_avg10_x100 > peak_full_x100)
+			peak_full_x100 = st_cur.psi_full_avg10_x100;
 		d_evict = (st_cur.evictions >= st_before.evictions) ?
 			  (st_cur.evictions - st_before.evictions) : st_cur.evictions;
 		d_evict_pg = (st_cur.evictions_pages >= st_before.evictions_pages) ?
@@ -1708,9 +1842,51 @@ static void scudo_race_child(void)
 			     (st_cur.pgmigrate_ok - st_before.pgmigrate_ok) : st_cur.pgmigrate_ok;
 		d_pgmig_fail = (st_cur.pgmigrate_fail >= st_before.pgmigrate_fail) ?
 			       (st_cur.pgmigrate_fail - st_before.pgmigrate_fail) : st_cur.pgmigrate_fail;
+		d_psi_some_us = (st_cur.psi_some_total >= st_before.psi_some_total) ?
+				(st_cur.psi_some_total - st_before.psi_some_total) : st_cur.psi_some_total;
+		d_psi_full_us = (st_cur.psi_full_total >= st_before.psi_full_total) ?
+				(st_cur.psi_full_total - st_before.psi_full_total) : st_cur.psi_full_total;
+		d_finish_fail = (st_cur.anon_finish_fail >= st_before.anon_finish_fail) ?
+				(st_cur.anon_finish_fail - st_before.anon_finish_fail) : st_cur.anon_finish_fail;
+		d_pgscan_anon = (st_cur.pgscan_anon >= st_before.pgscan_anon) ?
+				(st_cur.pgscan_anon - st_before.pgscan_anon) : st_cur.pgscan_anon;
+		d_pgsteal_anon = (st_cur.pgsteal_anon >= st_before.pgsteal_anon) ?
+				 (st_cur.pgsteal_anon - st_before.pgsteal_anon) : st_cur.pgsteal_anon;
+		d_pgsteal_dir = (st_cur.pgsteal_direct >= st_before.pgsteal_direct) ?
+				(st_cur.pgsteal_direct - st_before.pgsteal_direct) : st_cur.pgsteal_direct;
+		d_pgsteal_ksw = (st_cur.pgsteal_kswapd >= st_before.pgsteal_kswapd) ?
+				(st_cur.pgsteal_kswapd - st_before.pgsteal_kswapd) : st_cur.pgsteal_kswapd;
 		mis = __atomic_load_n(&g_mismatches, __ATOMIC_ACQUIRE);
 
 		log_lock();
+		write_all("SCUDO_RACE: PSI peak_some_avg10=");
+		write_fixed2(peak_some_x100);
+		write_all(" peak_full_avg10=");
+		write_fixed2(peak_full_x100);
+		write_all(" delta_some_total_us=");
+		write_num(d_psi_some_us);
+		write_all(" delta_full_total_us=");
+		write_num(d_psi_full_us);
+		write_all(" max_iter_ms=");
+		write_num(__atomic_load_n(&g_max_iter_ms, __ATOMIC_RELAXED));
+		write_all(" delta_pgscan_anon=");
+		write_num(d_pgscan_anon);
+		write_all(" delta_pgsteal_anon=");
+		write_num(d_pgsteal_anon);
+		write_all(" delta_pgsteal_direct=");
+		write_num(d_pgsteal_dir);
+		write_all(" delta_pgsteal_kswapd=");
+		write_num(d_pgsteal_ksw);
+		write_all(" delta_anon_finish_fail=");
+		write_num(d_finish_fail);
+		write_all(" delta_evictions=");
+		write_num(d_evict);
+		write_all(" delta_refaults=");
+		write_num(d_refault);
+		write_all(" delta_pswpout=");
+		write_num(d_pswpout);
+		write_all("\n");
+		dump_file_inline("psi_memory", "/proc/pressure/memory");
 		write_all("SCUDO_RACE: FINAL scudo_iters=");
 		write_num(siters);
 		write_all(" hot_iters=");
@@ -1794,6 +1970,7 @@ static void scudo_race_child(void)
 #endif
 		write_all("SCUDO_RACE: VERDICT PASS\n");
 		syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+	}
 	}
 }
 
@@ -2045,6 +2222,7 @@ ZRAM_SIZE_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM: /sys/block/zram0/disksize=' "${L
 MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' "${LOG}" || true)"
 SCUDO_VERDICT_LINE="$(grep -E 'SCUDO_RACE: VERDICT ' "${LOG}" | tail -n1 || true)"
 SCUDO_PROBE_LINE="$(grep -m1 -E 'SCUDO_RACE: MIXED_VMA_PROBE ' "${LOG}" || true)"
+SCUDO_PSI_LINE="$(grep -E 'SCUDO_RACE: PSI ' "${LOG}" | tail -n1 || true)"
 SCUDO_FINAL_LINE="$(grep -E 'SCUDO_RACE: FINAL ' "${LOG}" | tail -n1 || true)"
 SCUDO_MISMATCH_LINE="$(grep -m1 -E 'SCUDO_RACE: MISMATCH ' "${LOG}" || true)"
 KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" || true)"
@@ -2101,6 +2279,7 @@ KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" ||
 		echo "scudo_race arm: ${QEMU_SCUDO_ARM} (workers=${QEMU_SCUDO_WORKERS}, seconds=${QEMU_SCUDO_SECONDS}, zram_mib=${QEMU_SCUDO_ZRAM_MIB}, pressure_mib=${QEMU_SCUDO_PRESSURE_MIB}, thp=${QEMU_SCUDO_THP})"
 		echo "scudo_race verdict: ${SCUDO_VERDICT_LINE:-<incomplete/timeout>}"
 		echo "scudo_race probe: ${SCUDO_PROBE_LINE:-<none>}"
+		echo "scudo_race psi: ${SCUDO_PSI_LINE:-<none>}"
 		echo "scudo_race final: ${SCUDO_FINAL_LINE:-<none>}"
 		if [ -n "${SCUDO_MISMATCH_LINE}" ]; then
 			echo "scudo_race first mismatch: ${SCUDO_MISMATCH_LINE}"
