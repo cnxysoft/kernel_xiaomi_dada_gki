@@ -1,0 +1,60 @@
+Wire the memcomp migration hook into migrate_folio_extra().
+
+A memcomp folio stays on the LRU after its payload is stored, with mapcount
+0, refcount 1 + nr_pages and no swapcache flag, so compaction's
+isolate_migratepages_block() accepts it (anon: folio_mapping() is NULL and
+its extra-reference check passes).  Migration then succeeds through
+folio_migrate_mapping()'s !mapping branch, which copies the mapping and
+swapbacked state but not folio->swap: the destination loses the reserved
+token, so the incompressible mark and the reserved-owner accounting are
+lost, while the record keeps member->owner_folio pointing at the source
+folio that is about to be freed.  memcomp_migrate_folio() returning
+-EAGAIN (the record cannot be moved, or the folio geometry does not match)
+exists to abort migration, but without this hook it has no caller at all.
+
+6.6 has no __migrate_folio(); both the anonymous migrate_folio() path
+(move_to_new_folio() -> migrate_folio()) and the file a_ops->migrate_folio
+callbacks land in migrate_folio_extra(), so one mount point covers them.
+Call memcomp_migrate_folio() before folio_migrate_mapping(): a negative
+return aborts before anything is frozen or copied, and the tri-state
+contract is respected - 0 is a no-op, 1 means the owner moved and a later
+failure must undo it.  On a failed folio_migrate_mapping() (-EAGAIN from
+its refcount precondition) roll the handoff back with
+memcomp_migrate_folio_rollback(), otherwise the destination keeps an owner
+that still points into the source folio.
+
+The block is under CONFIG_MEMCOMP, like the hook 0003 adds to vmscan.c, so
+a CONFIG_MEMCOMP=n build is unchanged.  The include it relies on is the
+one 0004 adds to mm/migrate.c, so 0010 follows 0004 in the series.
+
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -709,13 +709,27 @@
+ 		struct folio *src, enum migrate_mode mode, int extra_count)
+ {
+ 	int rc;
++#ifdef CONFIG_MEMCOMP
++	int memcomp_migrated;
++#endif
+ 
+ 	BUG_ON(folio_test_writeback(src));	/* Writeback must be complete */
+ 
++#ifdef CONFIG_MEMCOMP
++	memcomp_migrated = memcomp_migrate_folio(dst, src);
++	if (memcomp_migrated < 0)
++		return memcomp_migrated;
++#endif
++
+ 	rc = folio_migrate_mapping(mapping, dst, src, extra_count);
+ 
+-	if (rc != MIGRATEPAGE_SUCCESS)
++	if (rc != MIGRATEPAGE_SUCCESS) {
++#ifdef CONFIG_MEMCOMP
++		if (memcomp_migrated > 0)
++			memcomp_migrate_folio_rollback(dst, src);
++#endif
+ 		return rc;
++	}
+ 
+ 	if (mode != MIGRATE_SYNC_NO_COPY)
+ 		folio_migrate_copy(dst, src);

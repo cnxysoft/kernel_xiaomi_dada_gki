@@ -115,7 +115,8 @@ fi
 # 0007 patches the reclaim branch 0003 adds and 0009 calls the memcomp helper
 # through the include 0003 adds, so a diagnostic subset that leaves 0003 out
 # (MEMCOMP_PATCH_SKIP=0003) cannot carry either of them.  0008 edits the zap
-# branch 0004 adds.
+# branch 0004 adds, and 0010 hooks migrate_folio_extra() through the
+# <linux/memcomp.h> include 0004 adds to mm/migrate.c.
 if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0003-'; then
 	KEPT=()
 	for p in "${PATCHES[@]}"; do
@@ -131,6 +132,7 @@ if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0004-'; then
 	for p in "${PATCHES[@]}"; do
 		case "${p##*/}" in
 		0008-*) log "diagnostic: skipping ${p##*/} (it patches code 0004 adds)" ;;
+		0010-*) log "diagnostic: skipping ${p##*/} (it needs the include 0004 adds)" ;;
 		*) KEPT+=("${p}") ;;
 		esac
 	done
@@ -211,6 +213,21 @@ fi
 if [ "${LIMIT_N}" -ge 9 ] && ! skipped 0009 && ! skipped 0003; then
 	sed -n '/^static bool can_age_anon_pages/,/^}/p' "${KDIR}/mm/vmscan.c" \
 		| grep -qF 'memcomp_available' || die "the MGLRU anon aging hook (0009) missing from mm/vmscan.c"
+fi
+
+if [ "${LIMIT_N}" -ge 10 ] && ! skipped 0010 && ! skipped 0004; then
+	# Look inside migrate_folio_extra() only, and require the hook before the
+	# mapping call: a mention anywhere else in the file cannot satisfy this.
+	migrate_extra="$(sed -n '/^int migrate_folio_extra(/,/^}/p' "${KDIR}/mm/migrate.c")"
+	printf '%s\n' "${migrate_extra}" | grep -qF 'memcomp_migrate_folio(dst, src);' \
+		|| die "the migration hook (0010) missing from migrate_folio_extra()"
+	printf '%s\n' "${migrate_extra}" | grep -qF 'memcomp_migrate_folio_rollback(dst, src);' \
+		|| die "the migration rollback (0010) missing from migrate_folio_extra()"
+	printf '%s\n' "${migrate_extra}" \
+		| awk '/memcomp_migrate_folio\(dst, src\);/ { hook = NR }
+		       /rc = folio_migrate_mapping\(mapping, dst, src, extra_count\);/ { map = NR }
+		       END { exit !(hook && map && hook < map) }' \
+		|| die "the migration hook (0010) is not wired before folio_migrate_mapping()"
 fi
 
 log "memcomp integrated"
