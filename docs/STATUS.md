@@ -111,7 +111,7 @@ memcomp 输入：`use_memcomp`、`use_memcomp_patch_limit/skip/control`、
 
 | run | 分支/参数 | 结果 |
 | --- | --- | --- |
-| `48493932113` | main `91d0417` `-f use_memcomp=true -f use_lz4kd=true` | 见本表后续补充 |
+| `48493932113` | main `91d0417` `-f use_memcomp=true -f use_lz4kd=true` | ✅ boot `9efe1cff…`、v4、AVB OK、`CONFIG_MEMCOMP=y`+`CONFIG_ZRAM=y` |
 | `48485310821` | `feat/memcomp-race-qemu` `coexist_compact`（0007–0010） | ✅ PASS，0 mismatch，迁移 81,605 页 |
 | `48489849697` | 同上但 `use_memcomp_patch_skip=0010` | ✅ PASS，0 mismatch，迁移 57,760 页 |
 | `48482038634` | `fix/memcomp-migrate-hook`（10 补丁） | ✅ 13m17s |
