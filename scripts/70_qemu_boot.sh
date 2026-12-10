@@ -1911,13 +1911,42 @@ static void scudo_race_test(void)
 #define ZAP_POLL_SECS    5UL
 #define ZAP_REPORT_MAX   8UL   /* detailed mismatch lines */
 
+#define SYS_ioctl 29
+#define SYS_umount2 39
 #define SYS_ftruncate 46
 #define SYS_fallocate 47
+#define SYS_pwrite64 68
 #define O_CREAT 0100
+/* AArch64-specific O_DIRECT (arch/arm64/include/uapi/asm/fcntl.h: 0200000). */
+#define O_DIRECT 0200000
+#define MAP_SHARED 1
+#define S_IFBLK 0060000
 #define FALLOC_FL_KEEP_SIZE 0x01
 #define FALLOC_FL_PUNCH_HOLE 0x02
+#define LOOP_SET_FD 0x4C00
+#define LOOP_CLR_FD 0x4C01
+#define LOOP0_DEV ((7L << 8) | 0L)
+#define EEXIST 17
+#define ZAP_EXT4_IMG_SIZE (16UL * 1024UL * 1024UL)
+#define ZAP_FILE_FILL_BYTE 0x55
+#define ZAP_DIO_WRITE_BYTE 0xAA
+
+static u8 zap_copy_buf[65536];
 
 static void zap_die(const char *what) __attribute__((noreturn));
+static void zap_die_rc(const char *what, long rc) __attribute__((noreturn));
+
+static void zap_write_hex_byte(u8 b)
+{
+	static const char hex[] = "0123456789abcdef";
+	char out[4];
+
+	out[0] = '0';
+	out[1] = 'x';
+	out[2] = hex[(b >> 4) & 0xf];
+	out[3] = hex[b & 0xf];
+	syscall6(SYS_write, 1, (long)out, 4, 0, 0, 0);
+}
 
 static u64 zap_mix64(u64 x)
 {
@@ -2054,6 +2083,58 @@ static void zap_die(const char *what)
 	syscall6(SYS_exit_group, 12, 0, 0, 0, 0, 0);
 	for (;;)
 		sleep_secs(3600);
+}
+
+static void zap_die_rc(const char *what, long rc)
+{
+	write_all("ZAP_COWS: VERDICT INVALID (");
+	write_all(what);
+	write_all(" rc=");
+	if (rc < 0) {
+		write_all("-");
+		write_num((unsigned long)(-rc));
+	} else {
+		write_num((unsigned long)rc);
+	}
+	write_all(")\n");
+	syscall6(SYS_exit_group, 12, 0, 0, 0, 0, 0);
+	for (;;)
+		sleep_secs(3600);
+}
+
+/* Entry 1 check: mm/memory-failure.c:1734 unmap_and_kill() calls
+ * unmap_mapping_range(..., 0), which is both gated by CONFIG_MEMORY_FAILURE
+ * (not set in our GKI/vendor config) and restricted to dev_pagemap/DAX pages.
+ * Probe debugfs hwpoison here so the guest log records runtime reachability. */
+static void zap_probe_hwpoison(void)
+{
+	long mrc, fd;
+
+	zap_setup_sysfs();
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/sys/kernel", 0755, 0, 0, 0);
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/sys/kernel/debug", 0755, 0, 0, 0);
+	mrc = syscall6(SYS_mount, (long)"debugfs", (long)"/sys/kernel/debug",
+		       (long)"debugfs", 0, 0, 0);
+	fd = syscall6(SYS_openat, AT_FDCWD,
+		      (long)"/sys/kernel/debug/hwpoison/corrupt-pfn",
+		      O_WRONLY, 0, 0, 0);
+	write_all("ZAP_COWS: HWPOISON_PROBE debugfs_mount_rc=");
+	if (mrc < 0) {
+		write_all("-");
+		write_num((unsigned long)(-mrc));
+	} else {
+		write_num((unsigned long)mrc);
+	}
+	write_all(" corrupt_pfn_rc=");
+	if (fd < 0) {
+		write_all("-");
+		write_num((unsigned long)(-fd));
+		write_all(" reachable=no\n");
+	} else {
+		write_num((unsigned long)fd);
+		write_all(" reachable=yes\n");
+		syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	}
 }
 
 static int zap_stat_read(u64 *stored, u64 *compr, u64 *pool)
@@ -2367,31 +2448,304 @@ static void zap_cows_child(void)
 	write_all("\n");
 
 	if (unpunched != 0) {
-		write_all("ZAP_COWS: VERDICT INVALID (the untouched half changed too, the test itself is broken)\n");
+		write_all("ZAP_COWS: CASE=tmpfs_punch VERDICT INVALID (the untouched half changed too, the test itself is broken)\n");
 		code = 12;
 	} else if (punched != 0) {
-		write_all("ZAP_COWS: VERDICT BUG_REPRODUCED (the even_cows=false zap dropped memcomp COW pages)\n");
+		write_all("ZAP_COWS: CASE=tmpfs_punch VERDICT BUG_REPRODUCED (the even_cows=false zap dropped memcomp COW pages)\n");
 		code = 10;
 	} else {
-		write_all("ZAP_COWS: VERDICT PASS_PRESERVED (memcomp COW pages survived the even_cows=false zap)\n");
+		write_all("ZAP_COWS: CASE=tmpfs_punch VERDICT PASS_PRESERVED (memcomp COW pages survived the even_cows=false zap)\n");
 		code = 0;
 	}
 	syscall6(SYS_exit_group, (long)code, 0, 0, 0, 0, 0);
 }
 
-static void zap_cows_test(void)
+/* Copy /ext4.img from initramfs (ramfs) onto tmpfs so the built-in loop
+ * driver (CONFIG_BLK_DEV_LOOP=y) gets a shmem backing file. */
+static void zap_copy_ext4_img(const char *src, const char *dst)
+{
+	long sfd, dfd, total = 0;
+
+	sfd = syscall6(SYS_openat, AT_FDCWD, (long)src, O_RDONLY, 0, 0, 0);
+	if (sfd < 0)
+		zap_die_rc("odirect: open /ext4.img failed", sfd);
+	dfd = syscall6(SYS_openat, AT_FDCWD, (long)dst, O_RDWR | O_CREAT, 0600, 0, 0);
+	if (dfd < 0)
+		zap_die_rc("odirect: create tmpfs ext4.img failed", dfd);
+	for (;;) {
+		long n = syscall6(SYS_read, sfd, (long)zap_copy_buf,
+				  (long)sizeof(zap_copy_buf), 0, 0, 0);
+		long off = 0;
+
+		if (n < 0)
+			zap_die_rc("odirect: read /ext4.img failed", n);
+		if (n == 0)
+			break;
+		while (off < n) {
+			long w = syscall6(SYS_write, dfd, (long)(zap_copy_buf + off),
+					  n - off, 0, 0, 0);
+			if (w <= 0)
+				zap_die_rc("odirect: write tmpfs ext4.img failed", w);
+			off += w;
+		}
+		total += n;
+	}
+	syscall6(SYS_close, sfd, 0, 0, 0, 0, 0);
+	syscall6(SYS_close, dfd, 0, 0, 0, 0, 0);
+	if ((unsigned long)total != ZAP_EXT4_IMG_SIZE)
+		zap_die_rc("odirect: unexpected ext4.img size", total);
+}
+
+/* Entry 2 check: invalidate_inode_pages2_range() (mm/truncate.c:698), reached
+ * from userspace via an O_DIRECT write (mm/filemap.c:2878 kiocb_invalidate_pages
+ * <- fs/iomap/direct-io.c <- ext4_dio_write_iter).
+ *
+ * Crucial detail: invalidate_inode_pages2_range() only invokes
+ * unmap_mapping_pages(mapping, indices[i], ..., false) when at least one
+ * page-cache folio in the written range has folio_mapped(folio) == true.
+ * We hold a separate MAP_SHARED PROT_READ mapping (ro_base) of the same file
+ * and fault its pages in so index 0 is resident and mapped in the file's
+ * page cache; meanwhile base (MAP_PRIVATE) holds 1024 private COW pages pushed
+ * into memcomp via MADV_PAGEOUT.  An O_DIRECT pwrite of 0xAA over the first
+ * half (2 MiB) must invalidate ro_base (so ro_base[0] reads back 0xAA) while
+ * leaving base's private COW pages intact (even_cows=false). */
+static void zap_cows_odirect_child(void)
+{
+	long loop_fd, img_fd, fd, dio_fd, m_ro, m_priv, m_dio, ret;
+	const volatile u8 *ro_base;
+	u8 *base, *dio_buf;
+	u64 i, stored_pages, code;
+	unsigned long written = 0, punched = 0, unpunched = 0, reported = 0;
+	u8 r0, r511, r512;
+
+	write_all("ZAP_COWS: CASE=ext4_odirect start (ext4 on built-in loop0 + O_DIRECT pwrite)\n");
+	zap_setup_sysfs();
+
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/qext", 0755, 0, 0, 0);
+	ret = syscall6(SYS_mount, (long)"tmpfs", (long)"/qext", (long)"tmpfs",
+		       0, (long)"size=64m", 0);
+	if (ret != 0)
+		zap_die_rc("odirect: mount tmpfs /qext failed", ret);
+
+	zap_copy_ext4_img("/ext4.img", "/qext/ext4.img");
+
+	ret = syscall6(SYS_mknodat, AT_FDCWD, (long)"/dev/loop0",
+		       S_IFBLK | 0600, LOOP0_DEV, 0, 0);
+	if (ret < 0 && ret != -EEXIST)
+		zap_die_rc("odirect: mknod /dev/loop0 failed", ret);
+
+	loop_fd = syscall6(SYS_openat, AT_FDCWD, (long)"/dev/loop0", O_RDWR, 0, 0, 0);
+	if (loop_fd < 0)
+		zap_die_rc("odirect: open /dev/loop0 failed", loop_fd);
+
+	img_fd = syscall6(SYS_openat, AT_FDCWD, (long)"/qext/ext4.img", O_RDWR, 0, 0, 0);
+	if (img_fd < 0)
+		zap_die_rc("odirect: open /qext/ext4.img failed", img_fd);
+
+	ret = syscall6(SYS_ioctl, loop_fd, LOOP_SET_FD, img_fd, 0, 0, 0);
+	if (ret != 0)
+		zap_die_rc("odirect: ioctl(LOOP_SET_FD) failed", ret);
+	syscall6(SYS_close, img_fd, 0, 0, 0, 0, 0);
+
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/qext/mnt", 0755, 0, 0, 0);
+	ret = syscall6(SYS_mount, (long)"/dev/loop0", (long)"/qext/mnt",
+		       (long)"ext4", 0, 0, 0);
+	if (ret != 0)
+		zap_die_rc("odirect: mount ext4 on /qext/mnt failed", ret);
+	write_all("ZAP_COWS: ODIRECT ext4 mounted at /qext/mnt via /dev/loop0\n");
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/qext/mnt/cow",
+		      O_RDWR | O_CREAT, 0600, 0, 0);
+	if (fd < 0)
+		zap_die_rc("odirect: open /qext/mnt/cow failed", fd);
+
+	/* Preallocate and initialize all 4 MiB on disk with 0x55 so O_DIRECT
+	 * hits pure overwrite (no unwritten extent conversion) and populates
+	 * the file's page cache cleanly. */
+	memset(zap_copy_buf, ZAP_FILE_FILL_BYTE, sizeof(zap_copy_buf));
+	while (written < ZAP_TOTAL_SIZE) {
+		unsigned long chunk = ZAP_TOTAL_SIZE - written;
+		long w;
+
+		if (chunk > sizeof(zap_copy_buf))
+			chunk = sizeof(zap_copy_buf);
+		w = syscall6(SYS_write, fd, (long)zap_copy_buf, (long)chunk, 0, 0, 0);
+		if (w <= 0)
+			zap_die_rc("odirect: buffered seed write failed", w);
+		written += (unsigned long)w;
+	}
+	ret = syscall6(SYS_fsync, fd, 0, 0, 0, 0, 0);
+	if (ret != 0)
+		zap_die_rc("odirect: fsync seed file failed", ret);
+
+	/* Shared read-only view keeps file page-cache folios mapped so
+	 * invalidate_inode_pages2_range() sees folio_mapped(folio) == true. */
+	m_ro = syscall6(SYS_mmap, 0, (long)ZAP_TOTAL_SIZE, PROT_READ,
+			MAP_SHARED, fd, 0);
+	if (m_ro < 0)
+		zap_die_rc("odirect: mmap(MAP_SHARED, PROT_READ) failed", m_ro);
+	ro_base = (const volatile u8 *)m_ro;
+	for (i = 0; i < ZAP_TOTAL_PAGES; i++) {
+		if (ro_base[i * ZAP_PAGE_SIZE] != ZAP_FILE_FILL_BYTE)
+			zap_die("odirect: ro_base did not read seed byte 0x55");
+	}
+
+	/* Private COW view: write our compressible per-page pattern to all
+	 * 1024 pages, then page them out into memcomp. */
+	m_priv = syscall6(SYS_mmap, 0, (long)ZAP_TOTAL_SIZE, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE, fd, 0);
+	if (m_priv < 0)
+		zap_die_rc("odirect: mmap(MAP_PRIVATE) failed", m_priv);
+	base = (u8 *)m_priv;
+
+	for (i = 0; i < ZAP_TOTAL_PAGES; i++)
+		zap_fill_page(base + i * ZAP_PAGE_SIZE, i);
+	for (i = 0; i < ZAP_TOTAL_PAGES; i++) {
+		unsigned long bad_off = 0;
+
+		if (!zap_verify_page(base + i * ZAP_PAGE_SIZE, i, &bad_off))
+			zap_die("odirect: freshly written COW pattern failed verify");
+	}
+
+	zap_dump_stat("odirect_before_pageout");
+	stored_pages = zap_cover_pages(base);
+	if (stored_pages < ZAP_MIN_STORED) {
+		write_all("ZAP_COWS: CASE=ext4_odirect SKIP_NO_COVERAGE STORED=");
+		write_num((unsigned long)stored_pages);
+		write_all("\nZAP_COWS: CASE=ext4_odirect VERDICT SKIP_NO_COVERAGE\n");
+		syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
+	}
+	zap_dump_stat("odirect_after_pageout");
+
+	/* Re-touch ro_base[0] right before O_DIRECT to guarantee page 0 is
+	 * resident and folio_mapped(folio) == true. */
+	if (ro_base[0] != ZAP_FILE_FILL_BYTE)
+		zap_die("odirect: ro_base[0] changed before O_DIRECT");
+
+	dio_fd = syscall6(SYS_openat, AT_FDCWD, (long)"/qext/mnt/cow",
+			  O_RDWR | O_DIRECT, 0, 0, 0);
+	if (dio_fd < 0)
+		zap_die_rc("odirect: open(O_DIRECT) failed", dio_fd);
+
+	m_dio = syscall6(SYS_mmap, 0, (long)ZAP_HALF_SIZE, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (m_dio < 0)
+		zap_die_rc("odirect: mmap(dio_buf) failed", m_dio);
+	dio_buf = (u8 *)m_dio;
+	memset(dio_buf, ZAP_DIO_WRITE_BYTE, ZAP_HALF_SIZE);
+
+	written = 0;
+	while (written < ZAP_HALF_SIZE) {
+		long w = syscall6(SYS_pwrite64, dio_fd, (long)(dio_buf + written),
+				  (long)(ZAP_HALF_SIZE - written), (long)written,
+				  0, 0);
+		if (w <= 0)
+			zap_die_rc("odirect: pwrite64(O_DIRECT) failed", w);
+		written += (unsigned long)w;
+	}
+	write_all("ZAP_COWS: ODIRECT PWRITE offset=0 len=");
+	write_num(written);
+	write_all(" rc=0\n");
+
+	/* Positive control: ro_base must now fault back the newly written
+	 * 0xAA bytes for the first half and keep 0x55 in the untouched half,
+	 * proving invalidate_inode_pages2_range() actually unmapped and
+	 * invalidated the file page cache. */
+	r0 = ro_base[0];
+	r511 = ro_base[(ZAP_HALF_PAGES - 1) * ZAP_PAGE_SIZE];
+	r512 = ro_base[ZAP_HALF_PAGES * ZAP_PAGE_SIZE];
+	write_all("ZAP_COWS: ODIRECT RO_CHECK page0=");
+	zap_write_hex_byte(r0);
+	write_all(" page511=");
+	zap_write_hex_byte(r511);
+	write_all(" page512=");
+	zap_write_hex_byte(r512);
+	write_all("\n");
+	if (r0 != ZAP_DIO_WRITE_BYTE || r511 != ZAP_DIO_WRITE_BYTE ||
+	    r512 != ZAP_FILE_FILL_BYTE)
+		zap_die("odirect: positive control failed (shared view did not see O_DIRECT overwrite)");
+
+	for (i = 0; i < ZAP_TOTAL_PAGES; i++) {
+		unsigned long bad_off = 0;
+
+		if (zap_verify_page(base + i * ZAP_PAGE_SIZE, i, &bad_off))
+			continue;
+		if (i < ZAP_HALF_PAGES) {
+			punched++;
+			if (reported < ZAP_REPORT_MAX) {
+				u8 got = ((const volatile u8 *)base)[i * ZAP_PAGE_SIZE + bad_off];
+
+				reported++;
+				write_all("ZAP_COWS: ODIRECT MISMATCH half=written page=");
+				write_num(i);
+				write_all(" first_off=");
+				write_num(bad_off);
+				write_all(" got=");
+				zap_write_hex_byte(got);
+				write_all("\n");
+			}
+		} else {
+			unpunched++;
+			if (reported < ZAP_REPORT_MAX) {
+				u8 got = ((const volatile u8 *)base)[i * ZAP_PAGE_SIZE + bad_off];
+
+				reported++;
+				write_all("ZAP_COWS: ODIRECT MISMATCH half=untouched page=");
+				write_num(i);
+				write_all(" first_off=");
+				write_num(bad_off);
+				write_all(" got=");
+				zap_write_hex_byte(got);
+				write_all("\n");
+			}
+		}
+	}
+
+	zap_dump_stat("odirect_after_pwrite");
+	write_all("ZAP_COWS: CASE=ext4_odirect ODIRECT_MISMATCH=");
+	write_num(punched);
+	write_all(" UNTOUCHED_MISMATCH=");
+	write_num(unpunched);
+	write_all(" STORED=");
+	write_num((unsigned long)stored_pages);
+	write_all("\n");
+
+	if (unpunched != 0) {
+		write_all("ZAP_COWS: CASE=ext4_odirect VERDICT INVALID (untouched half changed)\n");
+		code = 12;
+	} else if (punched != 0) {
+		write_all("ZAP_COWS: CASE=ext4_odirect VERDICT BUG_REPRODUCED (invalidate_inode_pages2_range dropped memcomp COW pages)\n");
+		code = 10;
+	} else {
+		write_all("ZAP_COWS: CASE=ext4_odirect VERDICT PASS_PRESERVED (memcomp COW pages survived O_DIRECT invalidation)\n");
+		code = 0;
+	}
+
+	syscall6(SYS_munmap, (long)dio_buf, (long)ZAP_HALF_SIZE, 0, 0, 0, 0);
+	syscall6(SYS_munmap, (long)base, (long)ZAP_TOTAL_SIZE, 0, 0, 0, 0);
+	syscall6(SYS_munmap, (long)m_ro, (long)ZAP_TOTAL_SIZE, 0, 0, 0, 0);
+	syscall6(SYS_close, dio_fd, 0, 0, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	syscall6(SYS_umount2, (long)"/qext/mnt", 0, 0, 0, 0, 0);
+	syscall6(SYS_ioctl, loop_fd, LOOP_CLR_FD, 0, 0, 0, 0);
+	syscall6(SYS_close, loop_fd, 0, 0, 0, 0, 0);
+	syscall6(SYS_exit_group, (long)code, 0, 0, 0, 0, 0);
+}
+
+static long zap_run_child(const char *name, void (*fn)(void))
 {
 	long pid, st = 0;
 
-	write_all("ZAP_COWS: start (mode=zap_cows, MAP_PRIVATE tmpfs COW + punch hole)\n");
 	pid = syscall6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
 	if (pid == 0) {
-		zap_cows_child();
+		fn();
 		syscall6(SYS_exit_group, 99, 0, 0, 0, 0, 0);
 	}
 	if (pid < 0) {
-		write_all("ZAP_COWS: VERDICT INVALID (fork failed)\n");
-		return;
+		write_all("ZAP_COWS: CASE=");
+		write_all(name);
+		write_all(" VERDICT INVALID (fork failed)\n");
+		return 12;
 	}
 	for (;;) {
 		long r = syscall6(SYS_wait4, pid, (long)&st, WNOHANG, 0, 0, 0);
@@ -2400,15 +2754,59 @@ static void zap_cows_test(void)
 			break;
 		sleep_secs(2);
 	}
-	write_all("ZAP_COWS: child exited status=");
+	write_all("ZAP_COWS: CASE=");
+	write_all(name);
+	write_all(" child exited status=");
 	if ((st & 0x7f) == 0) {
-		write_num((u64)((st >> 8) & 0xff));
+		long code = (long)((st >> 8) & 0xff);
+
+		write_num((unsigned long)code);
 		write_all("\n");
-	} else {
-		write_all("signal_");
-		write_num((u64)(st & 0x7f));
-		write_all("\nZAP_COWS: VERDICT INVALID (child killed by a signal)\n");
+		return code;
 	}
+	write_all("signal_");
+	write_num((unsigned long)(st & 0x7f));
+	write_all("\nZAP_COWS: CASE=");
+	write_all(name);
+	write_all(" VERDICT INVALID (child killed by a signal)\n");
+	return 12;
+}
+
+static const char *zap_code_str(long code)
+{
+	if (code == 0)
+		return "PASS_PRESERVED";
+	if (code == 10)
+		return "BUG_REPRODUCED";
+	if (code == 11)
+		return "SKIP_NO_COVERAGE";
+	return "INVALID";
+}
+
+static void zap_cows_test(void)
+{
+	long rc_tmpfs, rc_odirect;
+
+	write_all("ZAP_COWS: start (mode=zap_cows: hwpoison probe + tmpfs_punch + ext4_odirect)\n");
+	zap_probe_hwpoison();
+	rc_tmpfs = zap_run_child("tmpfs_punch", zap_cows_child);
+	sleep_secs(1);
+	rc_odirect = zap_run_child("ext4_odirect", zap_cows_odirect_child);
+
+	write_all("ZAP_COWS: VERDICT ");
+	if (rc_tmpfs == 12 || rc_odirect == 12)
+		write_all("INVALID");
+	else if (rc_tmpfs == 11 || rc_odirect == 11)
+		write_all("SKIP_NO_COVERAGE");
+	else if (rc_tmpfs == 10 || rc_odirect == 10)
+		write_all("BUG_REPRODUCED");
+	else
+		write_all("PASS_PRESERVED");
+	write_all(" (tmpfs_punch=");
+	write_all(zap_code_str(rc_tmpfs));
+	write_all(" ext4_odirect=");
+	write_all(zap_code_str(rc_odirect));
+	write_all(")\n");
 	write_all("ZAP_COWS: DONE\n");
 }
 #endif
@@ -2539,6 +2937,16 @@ fi
 ROOTFS="${BUILD}/rootfs"
 mkdir -p "${ROOTFS}/proc" "${ROOTFS}/dev" "${ROOTFS}/sys" "${ROOTFS}/tmp"
 install -m 0755 "${BUILD}/init" "${ROOTFS}/init"
+if [ "${QEMU_INIT_MODE}" = "zap_cows" ]; then
+	MKE2FS_BIN="$(command -v mke2fs || command -v /sbin/mke2fs || command -v /usr/sbin/mke2fs || true)"
+	if [ -z "${MKE2FS_BIN}" ]; then
+		die "mke2fs not found - install e2fsprogs to build the ext4 image for zap_cows"
+	fi
+	truncate -s 16M "${ROOTFS}/ext4.img"
+	"${MKE2FS_BIN}" -t ext4 -b 4096 -F -q "${ROOTFS}/ext4.img" \
+		|| die "mke2fs failed to format ${ROOTFS}/ext4.img"
+	log "ext4 image for zap_cows: $(stat -c %s "${ROOTFS}/ext4.img") bytes"
+fi
 ( cd "${ROOTFS}" && find . | cpio -o -H newc --quiet ) | gzip -9 >"${BUILD}/initramfs.cpio.gz"
 log "initramfs: $(stat -c %s "${BUILD}/initramfs.cpio.gz") bytes"
 cp "${BUILD}/init.c" "${OUT_DIR}/init-${LABEL}.c"
@@ -2624,6 +3032,11 @@ SCUDO_PROBE_LINE="$(grep -m1 -E 'SCUDO_RACE: MIXED_VMA_PROBE ' "${LOG}" || true)
 SCUDO_FINAL_LINE="$(grep -E 'SCUDO_RACE: FINAL ' "${LOG}" | tail -n1 || true)"
 SCUDO_MISMATCH_LINE="$(grep -m1 -E 'SCUDO_RACE: MISMATCH ' "${LOG}" || true)"
 ZAP_COWS_VERDICT_LINE="$(grep -E 'ZAP_COWS: VERDICT ' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_HWPOISON_LINE="$(grep -m1 -E 'ZAP_COWS: HWPOISON_PROBE ' "${LOG}" || true)"
+ZAP_COWS_TMPFS_VERDICT_LINE="$(grep -E 'ZAP_COWS: CASE=tmpfs_punch VERDICT ' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_ODIRECT_VERDICT_LINE="$(grep -E 'ZAP_COWS: CASE=ext4_odirect VERDICT ' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_ODIRECT_MISMATCH_LINE="$(grep -E 'ZAP_COWS: CASE=ext4_odirect ODIRECT_MISMATCH=' "${LOG}" | tail -n1 || true)"
+ZAP_COWS_ODIRECT_RO_LINE="$(grep -m1 -E 'ZAP_COWS: ODIRECT RO_CHECK ' "${LOG}" || true)"
 ZAP_COWS_MISMATCH_LINE="$(grep -E 'ZAP_COWS: PUNCHED_MISMATCH=' "${LOG}" | tail -n1 || true)"
 ZAP_COWS_COVER_LINE="$(grep -m1 -E 'ZAP_COWS: COVER ' "${LOG}" || true)"
 ZAP_COWS_FIRST_MISMATCH_LINE="$(grep -m1 -E 'ZAP_COWS: MISMATCH ' "${LOG}" || true)"
@@ -2695,7 +3108,12 @@ KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" ||
 	fi
 	if [ "${QEMU_INIT_MODE}" = "zap_cows" ]; then
 		echo "zap_cows verdict: ${ZAP_COWS_VERDICT_LINE:-<incomplete/timeout>}"
+		echo "zap_cows hwpoison: ${ZAP_COWS_HWPOISON_LINE:-<none>}"
+		echo "zap_cows tmpfs verdict: ${ZAP_COWS_TMPFS_VERDICT_LINE:-<none>}"
 		echo "zap_cows mismatch: ${ZAP_COWS_MISMATCH_LINE:-<none>}"
+		echo "zap_cows odirect verdict: ${ZAP_COWS_ODIRECT_VERDICT_LINE:-<none>}"
+		echo "zap_cows odirect mismatch: ${ZAP_COWS_ODIRECT_MISMATCH_LINE:-<none>}"
+		echo "zap_cows odirect ro_check: ${ZAP_COWS_ODIRECT_RO_LINE:-<none>}"
 		echo "zap_cows coverage: ${ZAP_COWS_COVER_LINE:-<none>}"
 		if [ -n "${ZAP_COWS_SKIP_LINE}" ]; then
 			echo "zap_cows skip: ${ZAP_COWS_SKIP_LINE}"
