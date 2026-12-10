@@ -84,16 +84,29 @@ on:
         type: boolean
         default: false
       qemu_init_mode:
-        description: "use_qemu_boot only: 'idle' just proves the kernel reached userspace; 'pressure' makes /init touch anonymous memory until the kernel reclaims it, which exercises the memcomp compress-on-reclaim path (slow under TCG)"
+        description: "use_qemu_boot only: 'idle' proves the kernel reached userspace; 'pressure' exercises compress-on-reclaim; 'scudo_race' runs the SMP Scudo Secondary mixed-entropy data-integrity verifier"
         type: choice
         options:
           - idle
           - pressure
+          - scudo_race
         default: idle
       qemu_pressure_mib:
         description: "use_qemu_boot only: how many MiB of anonymous memory /init touches in pressure mode"
         type: string
         default: "6144"
+      qemu_scudo_arm:
+        description: "use_qemu_boot + scudo_race only: 'both' runs coexist (memcomp+zram0) and memcomp_only back-to-back; or pick a single arm"
+        type: choice
+        options:
+          - both
+          - coexist
+          - memcomp_only
+        default: both
+      qemu_scudo_seconds:
+        description: "use_qemu_boot + scudo_race only: runtime budget in seconds per arm"
+        type: string
+        default: "180"
       use_wsf:
         description: "WSF anti-downgrade lock (experimental, no upstream, see docs/WSF.md)"
         type: boolean
@@ -272,6 +285,8 @@ jobs:
           QEMU_TIMEOUT: 420
           QEMU_INIT_MODE: ${{ inputs.qemu_init_mode }}
           QEMU_PRESSURE_MIB: ${{ inputs.qemu_pressure_mib }}
+          QEMU_SCUDO_ARM: ${{ inputs.qemu_scudo_arm }}
+          QEMU_SCUDO_SECONDS: ${{ inputs.qemu_scudo_seconds }}
           # This branch is about the memcomp+zram coexistence: the guest /init
           # asks zram-control for a device and reports whether /dev/zram0
           # appears, which is the state Android needs before it starts adbd.
@@ -279,7 +294,18 @@ jobs:
           QEMU_LABEL: ${{ inputs.kernel_source }}-${{ inputs.kernel_tag }}-${{ inputs.use_memcomp_control && 'control' || 'memcomp' }}-zram
         run: |
           sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu cpio
-          bash ./scripts/70_qemu_boot.sh
+          if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
+            export QEMU_MEM=1024
+            export QEMU_TIMEOUT=$((QEMU_SCUDO_SECONDS + 240))
+            if [ "${QEMU_SCUDO_ARM}" = "both" ]; then
+              QEMU_SCUDO_ARM=coexist bash ./scripts/70_qemu_boot.sh
+              QEMU_SCUDO_ARM=memcomp_only bash ./scripts/70_qemu_boot.sh
+            else
+              bash ./scripts/70_qemu_boot.sh
+            fi
+          else
+            bash ./scripts/70_qemu_boot.sh
+          fi
 
       - name: Upload the QEMU boot log
         if: ${{ always() && inputs.use_qemu_boot }}

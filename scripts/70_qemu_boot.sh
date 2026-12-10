@@ -36,12 +36,28 @@
 #   QEMU_SMP      vCPUs (default: 4)
 #   QEMU_MEM      RAM in MiB (default: 4096)
 #   QEMU_EXTRA    extra qemu arguments, e.g. "-dtb foo.dtb" (default: none)
-#   QEMU_INIT_MODE  "idle" (default) or "pressure".  "pressure" makes /init
-#                 touch QEMU_PRESSURE_MIB of anonymous memory and print a line
-#                 every 256 MiB, which drives the reclaim/compression paths
-#                 that an idle init never reaches.  A deadlock in there shows
-#                 up as a log that stops mid-way instead of "PRESSURE: DONE".
-#   QEMU_PRESSURE_MIB  size of that anonymous mapping (default: 6144)
+#   QEMU_INIT_MODE  "idle" (default), "pressure", or "scudo_race".
+#                 "pressure" makes /init touch QEMU_PRESSURE_MIB of anonymous
+#                 memory and print a line every 256 MiB, which drives the
+#                 reclaim/compression paths that an idle init never reaches.
+#                 "scudo_race" runs an SMP freestanding data-integrity verifier
+#                 reproducing the 2026-12-10 09:42 Scudo Secondary 2.41 MiB
+#                 mixed-entropy layout (0xb68/0xb70/0xb80 header sandwich on a
+#                 compressible page 0 + incompressible payload pages forcing
+#                 -E2BIG -> zram0 fallback) under concurrent MADV_PAGEOUT +
+#                 memory-pressure reclaim storms.
+#   QEMU_PRESSURE_MIB  size of anonymous mapping in pressure mode (default: 6144)
+#   QEMU_SCUDO_ARM  "coexist" (default: formats & swapons /dev/zram0 so
+#                 SWP_MEMCOMP and zram0 swap coexist) or "memcomp_only" (no
+#                 swapon, pure memcomp arm).  Used by scudo_race mode.
+#   QEMU_SCUDO_SECONDS  runtime budget in seconds for scudo_race (default: 180)
+#   QEMU_SCUDO_WORKERS  worker thread count for scudo_race (default: 3; plus 1
+#                 reclaim-storm attacker thread = 4 active threads)
+#   QEMU_SCUDO_ZRAM_MIB zram0 disksize in MiB for coexist arm (default: 512)
+#   QEMU_SCUDO_PRESSURE_MIB background anonymous pressure MiB for scudo_race
+#                 (default: 0 = auto, uses max(128, QEMU_MEM - 256))
+#   QEMU_SCUDO_THP  value written to /sys/kernel/mm/transparent_hugepage/enabled
+#                 in scudo_race mode (default: "always", matching device)
 #   QEMU_CHECK_ZRAM  "true" makes /init additionally mount sysfs and devtmpfs
 #                 and report whether /sys/block/zram0 and /dev/zram0 exist,
 #                 asking zram-control for a device only when the built-in
@@ -74,18 +90,55 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/artifacts/qemu}"
 QEMU_INIT_MODE="${QEMU_INIT_MODE:-idle}"
 QEMU_PRESSURE_MIB="${QEMU_PRESSURE_MIB:-6144}"
 QEMU_CHECK_ZRAM="${QEMU_CHECK_ZRAM:-false}"
+QEMU_SCUDO_ARM="${QEMU_SCUDO_ARM:-coexist}"
+QEMU_SCUDO_SECONDS="${QEMU_SCUDO_SECONDS:-180}"
+QEMU_SCUDO_WORKERS="${QEMU_SCUDO_WORKERS:-3}"
+QEMU_SCUDO_ZRAM_MIB="${QEMU_SCUDO_ZRAM_MIB:-512}"
+QEMU_SCUDO_PRESSURE_MIB="${QEMU_SCUDO_PRESSURE_MIB:-0}"
+QEMU_SCUDO_THP="${QEMU_SCUDO_THP:-always}"
 case "${QEMU_CHECK_ZRAM}" in
 true | false) ;;
 *) die "QEMU_CHECK_ZRAM must be 'true' or 'false', not '${QEMU_CHECK_ZRAM}'" ;;
 esac
 case "${QEMU_INIT_MODE}" in
-idle | pressure) ;;
-*) die "QEMU_INIT_MODE must be 'idle' or 'pressure', not '${QEMU_INIT_MODE}'" ;;
+idle | pressure | scudo_race) ;;
+*) die "QEMU_INIT_MODE must be 'idle', 'pressure', or 'scudo_race', not '${QEMU_INIT_MODE}'" ;;
 esac
 case "${QEMU_PRESSURE_MIB}" in
 '' | *[!0-9]*) die "QEMU_PRESSURE_MIB must be a number of MiB" ;;
 *) [ "${QEMU_PRESSURE_MIB}" -ge 256 ] || die "QEMU_PRESSURE_MIB must be at least 256" ;;
 esac
+case "${QEMU_SCUDO_ARM}" in
+coexist | memcomp_only) ;;
+*) die "QEMU_SCUDO_ARM must be 'coexist' or 'memcomp_only', not '${QEMU_SCUDO_ARM}'" ;;
+esac
+case "${QEMU_SCUDO_SECONDS}" in
+'' | *[!0-9]*) die "QEMU_SCUDO_SECONDS must be a positive integer" ;;
+*) [ "${QEMU_SCUDO_SECONDS}" -ge 5 ] || die "QEMU_SCUDO_SECONDS must be at least 5" ;;
+esac
+case "${QEMU_SCUDO_WORKERS}" in
+'' | *[!0-9]*) die "QEMU_SCUDO_WORKERS must be an integer 1..8" ;;
+*) [ "${QEMU_SCUDO_WORKERS}" -ge 1 ] && [ "${QEMU_SCUDO_WORKERS}" -le 8 ] \
+	|| die "QEMU_SCUDO_WORKERS must be between 1 and 8" ;;
+esac
+case "${QEMU_SCUDO_ZRAM_MIB}" in
+'' | *[!0-9]*) die "QEMU_SCUDO_ZRAM_MIB must be a number of MiB" ;;
+*) [ "${QEMU_SCUDO_ZRAM_MIB}" -ge 64 ] || die "QEMU_SCUDO_ZRAM_MIB must be at least 64" ;;
+esac
+case "${QEMU_SCUDO_PRESSURE_MIB}" in
+'' | *[!0-9]*) die "QEMU_SCUDO_PRESSURE_MIB must be a non-negative integer MiB" ;;
+esac
+case "${QEMU_SCUDO_THP}" in
+always | madvise | never) ;;
+*) die "QEMU_SCUDO_THP must be 'always', 'madvise', or 'never', not '${QEMU_SCUDO_THP}'" ;;
+esac
+if [ "${QEMU_INIT_MODE}" = "scudo_race" ] && [ "${QEMU_SCUDO_PRESSURE_MIB}" -eq 0 ]; then
+	if [ "${QEMU_MEM}" -gt 384 ]; then
+		QEMU_SCUDO_PRESSURE_MIB=$((QEMU_MEM - 256))
+	else
+		QEMU_SCUDO_PRESSURE_MIB=128
+	fi
+fi
 
 require_file "${IMAGE}" "the kernel image"
 [ -s "${IMAGE}" ] || die "the kernel image is empty: ${IMAGE}"
@@ -94,6 +147,9 @@ require_file "${IMAGE}" "the kernel image"
 # The label becomes part of a file name, so keep it to a safe alphabet.
 KREL="$(kernel_release "${IMAGE}")"
 LABEL="${QEMU_LABEL:-${KREL:-unknown}}${QEMU_INIT_MODE:+-${QEMU_INIT_MODE}}"
+if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
+	LABEL="${LABEL}-${QEMU_SCUDO_ARM}"
+fi
 LABEL="$(printf '%s' "${LABEL}" | tr -c 'A-Za-z0-9._-' '-')"
 LABEL="${LABEL:-unknown}"
 
@@ -133,6 +189,10 @@ cat >"${BUILD}/init.c" <<'INIT_C'
  * (negative errno).
  */
 typedef long sarg;
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef unsigned char u8;
+_Static_assert(sizeof(u64) == 8 && sizeof(u32) == 4, "aarch64 LP64 expected");
 
 #define SYS_write 64
 #define SYS_read 63
@@ -142,13 +202,22 @@ typedef long sarg;
 #define SYS_mount 40
 #define SYS_mkdirat 34
 #define SYS_mknodat 33
-#define SYS_clone 220
-#define SYS_wait4 260
-#define SYS_nanosleep 101
-#define SYS_mmap 222
+#define SYS_fsync 82
+#define SYS_exit 93
 #define SYS_exit_group 94
+#define SYS_nanosleep 101
+#define SYS_clock_gettime 113
+#define SYS_sched_yield 124
+#define SYS_reboot 142
+#define SYS_munmap 215
+#define SYS_clone 220
+#define SYS_mmap 222
+#define SYS_swapon 224
+#define SYS_madvise 233
+#define SYS_wait4 260
 
 #define AT_FDCWD (-100)
+#define NULL ((void *)0)
 #define SIGCHLD 17
 #define WNOHANG 1
 #define O_RDONLY 0
@@ -158,11 +227,40 @@ typedef long sarg;
 #define S_IFCHR 0020000
 #define S_IRUSR 0400
 #define S_IWUSR 0200
+#define PROT_NONE 0
 #define PROT_READ 1
 #define PROT_WRITE 2
 #define MAP_PRIVATE 2
+#define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_NORESERVE 0x4000
+#define MADV_PAGEOUT 21
+#define CLOCK_MONOTONIC 1
+#define CLONE_THREAD_FLAGS 0x00010f00L /* VM|FS|FILES|SIGHAND|THREAD */
+#define LINUX_REBOOT_MAGIC1 0xfee1deadL
+#define LINUX_REBOOT_MAGIC2 0x28121969L
+#define LINUX_REBOOT_CMD_POWER_OFF 0x4321fedcL
+
+/* Provide freestanding memset/memcpy so -O2 -nostdlib never emits unresolved
+ * libc calls on struct initializers or zero-fill loops. */
+void *memset(void *dst, int c, unsigned long n)
+{
+	u8 *p = (u8 *)dst;
+
+	while (n--)
+		*p++ = (u8)c;
+	return dst;
+}
+
+void *memcpy(void *dst, const void *src, unsigned long n)
+{
+	u8 *d = (u8 *)dst;
+	const u8 *s = (const u8 *)src;
+
+	while (n--)
+		*d++ = *s++;
+	return dst;
+}
 
 /* /dev/console is char 5:1; the kernel's new_encode_dev() is
  * (major << 8) | minor. */
@@ -377,6 +475,1105 @@ static void pressure_test(void)
 }
 #endif
 
+#ifdef SCUDO_RACE_TEST
+/* Reproduces the 2026-12-10 09:42 composer/Scudo Secondary 2.41 MiB layout
+ * under concurrent MADV_PAGEOUT + reclaim pressure on ARM64 SMP:
+ *   - Page 0 of a 0x24e000 RW VMA (flanked by PROT_NONE guard pages, total
+ *     0x250000) is ~95% zero with the exact 0xb68 (CommitSize) / 0xb70..0xb78
+ *     (MemMap) / 0xb80 (Chunk::Header) sandwich -> compressible -> SWP_MEMCOMP.
+ *   - Pages 1..589 alternate compressible patterns and high-entropy xorshift64*
+ *     pages -> forces -E2BIG rollback on pass 1 and fallback to zram0 ordinary
+ *     swap on pass 2 (in coexist arm), producing adjacent SWP_MEMCOMP and zram0
+ *     PTEs inside the same VMA.
+ *   - A persistent 16-page hot VMA per worker hammers monotonic 16-byte stores
+ *     at 0xb70 against concurrent MADV_PAGEOUT to hit MC16_PENDING /
+ *     mc16_load_resident / batched TLB flush windows.
+ *   - Runs inside a forked child so SIGBUS/SIGSEGV is caught cleanly by pid 1.
+ */
+#define SCUDO_RESERVE_SIZE 0x250000UL
+#define SCUDO_COMMIT_OFF   0x1000UL
+#define SCUDO_COMMIT_SIZE  0x24e000UL
+#define SCUDO_COMMIT_PAGES 590UL
+#define SCUDO_HOT_PAGES    16UL
+#define SCUDO_HOT_SIZE     (SCUDO_HOT_PAGES * 4096UL)
+#define SCUDO_HDR_PREV     0xb50UL
+#define SCUDO_HDR_NEXT     0xb58UL
+#define SCUDO_HDR_CBASE    0xb60UL
+#define SCUDO_HDR_CSIZE    0xb68UL
+#define SCUDO_HDR_MMBASE   0xb70UL
+#define SCUDO_HDR_MMCAP    0xb78UL
+#define SCUDO_HDR_CHUNK    0xb80UL
+#define SCUDO_HDR_CRC      0xb88UL
+#define SCUDO_MAX_WORKERS  8
+
+struct scudo_slot {
+	volatile u64 transient_addr;
+	volatile u64 transient_len;
+	volatile u64 hot_addr;
+	volatile u64 hot_len;
+	volatile u64 scudo_iters;
+	volatile u64 hot_iters;
+	volatile u64 done;
+};
+
+static struct scudo_slot g_slots[SCUDO_MAX_WORKERS];
+static volatile u64 g_stop;
+static volatile u64 g_mismatches;
+static volatile u64 g_madvise_ok;
+static volatile u64 g_madvise_err;
+static volatile u64 g_pressure_sweeps;
+static volatile u32 g_log_lock;
+
+static void log_lock(void)
+{
+	while (__atomic_test_and_set(&g_log_lock, __ATOMIC_ACQUIRE))
+		syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+}
+
+static void log_unlock(void)
+{
+	__atomic_clear(&g_log_lock, __ATOMIC_RELEASE);
+}
+
+static void write_hex(u64 v)
+{
+	static const char hex[] = "0123456789abcdef";
+	char b[19];
+	int i;
+
+	b[0] = '0';
+	b[1] = 'x';
+	for (i = 0; i < 16; i++)
+		b[2 + i] = hex[(v >> ((15 - i) * 4)) & 0xf];
+	b[18] = 0;
+	write_all(b);
+}
+
+static u64 now_secs(void)
+{
+	long ts[2];
+
+	ts[0] = 0;
+	ts[1] = 0;
+	if (syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)ts, 0, 0, 0, 0) != 0)
+		return 0;
+	return (u64)ts[0];
+}
+
+static long write_file_str(const char *path, const char *s)
+{
+	unsigned long len = 0;
+	long fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_WRONLY, 0, 0, 0);
+	long n;
+
+	if (fd < 0)
+		return fd;
+	while (s[len])
+		len++;
+	n = syscall6(SYS_write, fd, (long)s, (long)len, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	return n;
+}
+
+static long read_file_buf(const char *path, char *buf, unsigned long cap)
+{
+	long fd = syscall6(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0, 0, 0);
+	long n;
+
+	if (fd < 0)
+		return fd;
+	n = syscall6(SYS_read, fd, (long)buf, (long)(cap - 1), 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (n < 0)
+		return n;
+	buf[n] = 0;
+	return n;
+}
+
+static void dump_file_inline(const char *label, const char *path)
+{
+	char buf[4096];
+	long n = read_file_buf(path, buf, sizeof(buf));
+
+	write_all("SCUDO_RACE: ");
+	write_all(label);
+	if (n < 0) {
+		write_all(": <unavailable>\n");
+		return;
+	}
+	write_all(": ");
+	if (n > 0 && buf[n - 1] == '\n')
+		write_all(buf);
+	else {
+		write_all(buf);
+		write_all("\n");
+	}
+}
+
+static u64 parse_u64_at(const char *p)
+{
+	u64 v = 0;
+
+	while (*p == ' ' || *p == '\t')
+		p++;
+	while (*p >= '0' && *p <= '9') {
+		v = v * 10 + (u64)(*p - '0');
+		p++;
+	}
+	return v;
+}
+
+static int parse_key_u64(const char *buf, const char *key, u64 *out)
+{
+	unsigned long klen = 0;
+	const char *p = buf;
+
+	while (key[klen])
+		klen++;
+	while (*p) {
+		unsigned long i = 0;
+
+		while (i < klen && p[i] == key[i])
+			i++;
+		if (i == klen && (p == buf || p[-1] == '\n')) {
+			*out = parse_u64_at(p + klen);
+			return 1;
+		}
+		while (*p && *p != '\n')
+			p++;
+		if (*p == '\n')
+			p++;
+	}
+	return 0;
+}
+
+struct scudo_stats_snap {
+	u64 evictions;
+	u64 evictions_pages;
+	u64 refaults;
+	u64 refault_pages;
+	u64 raw_reject;
+	u64 incomp_marked;
+	u64 zram_orig;
+	u64 zram_max;
+	u64 pswpout;
+	u64 pswpin;
+	u64 pgsteal_kswapd;
+	u64 pgsteal_direct;
+};
+
+static void read_vmstat_swap(struct scudo_stats_snap *st)
+{
+	char buf[4096];
+	long fd = syscall6(SYS_openat, AT_FDCWD, (long)"/proc/vmstat", O_RDONLY, 0, 0, 0);
+	unsigned long carry = 0;
+
+	if (fd < 0)
+		return;
+	for (;;) {
+		long n = syscall6(SYS_read, fd, (long)(buf + carry),
+				  (long)(sizeof(buf) - 1 - carry), 0, 0, 0);
+		unsigned long total, last_nl = 0, i;
+
+		if (n <= 0)
+			break;
+		total = carry + (unsigned long)n;
+		for (i = total; i > 0; i--) {
+			if (buf[i - 1] == '\n') {
+				last_nl = i;
+				break;
+			}
+		}
+		if (!last_nl)
+			last_nl = total;
+		buf[last_nl] = 0;
+		parse_key_u64(buf, "pswpout ", &st->pswpout);
+		parse_key_u64(buf, "pswpin ", &st->pswpin);
+		parse_key_u64(buf, "pgsteal_kswapd ", &st->pgsteal_kswapd);
+		parse_key_u64(buf, "pgsteal_direct ", &st->pgsteal_direct);
+		carry = total - last_nl;
+		for (i = 0; i < carry; i++)
+			buf[i] = buf[last_nl + i];
+	}
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
+static void read_stats_snap(struct scudo_stats_snap *st)
+{
+	char buf[4096];
+
+	memset(st, 0, sizeof(*st));
+	if (read_file_buf("/sys/kernel/mm/memcomp/user_events", buf, sizeof(buf)) > 0) {
+		parse_key_u64(buf, "evictions ", &st->evictions);
+		parse_key_u64(buf, "evictions_pages ", &st->evictions_pages);
+		parse_key_u64(buf, "refaults ", &st->refaults);
+		parse_key_u64(buf, "refault_pages ", &st->refault_pages);
+	}
+	if (read_file_buf("/sys/kernel/mm/memcomp/events", buf, sizeof(buf)) > 0) {
+		parse_key_u64(buf, "raw_reject ", &st->raw_reject);
+		parse_key_u64(buf, "incompressible_marked_pages ", &st->incomp_marked);
+	}
+	if (read_file_buf("/sys/block/zram0/mm_stat", buf, sizeof(buf)) > 0) {
+		const char *p = buf;
+		int col;
+
+		st->zram_orig = parse_u64_at(p);
+		for (col = 0; col < 4; col++) {
+			while (*p == ' ' || *p == '\t')
+				p++;
+			while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+				p++;
+		}
+		st->zram_max = parse_u64_at(p);
+	}
+	read_vmstat_swap(st);
+}
+
+static void dump_stats_snap(const char *tag, const struct scudo_stats_snap *st)
+{
+	write_all("SCUDO_RACE: ");
+	write_all(tag);
+	write_all(" evictions=");
+	write_num(st->evictions);
+	write_all(" evict_pages=");
+	write_num(st->evictions_pages);
+	write_all(" refaults=");
+	write_num(st->refaults);
+	write_all(" refault_pages=");
+	write_num(st->refault_pages);
+	write_all(" raw_reject=");
+	write_num(st->raw_reject);
+	write_all(" pswpout=");
+	write_num(st->pswpout);
+	write_all(" pswpin=");
+	write_num(st->pswpin);
+	write_all(" zram_orig=");
+	write_num(st->zram_orig);
+	write_all(" zram_max=");
+	write_num(st->zram_max);
+	write_all(" pgsteal_kswapd=");
+	write_num(st->pgsteal_kswapd);
+	write_all(" pgsteal_direct=");
+	write_num(st->pgsteal_direct);
+	write_all("\n");
+}
+
+#if SCUDO_COEXIST
+static void format_u64_dec(char *out, u64 v)
+{
+	char tmp[24];
+	int i = 0, j = 0;
+
+	if (!v) {
+		out[0] = '0';
+		out[1] = '\n';
+		out[2] = 0;
+		return;
+	}
+	while (v && i < 22) {
+		tmp[i++] = (char)('0' + (int)(v % 10));
+		v /= 10;
+	}
+	while (i)
+		out[j++] = tmp[--i];
+	out[j++] = '\n';
+	out[j] = 0;
+}
+#endif
+
+static void setup_sys_dev_and_thp(void)
+{
+	syscall6(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0, 0);
+	syscall6(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0);
+	syscall6(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0, 0);
+	write_file_str("/sys/kernel/mm/transparent_hugepage/enabled", SCUDO_THP_STR "\n");
+	dump_file_inline("thp_enabled", "/sys/kernel/mm/transparent_hugepage/enabled");
+	dump_file_inline("memcomp_compressor", "/sys/kernel/mm/memcomp/compressor");
+}
+
+#if SCUDO_COEXIST
+static int setup_zram_swap(u64 mib)
+{
+	u8 hdr[4096];
+	char szbuf[32];
+	long fd, r;
+	u64 bytes = mib << 20;
+	u32 last_page = (u32)((mib << 8) - 1);
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/sys/block/zram0/disksize",
+		      O_RDONLY, 0, 0, 0);
+	if (fd < 0) {
+		write_file_str("/sys/class/zram-control/hot_add", "1\n");
+	} else {
+		syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	}
+	format_u64_dec(szbuf, bytes);
+	r = write_file_str("/sys/block/zram0/disksize", szbuf);
+	if (r < 0) {
+		write_all("SCUDO_RACE: zram0 disksize write failed rc=");
+		write_num((u64)(-r));
+		write_all("\n");
+		return -1;
+	}
+	memset(hdr, 0, sizeof(hdr));
+	/* Linux v1 swap_header: version=1 @ 1024, last_page @ 1028,
+	 * nr_badpages=0 @ 1032, magic "SWAPSPACE2" @ 4086. */
+	hdr[1024] = 1;
+	hdr[1028] = (u8)(last_page & 0xff);
+	hdr[1029] = (u8)((last_page >> 8) & 0xff);
+	hdr[1030] = (u8)((last_page >> 16) & 0xff);
+	hdr[1031] = (u8)((last_page >> 24) & 0xff);
+	memcpy(hdr + 4086, "SWAPSPACE2", 10);
+
+	fd = syscall6(SYS_openat, AT_FDCWD, (long)"/dev/zram0", O_RDWR, 0, 0, 0);
+	if (fd < 0) {
+		write_all("SCUDO_RACE: open /dev/zram0 failed rc=");
+		write_num((u64)(-fd));
+		write_all("\n");
+		return -1;
+	}
+	r = syscall6(SYS_write, fd, (long)hdr, (long)sizeof(hdr), 0, 0, 0);
+	syscall6(SYS_fsync, fd, 0, 0, 0, 0, 0);
+	syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+	if (r != (long)sizeof(hdr)) {
+		write_all("SCUDO_RACE: mkswap header write failed\n");
+		return -1;
+	}
+	r = syscall6(SYS_swapon, (long)"/dev/zram0", 0, 0, 0, 0, 0);
+	if (r != 0) {
+		write_all("SCUDO_RACE: swapon(/dev/zram0) failed rc=");
+		write_num((u64)(-r));
+		write_all("\n");
+		return -1;
+	}
+	write_all("SCUDO_RACE: swapon /dev/zram0 OK (");
+	write_num(mib);
+	write_all(" MiB)\n");
+	return 0;
+}
+#endif
+
+static __attribute__((noinline)) long spawn_thread(void (*fn)(void *),
+						   void *arg, void *stack_top)
+{
+	register long x0 __asm__("x0") = CLONE_THREAD_FLAGS;
+	register long x1 __asm__("x1") = (long)stack_top;
+	register long x2 __asm__("x2") = 0;
+	register long x3 __asm__("x3") = 0;
+	register long x4 __asm__("x4") = 0;
+	register long x8 __asm__("x8") = SYS_clone;
+	register void (*fn_reg)(void *) __asm__("x19") = fn;
+	register void *arg_reg __asm__("x20") = arg;
+
+	__asm__ volatile(
+		"svc #0\n"
+		"cbnz x0, 1f\n"
+		"mov x29, xzr\n"
+		"mov x0, x20\n"
+		"blr x19\n"
+		"mov x0, #0\n"
+		"mov x8, #93\n"
+		"svc #0\n"
+		"1:\n"
+		: "+r"(x0)
+		: "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8), "r"(fn_reg), "r"(arg_reg)
+		: "memory", "x30");
+	return x0;
+}
+
+static inline u64 mix64(u64 x)
+{
+	x ^= x >> 30;
+	x *= 0xbf58476d1ce4e5b9UL;
+	x ^= x >> 27;
+	x *= 0x94d049bb133111ebUL;
+	x ^= x >> 31;
+	return x;
+}
+
+static inline u64 page_seed(u64 wid, u64 iter, u64 page_idx)
+{
+	return mix64((wid + 1UL) * 0x9e3779b97f4a7c15UL ^
+		     (iter * 0x517cc1b727220a95UL) ^
+		     (page_idx * 0x94d049bb133111ebUL) ^ 0x123456789abcdef1UL);
+}
+
+/* Fill a 4 KiB page with high-entropy pseudorandom data (incompressible ->
+ * triggers memcomp -E2BIG rollback on pass 1 and zram0 fallback on pass 2). */
+static void fill_incompressible_page(u8 *pg, u64 seed)
+{
+	u64 *q = (u64 *)pg;
+	u64 s = seed ? seed : 0xdeadbeefcafebabeUL;
+	int i;
+
+	for (i = 0; i < 512; i++) {
+		s ^= s >> 12;
+		s ^= s << 25;
+		s ^= s >> 27;
+		q[i] = s * 0x2545f4914f6cdd1dUL;
+	}
+}
+
+static int verify_incompressible_page(const u8 *pg, u64 seed, u64 *bad_off,
+				      u64 *exp_out, u64 *got_out)
+{
+	const u64 *q = (const u64 *)pg;
+	u64 s = seed ? seed : 0xdeadbeefcafebabeUL;
+	int i;
+
+	for (i = 0; i < 512; i++) {
+		u64 exp, got;
+
+		s ^= s >> 12;
+		s ^= s << 25;
+		s ^= s >> 27;
+		exp = s * 0x2545f4914f6cdd1dUL;
+		got = q[i];
+		if (got != exp) {
+			*bad_off = (u64)i * 8UL;
+			*exp_out = exp;
+			*got_out = got;
+			return 0;
+		}
+	}
+	return 1;
+}
+
+/* Compressible patterned page: mostly zeros with sparse tagged words so it
+ * compresses tightly into SWP_MEMCOMP. */
+static void fill_compressible_page(u8 *pg, u64 seed)
+{
+	u64 *q = (u64 *)pg;
+
+	memset(pg, 0, 4096);
+	q[0] = seed;
+	q[63] = ~seed;
+	q[256] = mix64(seed);
+	q[511] = seed ^ 0xa5a55a5a01234567UL;
+}
+
+static int verify_compressible_page(const u8 *pg, u64 seed, u64 *bad_off,
+				    u64 *exp_out, u64 *got_out)
+{
+	const u64 *q = (const u64 *)pg;
+	u64 e0 = seed, e63 = ~seed, e256 = mix64(seed);
+	u64 e511 = seed ^ 0xa5a55a5a01234567UL;
+
+	if (q[0] != e0) {
+		*bad_off = 0; *exp_out = e0; *got_out = q[0]; return 0;
+	}
+	if (q[63] != e63) {
+		*bad_off = 63 * 8; *exp_out = e63; *got_out = q[63]; return 0;
+	}
+	if (q[256] != e256) {
+		*bad_off = 256 * 8; *exp_out = e256; *got_out = q[256]; return 0;
+	}
+	if (q[511] != e511) {
+		*bad_off = 511 * 8; *exp_out = e511; *got_out = q[511]; return 0;
+	}
+	return 1;
+}
+
+static void report_mismatch(const char *kind, const char *phase, u64 wid,
+			    u64 iter, u64 addr, u64 off, u64 exp, u64 got)
+{
+	u64 cnt = __atomic_add_fetch(&g_mismatches, 1, __ATOMIC_RELAXED);
+
+	__atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+	if (cnt > 4)
+		return;
+	log_lock();
+	write_all("SCUDO_RACE: MISMATCH kind=");
+	write_all(kind);
+	write_all(" phase=");
+	write_all(phase);
+	write_all(" wid=");
+	write_num(wid);
+	write_all(" iter=");
+	write_num(iter);
+	write_all(" addr=");
+	write_hex(addr);
+	write_all(" off=");
+	write_hex(off);
+	write_all(" exp=");
+	write_hex(exp);
+	write_all(" got=");
+	write_hex(got);
+	write_all("\n");
+	log_unlock();
+}
+
+static void write_scudo_sandwich(u8 *pg0, u64 base, u64 commit, u64 csize,
+				 u64 cap, u64 tag)
+{
+	u64 prev = 0x5072657600000000UL | (tag & 0xffffffffUL);
+	u64 next = 0x4e65787400000000UL | ((~tag) & 0xffffffffUL);
+	u64 chunk = mix64(commit ^ tag ^ 0x534355444f484452UL);
+	u64 crc = mix64(prev ^ next ^ commit ^ csize ^ base ^ cap ^ chunk);
+
+	/* Keep 0x000..0xb4f zeros so page 0 is highly compressible -> SWP_MEMCOMP.
+	 * Mirror MapAllocator::allocate write order:
+	 *   0xb60 CommitBase, 0xb68 CommitSize -> 0xb70 MemMap.Base,
+	 *   0xb78 MemMap.Capacity -> 0xb50/0xb58 Prev/Next -> 0xb80 Chunk::Header. */
+	*(volatile u64 *)(pg0 + SCUDO_HDR_CBASE) = commit;
+	*(volatile u64 *)(pg0 + SCUDO_HDR_CSIZE) = csize;
+	*(volatile u64 *)(pg0 + SCUDO_HDR_MMBASE) = base;
+	*(volatile u64 *)(pg0 + SCUDO_HDR_MMCAP) = cap;
+	*(volatile u64 *)(pg0 + SCUDO_HDR_PREV) = prev;
+	*(volatile u64 *)(pg0 + SCUDO_HDR_NEXT) = next;
+	*(volatile u64 *)(pg0 + SCUDO_HDR_CHUNK) = chunk;
+	*(volatile u64 *)(pg0 + SCUDO_HDR_CRC) = crc;
+}
+
+static int verify_scudo_sandwich(const u8 *pg0, const char *phase, u64 wid,
+				 u64 iter, u64 base, u64 commit, u64 csize,
+				 u64 cap, u64 tag)
+{
+	u64 exp_prev = 0x5072657600000000UL | (tag & 0xffffffffUL);
+	u64 exp_next = 0x4e65787400000000UL | ((~tag) & 0xffffffffUL);
+	u64 exp_chunk = mix64(commit ^ tag ^ 0x534355444f484452UL);
+	u64 exp_crc = mix64(exp_prev ^ exp_next ^ commit ^ csize ^ base ^ cap ^ exp_chunk);
+
+	u64 g_cbase = *(const volatile u64 *)(pg0 + SCUDO_HDR_CBASE);
+	u64 g_csize = *(const volatile u64 *)(pg0 + SCUDO_HDR_CSIZE);
+	u64 g_mmbase = *(const volatile u64 *)(pg0 + SCUDO_HDR_MMBASE);
+	u64 g_mmcap = *(const volatile u64 *)(pg0 + SCUDO_HDR_MMCAP);
+	u64 g_prev = *(const volatile u64 *)(pg0 + SCUDO_HDR_PREV);
+	u64 g_next = *(const volatile u64 *)(pg0 + SCUDO_HDR_NEXT);
+	u64 g_chunk = *(const volatile u64 *)(pg0 + SCUDO_HDR_CHUNK);
+	u64 g_crc = *(const volatile u64 *)(pg0 + SCUDO_HDR_CRC);
+
+	if (g_cbase == commit && g_csize == csize && g_mmbase == base &&
+	    g_mmcap == cap && g_prev == exp_prev && g_next == exp_next &&
+	    g_chunk == exp_chunk && g_crc == exp_crc)
+		return 1;
+
+	/* Exact 2026-12-10 09:42 signature: CommitSize & Chunk::Header intact,
+	 * only MemMap {Base, Capacity} in between zeroed! */
+	if (g_csize == csize && g_chunk == exp_chunk &&
+	    (g_mmbase == 0 || g_mmcap == 0)) {
+		report_mismatch("SANDWICH_ZERO_MEMMAP", phase, wid, iter,
+				commit, SCUDO_HDR_MMBASE, base, g_mmbase);
+		return 0;
+	}
+	if (g_cbase == 0 && g_csize == 0 && g_mmbase == 0 && g_mmcap == 0 &&
+	    g_chunk == 0) {
+		report_mismatch("WHOLE_PAGE_ZERO", phase, wid, iter,
+				commit, SCUDO_HDR_CBASE, commit, 0);
+		return 0;
+	}
+	if (g_mmbase != base)
+		report_mismatch("HEADER_MEMMAP_BASE", phase, wid, iter,
+				commit, SCUDO_HDR_MMBASE, base, g_mmbase);
+	else if (g_mmcap != cap)
+		report_mismatch("HEADER_MEMMAP_CAP", phase, wid, iter,
+				commit, SCUDO_HDR_MMCAP, cap, g_mmcap);
+	else if (g_chunk != exp_chunk)
+		report_mismatch("HEADER_STALE_OR_CORRUPT", phase, wid, iter,
+				commit, SCUDO_HDR_CHUNK, exp_chunk, g_chunk);
+	else
+		report_mismatch("HEADER_FIELD_CORRUPT", phase, wid, iter,
+				commit, SCUDO_HDR_CSIZE, csize, g_csize);
+	return 0;
+}
+
+static void scudo_worker_fn(void *arg)
+{
+	u64 wid = (u64)arg;
+	struct scudo_slot *slot = &g_slots[wid];
+	u8 *hot;
+	u64 iter = 0, ver = 1;
+	u64 p;
+
+	hot = (u8 *)syscall6(SYS_mmap, 0, (long)SCUDO_HOT_SIZE,
+			     PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if ((long)hot < 0) {
+		report_mismatch("MMAP_HOT_FAIL", "init", wid, 0, 0, 0, 0, (u64)hot);
+		__atomic_store_n(&slot->done, 1, __ATOMIC_RELEASE);
+		return;
+	}
+	memset(hot, 0, 4096);
+	for (p = 1; p < SCUDO_HOT_PAGES; p++) {
+		u64 sd = page_seed(wid, 0, p);
+
+		if (p & 1)
+			fill_incompressible_page(hot + (p << 12), sd);
+		else
+			fill_compressible_page(hot + (p << 12), sd);
+	}
+	write_scudo_sandwich(hot, (u64)hot, (u64)hot, SCUDO_HOT_SIZE,
+			     SCUDO_HOT_SIZE, ver);
+	slot->hot_len = SCUDO_HOT_SIZE;
+	__atomic_store_n(&slot->hot_addr, (u64)hot, __ATOMIC_RELEASE);
+
+	while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+		u64 b;
+		u8 *base, *commit;
+		u64 sub;
+
+		iter++;
+		/* Phase A: persistent hot-page pending-window / torn-write race. */
+		for (b = 0; b < 32 && !__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE); b++) {
+			u64 bad_off = 0, exp = 0, got = 0;
+			u64 check_p = 1 + ((ver + b) % (SCUDO_HOT_PAGES - 1));
+
+			if (!verify_scudo_sandwich(hot, "hot_pre", wid, ver,
+						   (u64)hot, (u64)hot,
+						   SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, ver))
+				goto out;
+			ver++;
+			write_scudo_sandwich(hot, (u64)hot, (u64)hot,
+					     SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, ver);
+			if ((b & 3) == 3)
+				syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+			if (!verify_scudo_sandwich(hot, "hot_post", wid, ver,
+						   (u64)hot, (u64)hot,
+						   SCUDO_HOT_SIZE, SCUDO_HOT_SIZE, ver))
+				goto out;
+			if (check_p & 1) {
+				if (!verify_incompressible_page(hot + (check_p << 12),
+								page_seed(wid, 0, check_p),
+								&bad_off, &exp, &got)) {
+					report_mismatch("HOT_INCOMP_CORRUPT", "hot",
+							wid, ver, (u64)hot + (check_p << 12),
+							bad_off, exp, got);
+					goto out;
+				}
+			} else {
+				if (!verify_compressible_page(hot + (check_p << 12),
+							      page_seed(wid, 0, check_p),
+							      &bad_off, &exp, &got)) {
+					report_mismatch("HOT_COMP_CORRUPT", "hot",
+							wid, ver, (u64)hot + (check_p << 12),
+							bad_off, exp, got);
+					goto out;
+				}
+			}
+			__atomic_add_fetch(&slot->hot_iters, 1, __ATOMIC_RELAXED);
+		}
+
+		/* Phase B: exact 2.41 MiB Scudo Secondary mixed-entropy cycle. */
+		base = (u8 *)syscall6(SYS_mmap, 0, (long)SCUDO_RESERVE_SIZE,
+				      PROT_NONE,
+				      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+				      -1, 0);
+		if ((long)base < 0) {
+			syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+			continue;
+		}
+		commit = (u8 *)syscall6(SYS_mmap, (long)(base + SCUDO_COMMIT_OFF),
+					(long)SCUDO_COMMIT_SIZE,
+					PROT_READ | PROT_WRITE,
+					MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+					-1, 0);
+		if ((long)commit < 0 || commit != base + SCUDO_COMMIT_OFF) {
+			syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+			syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+			continue;
+		}
+
+		/* Publish BEFORE header write so attacker can race allocation stores. */
+		slot->transient_len = SCUDO_COMMIT_SIZE;
+		__atomic_store_n(&slot->transient_addr, (u64)commit, __ATOMIC_RELEASE);
+
+		ver++;
+		write_scudo_sandwich(commit, (u64)base, (u64)commit,
+				     SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, ver);
+
+		/* Fill mixed-entropy payload: odd pages incompressible (-E2BIG ->
+		 * zram0 fallback), even pages compressible (-> SWP_MEMCOMP). */
+		for (p = 1; p < SCUDO_COMMIT_PAGES; p++) {
+			u64 sd = page_seed(wid, iter, p);
+
+			if (p & 1)
+				fill_incompressible_page(commit + (p << 12), sd);
+			else
+				fill_compressible_page(commit + (p << 12), sd);
+			/* Periodically check & bump header page mid-fill. */
+			if ((p & 63) == 0) {
+				if (!verify_scudo_sandwich(commit, "scudo_mid", wid, iter,
+							   (u64)base, (u64)commit,
+							   SCUDO_COMMIT_SIZE,
+							   SCUDO_RESERVE_SIZE, ver)) {
+					__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
+					syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+					goto out;
+				}
+			}
+		}
+
+		/* Keep the 2.41 MiB VMA across 4 sub-rounds so attacker's
+		 * MADV_PAGEOUT completes pass 1 (-E2BIG rollback) AND pass 2
+		 * (zram0 swapout), creating adjacent SWP_MEMCOMP + zram0 PTEs. */
+		for (sub = 0; sub < 4 && !__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE); sub++) {
+			u64 bad_off = 0, exp = 0, got = 0;
+			u64 k;
+
+			syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+			if (!verify_scudo_sandwich(commit, "scudo_sub", wid, iter,
+						   (u64)base, (u64)commit,
+						   SCUDO_COMMIT_SIZE,
+						   SCUDO_RESERVE_SIZE, ver)) {
+				__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
+				syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+				goto out;
+			}
+			for (k = 1 + sub; k < SCUDO_COMMIT_PAGES; k += 17) {
+				u64 sd = page_seed(wid, iter, k);
+
+				if (k & 1) {
+					if (!verify_incompressible_page(commit + (k << 12), sd,
+									&bad_off, &exp, &got)) {
+						report_mismatch("SCUDO_INCOMP_CORRUPT", "scudo_sub",
+								wid, iter, (u64)commit + (k << 12),
+								bad_off, exp, got);
+						__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
+						syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+						goto out;
+					}
+				} else {
+					if (!verify_compressible_page(commit + (k << 12), sd,
+								      &bad_off, &exp, &got)) {
+						report_mismatch("SCUDO_COMP_CORRUPT", "scudo_sub",
+								wid, iter, (u64)commit + (k << 12),
+								bad_off, exp, got);
+						__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
+						syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+						goto out;
+					}
+				}
+			}
+			ver++;
+			write_scudo_sandwich(commit, (u64)base, (u64)commit,
+					     SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, ver);
+		}
+
+		/* Final check right before unmap (mirrors MapAllocator::deallocate). */
+		verify_scudo_sandwich(commit, "scudo_pre_unmap", wid, iter,
+				      (u64)base, (u64)commit,
+				      SCUDO_COMMIT_SIZE, SCUDO_RESERVE_SIZE, ver);
+
+		__atomic_store_n(&slot->transient_addr, 0, __ATOMIC_RELEASE);
+		syscall6(SYS_munmap, (long)base, (long)SCUDO_RESERVE_SIZE, 0, 0, 0, 0);
+		__atomic_add_fetch(&slot->scudo_iters, 1, __ATOMIC_RELAXED);
+	}
+
+out:
+	__atomic_store_n(&slot->hot_addr, 0, __ATOMIC_RELEASE);
+	syscall6(SYS_munmap, (long)hot, (long)SCUDO_HOT_SIZE, 0, 0, 0, 0);
+	__atomic_store_n(&slot->done, 1, __ATOMIC_RELEASE);
+}
+
+static void reclaim_attacker_fn(void *arg)
+{
+	u64 nworkers = (u64)arg;
+	u64 pbytes = ((u64)SCUDO_PRESSURE_MIB & ~1UL) << 20;
+	u8 *pbuf = NULL;
+	u64 pcursor = 0, round = 0;
+
+	if (pbytes) {
+		pbuf = (u8 *)syscall6(SYS_mmap, 0, (long)pbytes,
+				      PROT_READ | PROT_WRITE,
+				      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+				      -1, 0);
+		if ((long)pbuf < 0)
+			pbuf = NULL;
+	}
+
+	while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+		u64 w;
+
+		for (w = 0; w < nworkers; w++) {
+			u64 h = __atomic_load_n(&g_slots[w].hot_addr, __ATOMIC_ACQUIRE);
+			u64 t = __atomic_load_n(&g_slots[w].transient_addr, __ATOMIC_ACQUIRE);
+
+			if (h) {
+				/* Two back-to-back MADV_PAGEOUT calls drive
+				 * incompressible pages through pass 1 (-E2BIG
+				 * rollback) and pass 2 (zram0 swapout). */
+				long r1 = syscall6(SYS_madvise, (long)h, (long)SCUDO_HOT_SIZE,
+						   MADV_PAGEOUT, 0, 0, 0);
+				long r2 = syscall6(SYS_madvise, (long)h, (long)SCUDO_HOT_SIZE,
+						   MADV_PAGEOUT, 0, 0, 0);
+
+				if (r1 == 0)
+					__atomic_add_fetch(&g_madvise_ok, 1, __ATOMIC_RELAXED);
+				else
+					__atomic_add_fetch(&g_madvise_err, 1, __ATOMIC_RELAXED);
+				if (r2 == 0)
+					__atomic_add_fetch(&g_madvise_ok, 1, __ATOMIC_RELAXED);
+			}
+			if (t) {
+				/* Hammer page 0 + its 15 adjacent mixed-entropy
+				 * neighbors (64 KiB, same L3 PTE page) twice so
+				 * SWP_MEMCOMP and zram0 PTEs sit side-by-side
+				 * fast; sweep the full 2.41 MiB VMA every 2nd
+				 * round. */
+				long r0 = syscall6(SYS_madvise, (long)t, 16UL * 4096UL,
+						   MADV_PAGEOUT, 0, 0, 0);
+				long r1 = syscall6(SYS_madvise, (long)t, 16UL * 4096UL,
+						   MADV_PAGEOUT, 0, 0, 0);
+				long r2 = -1;
+
+				if ((round & 1) == 0) {
+					r2 = syscall6(SYS_madvise, (long)t,
+						      (long)SCUDO_COMMIT_SIZE,
+						      MADV_PAGEOUT, 0, 0, 0);
+					syscall6(SYS_madvise, (long)t,
+						 (long)SCUDO_COMMIT_SIZE,
+						 MADV_PAGEOUT, 0, 0, 0);
+				}
+
+				if (r0 == 0 || r1 == 0 || r2 == 0)
+					__atomic_add_fetch(&g_madvise_ok, 1, __ATOMIC_RELAXED);
+				else
+					__atomic_add_fetch(&g_madvise_err, 1, __ATOMIC_RELAXED);
+			}
+		}
+
+		/* Periodically sweep a 2 MiB slice of the background pressure
+		 * mapping to sustain real kswapd0 / direct reclaim pressure. */
+		if (pbuf && (round & 7) == 0) {
+			u64 i;
+
+			for (i = 0; i < 512; i++) {
+				u64 off = (pcursor + (i << 12)) % pbytes;
+
+				if ((i & 3) == 0)
+					fill_incompressible_page(pbuf + off, round + i + 1);
+				else
+					pbuf[off] = (u8)(round + i);
+			}
+			syscall6(SYS_madvise, (long)(pbuf + (pcursor % pbytes)),
+				 2UL << 20, MADV_PAGEOUT, 0, 0, 0);
+			pcursor = (pcursor + (2UL << 20)) % pbytes;
+			__atomic_add_fetch(&g_pressure_sweeps, 1, __ATOMIC_RELAXED);
+		}
+		round++;
+	}
+
+	if (pbuf)
+		syscall6(SYS_munmap, (long)pbuf, (long)pbytes, 0, 0, 0, 0);
+}
+
+static void scudo_race_child(void)
+{
+	u64 nworkers = SCUDO_WORKERS;
+	u64 w, start, last_hb;
+	u8 *stacks[SCUDO_MAX_WORKERS + 1];
+	struct scudo_stats_snap st_before, st_cur;
+
+	read_stats_snap(&st_before);
+	dump_stats_snap("start", &st_before);
+	dump_file_inline("memcomp_stat_start", "/sys/kernel/mm/memcomp/stat");
+
+	for (w = 0; w < nworkers; w++) {
+		stacks[w] = (u8 *)syscall6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE,
+					   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if ((long)stacks[w] < 0) {
+			write_all("SCUDO_RACE: worker stack mmap failed\n");
+			syscall6(SYS_exit_group, 2, 0, 0, 0, 0, 0);
+		}
+		if (spawn_thread(scudo_worker_fn, (void *)w,
+				 (void *)((u64)(stacks[w] + 65536) & ~15UL)) < 0) {
+			write_all("SCUDO_RACE: spawn worker failed\n");
+			syscall6(SYS_exit_group, 2, 0, 0, 0, 0, 0);
+		}
+	}
+	stacks[nworkers] = (u8 *)syscall6(SYS_mmap, 0, 65536, PROT_READ | PROT_WRITE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if ((long)stacks[nworkers] < 0 ||
+	    spawn_thread(reclaim_attacker_fn, (void *)nworkers,
+			 (void *)((u64)(stacks[nworkers] + 65536) & ~15UL)) < 0) {
+		write_all("SCUDO_RACE: spawn attacker failed\n");
+		syscall6(SYS_exit_group, 2, 0, 0, 0, 0, 0);
+	}
+
+	start = now_secs();
+	last_hb = start;
+	for (;;) {
+		u64 now = now_secs();
+		u64 elapsed = (now >= start) ? (now - start) : 0;
+
+		if (__atomic_load_n(&g_mismatches, __ATOMIC_ACQUIRE) > 0)
+			break;
+		if (elapsed >= (u64)SCUDO_SECONDS)
+			break;
+		if (now - last_hb >= 15) {
+			u64 siters = 0, hiters = 0;
+
+			last_hb = now;
+			for (w = 0; w < nworkers; w++) {
+				siters += __atomic_load_n(&g_slots[w].scudo_iters, __ATOMIC_RELAXED);
+				hiters += __atomic_load_n(&g_slots[w].hot_iters, __ATOMIC_RELAXED);
+			}
+			read_stats_snap(&st_cur);
+			log_lock();
+			write_all("SCUDO_RACE: heartbeat ");
+			write_num(elapsed);
+			write_all("s/");
+			write_num(SCUDO_SECONDS);
+			write_all("s scudo_iters=");
+			write_num(siters);
+			write_all(" hot_iters=");
+			write_num(hiters);
+			write_all(" madvise_ok=");
+			write_num(__atomic_load_n(&g_madvise_ok, __ATOMIC_RELAXED));
+			write_all(" sweeps=");
+			write_num(__atomic_load_n(&g_pressure_sweeps, __ATOMIC_RELAXED));
+			write_all(" mismatches=");
+			write_num(__atomic_load_n(&g_mismatches, __ATOMIC_RELAXED));
+			write_all("\n");
+			dump_stats_snap("hb", &st_cur);
+			log_unlock();
+		}
+		sleep_secs(1);
+	}
+
+	__atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+	for (w = 0; w < nworkers; w++) {
+		u64 wait_s = 0;
+
+		while (!__atomic_load_n(&g_slots[w].done, __ATOMIC_ACQUIRE) && wait_s < 15) {
+			sleep_secs(1);
+			wait_s++;
+		}
+	}
+
+	{
+		u64 siters = 0, hiters = 0;
+		u64 d_evict, d_evict_pg, d_refault, d_refault_pg;
+		u64 d_reject, d_pswpout, d_pswpin, mis;
+
+		for (w = 0; w < nworkers; w++) {
+			siters += __atomic_load_n(&g_slots[w].scudo_iters, __ATOMIC_RELAXED);
+			hiters += __atomic_load_n(&g_slots[w].hot_iters, __ATOMIC_RELAXED);
+		}
+		read_stats_snap(&st_cur);
+		d_evict = (st_cur.evictions >= st_before.evictions) ?
+			  (st_cur.evictions - st_before.evictions) : st_cur.evictions;
+		d_evict_pg = (st_cur.evictions_pages >= st_before.evictions_pages) ?
+			     (st_cur.evictions_pages - st_before.evictions_pages) : st_cur.evictions_pages;
+		d_refault = (st_cur.refaults >= st_before.refaults) ?
+			    (st_cur.refaults - st_before.refaults) : st_cur.refaults;
+		d_refault_pg = (st_cur.refault_pages >= st_before.refault_pages) ?
+			       (st_cur.refault_pages - st_before.refault_pages) : st_cur.refault_pages;
+		d_reject = (st_cur.raw_reject >= st_before.raw_reject) ?
+			   (st_cur.raw_reject - st_before.raw_reject) : st_cur.raw_reject;
+		d_pswpout = (st_cur.pswpout >= st_before.pswpout) ?
+			    (st_cur.pswpout - st_before.pswpout) : st_cur.pswpout;
+		d_pswpin = (st_cur.pswpin >= st_before.pswpin) ?
+			   (st_cur.pswpin - st_before.pswpin) : st_cur.pswpin;
+		mis = __atomic_load_n(&g_mismatches, __ATOMIC_ACQUIRE);
+
+		log_lock();
+		write_all("SCUDO_RACE: FINAL scudo_iters=");
+		write_num(siters);
+		write_all(" hot_iters=");
+		write_num(hiters);
+		write_all(" madvise_ok=");
+		write_num(__atomic_load_n(&g_madvise_ok, __ATOMIC_RELAXED));
+		write_all(" madvise_err=");
+		write_num(__atomic_load_n(&g_madvise_err, __ATOMIC_RELAXED));
+		write_all(" delta_evictions=");
+		write_num(d_evict);
+		write_all(" delta_evict_pages=");
+		write_num(d_evict_pg);
+		write_all(" delta_refaults=");
+		write_num(d_refault);
+		write_all(" delta_refault_pages=");
+		write_num(d_refault_pg);
+		write_all(" delta_raw_reject=");
+		write_num(d_reject);
+		write_all(" delta_pswpout=");
+		write_num(d_pswpout);
+		write_all(" delta_pswpin=");
+		write_num(d_pswpin);
+		write_all(" zram_orig=");
+		write_num(st_cur.zram_orig);
+		write_all(" zram_max=");
+		write_num(st_cur.zram_max);
+		write_all(" mismatches=");
+		write_num(mis);
+		write_all("\n");
+		dump_file_inline("memcomp_stat", "/sys/kernel/mm/memcomp/stat");
+		dump_file_inline("memcomp_user_events", "/sys/kernel/mm/memcomp/user_events");
+		dump_file_inline("memcomp_events", "/sys/kernel/mm/memcomp/events");
+		dump_file_inline("zram0_mm_stat", "/sys/block/zram0/mm_stat");
+		log_unlock();
+
+		if (mis > 0) {
+			write_all("SCUDO_RACE: VERDICT FAIL_MISMATCH\n");
+			syscall6(SYS_exit_group, 10, 0, 0, 0, 0, 0);
+		}
+#if SCUDO_COEXIST
+		if (d_evict == 0 || d_refault == 0 || (d_pswpout == 0 && st_cur.zram_max == 0)) {
+			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (need memcomp evictions/refaults AND zram0 fallback)\n");
+			syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
+		}
+#else
+		if (d_evict == 0 || d_refault == 0) {
+			write_all("SCUDO_RACE: VERDICT FAIL_NO_COVERAGE (need memcomp evictions/refaults)\n");
+			syscall6(SYS_exit_group, 11, 0, 0, 0, 0, 0);
+		}
+#endif
+		write_all("SCUDO_RACE: VERDICT PASS\n");
+		syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+	}
+}
+
+static void scudo_race_test(void)
+{
+	long pid, st = 0;
+
+	setup_sys_dev_and_thp();
+#if SCUDO_COEXIST
+	write_all("SCUDO_RACE: arm=coexist (memcomp + zram0 swapon)\n");
+	if (setup_zram_swap(SCUDO_ZRAM_MIB) != 0) {
+		write_all("SCUDO_RACE: VERDICT FAIL_SETUP (zram0 swapon failed)\n");
+		return;
+	}
+#else
+	write_all("SCUDO_RACE: arm=memcomp_only (no swapon)\n");
+#endif
+	write_all("SCUDO_RACE: workers=");
+	write_num(SCUDO_WORKERS);
+	write_all(" seconds=");
+	write_num(SCUDO_SECONDS);
+	write_all(" pressure_mib=");
+	write_num(SCUDO_PRESSURE_MIB);
+	write_all("\n");
+
+	pid = syscall6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+	if (pid == 0) {
+		scudo_race_child();
+		syscall6(SYS_exit_group, 99, 0, 0, 0, 0, 0);
+	}
+	if (pid < 0) {
+		write_all("SCUDO_RACE: VERDICT FAIL_SETUP (fork failed)\n");
+		return;
+	}
+	for (;;) {
+		long r = syscall6(SYS_wait4, pid, (long)&st, WNOHANG, 0, 0, 0);
+
+		if (r != 0)
+			break;
+		sleep_secs(2);
+	}
+	write_all("SCUDO_RACE: child exited status=");
+	if ((st & 0x7f) == 0) {
+		write_num((u64)((st >> 8) & 0xff));
+		write_all("\n");
+	} else {
+		write_all("signal_");
+		write_num((u64)(st & 0x7f));
+		write_all("\nSCUDO_RACE: VERDICT FAIL_SIGNAL\n");
+	}
+	write_all("SCUDO_RACE: DONE\n");
+}
+#endif
+
 void _start(void)
 {
 	long fd;
@@ -433,6 +1630,15 @@ void _start(void)
 	dump_meminfo_head();
 #endif
 
+#ifdef SCUDO_RACE_TEST
+	dump_meminfo_head();
+	scudo_race_test();
+	dump_meminfo_head();
+	write_all("QEMU-BOOT: scudo_race complete, powering off guest\n");
+	syscall6(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+		 LINUX_REBOOT_CMD_POWER_OFF, 0, 0, 0);
+#endif
+
 	write_all("QEMU-BOOT: init is idle, everything above is complete\n");
 	for (;;)
 		sleep_secs(3600);
@@ -445,9 +1651,22 @@ log "compiling the static /init with ${CROSS_CC}"
 # headers (libc6-dev-arm64-cross) are only a Recommends of the cross gcc, so a
 # libc-based /init fails with <bits/wordsize.h>: No such file or directory.
 CFLAGS=(-O2 -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector
-	-fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,-e,_start)
+	-mno-outline-atomics -fno-asynchronous-unwind-tables -fno-unwind-tables
+	-Wl,-e,_start)
 if [ "${QEMU_INIT_MODE}" = "pressure" ]; then
 	CFLAGS+=(-DPRESSURE_TEST -DPRESSURE_MIB="${QEMU_PRESSURE_MIB}")
+elif [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
+	SCUDO_COEXIST=1
+	[ "${QEMU_SCUDO_ARM}" = "memcomp_only" ] && SCUDO_COEXIST=0
+	CFLAGS+=(
+		-DSCUDO_RACE_TEST
+		-DSCUDO_COEXIST="${SCUDO_COEXIST}"
+		-DSCUDO_SECONDS="${QEMU_SCUDO_SECONDS}"
+		-DSCUDO_WORKERS="${QEMU_SCUDO_WORKERS}"
+		-DSCUDO_ZRAM_MIB="${QEMU_SCUDO_ZRAM_MIB}"
+		-DSCUDO_PRESSURE_MIB="${QEMU_SCUDO_PRESSURE_MIB}"
+		-DSCUDO_THP_STR="\"${QEMU_SCUDO_THP}\""
+	)
 fi
 if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
 	CFLAGS+=(-DCHECK_ZRAM)
@@ -547,6 +1766,10 @@ ZRAM_OK_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM OK' "${LOG}" || true)"
 ZRAM_FAIL_LINE="$(grep -m1 -E 'QEMU-BOOT: ZRAM: (FAILED|warning)' "${LOG}" || true)"
 ZRAM_SIZE_LINE="$(grep -m1 -F 'QEMU-BOOT: ZRAM: /sys/block/zram0/disksize=' "${LOG}" || true)"
 MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' "${LOG}" || true)"
+SCUDO_VERDICT_LINE="$(grep -E 'SCUDO_RACE: VERDICT ' "${LOG}" | tail -n1 || true)"
+SCUDO_FINAL_LINE="$(grep -E 'SCUDO_RACE: FINAL ' "${LOG}" | tail -n1 || true)"
+SCUDO_MISMATCH_LINE="$(grep -m1 -E 'SCUDO_RACE: MISMATCH ' "${LOG}" || true)"
+KERNEL_WARN_LINE="$(grep -m1 -E 'WARNING: CPU:|kernel BUG at |BUG: ' "${LOG}" || true)"
 
 {
 	echo "label: ${LABEL}"
@@ -596,6 +1819,17 @@ MEMCOMP_LINE="$(grep -m1 -E 'memcomp: (using|disabled|falling back|compressor)' 
 			echo "zram device: NOT AVAILABLE - ${ZRAM_FAIL_LINE:-<no zram line in the log>}"
 		fi
 	fi
+	if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
+		echo "scudo_race arm: ${QEMU_SCUDO_ARM} (workers=${QEMU_SCUDO_WORKERS}, seconds=${QEMU_SCUDO_SECONDS}, zram_mib=${QEMU_SCUDO_ZRAM_MIB}, pressure_mib=${QEMU_SCUDO_PRESSURE_MIB}, thp=${QEMU_SCUDO_THP})"
+		echo "scudo_race verdict: ${SCUDO_VERDICT_LINE:-<incomplete/timeout>}"
+		echo "scudo_race final: ${SCUDO_FINAL_LINE:-<none>}"
+		if [ -n "${SCUDO_MISMATCH_LINE}" ]; then
+			echo "scudo_race first mismatch: ${SCUDO_MISMATCH_LINE}"
+		fi
+		if [ -n "${KERNEL_WARN_LINE}" ]; then
+			echo "kernel warning/BUG: ${KERNEL_WARN_LINE}"
+		fi
+	fi
 	echo
 	echo "last 20 log lines:"
 	tail -n 20 "${LOG}"
@@ -625,6 +1859,18 @@ if [ "${QEMU_CHECK_ZRAM}" = "true" ]; then
 		report "  zram: NOT AVAILABLE - ${ZRAM_FAIL_LINE:-<no zram line in the log>}"
 	fi
 	report "  memcomp: ${MEMCOMP_LINE:-<no memcomp line in the log>}"
+fi
+if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
+	report "  scudo_race: arm=${QEMU_SCUDO_ARM} verdict=${SCUDO_VERDICT_LINE:-<incomplete>}"
+	if [ -n "${SCUDO_FINAL_LINE}" ]; then
+		report "  ${SCUDO_FINAL_LINE}"
+	fi
+	if [ -n "${SCUDO_MISMATCH_LINE}" ]; then
+		report "  ${SCUDO_MISMATCH_LINE}"
+	fi
+	if [ -n "${KERNEL_WARN_LINE}" ]; then
+		report "  kernel warning/BUG: ${KERNEL_WARN_LINE}"
+	fi
 fi
 if [ -n "${PANIC}" ]; then
 	report "  panic: ${PANIC}"
@@ -657,6 +1903,19 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 		echo "| initcalls | ${CALL_COUNT} |"
 		echo "| last initcall entered | \`${LAST_CALLED:-none}\` |"
 		echo "| last initcall returned | \`${LAST_RETURNED:-none}\` |"
+		if [ "${QEMU_INIT_MODE}" = "scudo_race" ]; then
+			echo "| scudo_race arm | \`${QEMU_SCUDO_ARM}\` |"
+			echo "| scudo_race verdict | \`${SCUDO_VERDICT_LINE:-incomplete}\` |"
+			if [ -n "${SCUDO_FINAL_LINE}" ]; then
+				echo "| scudo_race final | \`${SCUDO_FINAL_LINE}\` |"
+			fi
+			if [ -n "${SCUDO_MISMATCH_LINE}" ]; then
+				echo "| scudo_race mismatch | \`${SCUDO_MISMATCH_LINE}\` |"
+			fi
+			if [ -n "${KERNEL_WARN_LINE}" ]; then
+				echo "| kernel warning/BUG | \`${KERNEL_WARN_LINE}\` |"
+			fi
+		fi
 		echo
 		echo '```'
 		tail -n 20 "${LOG}"
