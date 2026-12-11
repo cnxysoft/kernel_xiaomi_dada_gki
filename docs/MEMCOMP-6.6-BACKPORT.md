@@ -252,6 +252,27 @@ workingset_load/workingset_store/writeback/writeback_batch`），`mm/memcomp.c` 
 （memcomp 默认压缩器是 zstd），且我们树 `lib/lz4/` 本来没有这个文件。
 `mm/hmm.c` 与 `mm/memcontrol.c` 与 overlay 完全相同，无需进补丁。
 
+### 6.1b 后续补丁（0007–0016，2026-12-10/11）
+
+首版 0001–0006 是「能跑」的最小闭环；与上游 `nakixii/memcomp` 逐函数对照后
+（`artifacts/recon/memcomp-parity.md`，11 项 ACCIDENTAL-DROP），又补了 10 个补丁：
+
+| 补丁 | 修的什么 | 依据 / 证据 | 状态 |
+|---|---|---|---|
+| `0007` incompressible 回退 | 不可压缩页永不回退 zram0，形成回收活锁（真机 zram0 只用 69 MiB、UMMS 卡 zstd） | 上游 v1-0003 守卫；QEMU 前后对照 `zram_orig` 577 KiB vs 4 MB | 已合 main（`91d0417`） |
+| `0008` zap COW 守卫 | `even_cows=false` 路径（tmpfs punch、O_DIRECT 覆盖）丢 COW 私有页 | QEMU 两臂：`PUNCHED_MISMATCH=512` → `0`（`48501075723`/`48501095297`） | 已合 main |
+| `0009` MGLRU aging | `can_age_anon_pages()` 不认 memcomp 页，MGLRU 下不老化 | 上游 v1-0003 一行；编译 + 语义 | 已合 main |
+| `0010` migration hook | 缺 `memcomp_migrate_folio()` 接线，压缩页被 compaction 迁移后丢 `folio->swap`、留下悬空 owner | `memcmp-parity` A5 可达性分析；QEMU 有/无 0010 两臂均 0 mismatch（防御性） | 已合 main |
+| `0011` release_folio | `mapping == NULL` 时不释放 memcomp folio，直接回收失败 | QEMU 三臂：跳过 0011 时 `anon_finish_fail` 100%、evictions ×2.08 | 已合 main（`1cd6afb`） |
+| `0012` 脏 swapcache 重压缩 | 脏页在 swapcache 里被跳过，stored=0、白落 zram | QEMU 三臂：跳过 0012 时 `stored_delta=0 pswpout_delta=499` | 已合 main |
+| `0013` shmem retry（A10） | `shmem_writepage()` 换出失败后不重试 memcomp，memcomp-only 下无限 redirty | 上游 v1-0006 两处 retry；静态重建 + 脚本 gate | 分支 `fix/memcomp-remaining-parity@59d486b`，CI `48701590510` ✅ |
+| `0014` UFFD 独占性（A7） | `move_pages_ptes()` 只查 head 的 `PageAnonExclusive`，PTE-mapped 大 folio 误报 `-EBUSY` | 上游 v1-0001 page 粒度检查 | 同上 |
+| `0015` precheck（A9） | ctx 满时 reserve→rollback 空转 | 上游 v1-0003 precheck（行为等价） | 同上 |
+| `0016` hmm fault（A11） | `hmm_vma_handle_pte()` 未把 memcomp entry 当 fault | 上游 v1-0003 3 行；`CONFIG_HMM_MIRROR` 未开，属 latent | 同上 |
+
+注：`patches/vendor/0012`（arm64 `memcmp.S` 未保护 NEON）是**另一个系列**的编号，
+与这里的 `patches/memcomp/0012` 无关，详见 `docs/STATUS.md` §5 与热重启报告附录 H。
+
 ### 6.2 补丁是怎么来的（可复现）
 
 ```bash
