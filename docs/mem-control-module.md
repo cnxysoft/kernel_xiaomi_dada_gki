@@ -12,8 +12,8 @@ v2.1.0 起模块**独占 zram 管理**：主压缩器（`comp_algorithm`）和�
 不再需要单独的 `zram-multicomp` 模块。
 
 - 模块 id：`mem_control`
-- 版本：`v2.1.5`（versionCode 215）
-- 安装包：`artifacts/mem_control-v2.1.5.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 版本：`v2.1.6`（versionCode 216）
+- 安装包：`artifacts/mem_control-v2.1.6.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
 - 持久化语义：**应用即持久化**，开机自动恢复当前配置，没有单独的「开机自动应用」开关。
   两类设置互相独立：WSF/swappiness 的锁由 `ENABLED` 控制，「取消固定」只解除它们；
   压缩器、冷页参数与 zstd 等级只要存过就在开机时恢复，清掉要用 zram 卡的
@@ -204,16 +204,27 @@ nohup sh /data/adb/modules/mem_control/bin/memctl.sh daemon >/dev/null 2>&1 &
    不会出现「进程在跑但 pid 文件没有」的孤儿；
 5. daemon 启动时发现 `daemon.pid` 已经指向另一个活着的 daemon，会直接退出，拒绝起第二个。
 
-**每一轮的循环**：
+**启动时的自我隔离**（`daemon_isolate`，全部尽力而为、失败只记日志）：新会话
+（`setsid`）、`oom_score_adj=-1000`、`nice -n -5`；若本进程落在可冻结的 cgroup 子树上，
+尝试换到 `cgroup.freeze=0` 的父级或自建的 `/sys/fs/cgroup/memctl`。**注意：隔离的收益是
+信号/OOM 保护，不是防冻结**——daemon 在 unified `0::/`（root cgroup），而 `cgroup.freeze`
+只写 per-app 子树，详见 `docs/MEMCONTROL-DAEMON-DURABILITY.md` §2/§4。
 
-1. `sleep RECOMP_INTERVAL`（默认 1800s，最小 60s）；
-2. 重新读 `config.env`；
-3. `ZRAM_ALGO2` 为空 → 记日志 `daemon: the configuration changed, stopping` 后退出；
-4. `echo "$RECOMP_IDLE" > /sys/block/zram0/idle`（默认 3600s，最小 60s）；
-5. `echo "type=idle threshold=$RECOMP_THRESH" > /sys/block/zram0/recompress`（默认 2048）；
-6. 记日志 `daemon: recompression pass done`；写失败则记日志并等下一轮；
-7. 成功一轮后再读一次 `config.env`：二级被清空或 `idle` 节点消失就立即退出，
-   不必再睡满一个周期才响应配置变化。
+**每一轮（v2.1.6 起是 60 秒分片，见 §2.3.1）**：
+
+1. 重新读 `config.env`；
+2. `ZRAM_ALGO2` 为空 → 记日志 `daemon: the configuration changed, stopping` 后退出；
+   `idle` 节点消失同样退出；
+3. 写心跳（`daemon.heartbeat`），`sleep` 一个分片（正常 60s，第一片 5s，便于尽快补跑）；
+4. 用 `/proc/uptime`（boottime）判断截止时间是否已到；到点且**亮屏**才跑 pass：
+   `echo "$RECOMP_IDLE" > /sys/block/zram0/idle`、
+   `echo "type=idle threshold=$RECOMP_THRESH" > /sys/block/zram0/recompress`（默认 2048），
+   并记 `daemon: pass ran (reason=…, asleep …, awake …, compr …, mem …, dur …, failed_freeze +…)`；
+5. pass 前后读 `/sys/block/zram0/mm_stat` 的 `compr_data_size`/`mem_used_total` 差值作为
+   "真的重压了"的证据（zram 驱动没有 recompression 计数器）；
+6. 截止时间到点但息屏 → 置 `pending=1` 并记 `daemon: pass deferred (…screen=off…)`，
+   不推进截止时间；下一次亮屏的分片立刻补跑（`reason=pending`）；若已经落后多个周期，
+   只补一次并重同步，不雪崩式追帧。
 
 **语义**：超过 `RECOMP_IDLE` 秒没有被访问的页被标记为 idle，交给二级压缩器重压；
 重压后仍然大于 `RECOMP_THRESH` 字节的页保留在二级压缩器里。阈值判定由内核的
@@ -228,8 +239,33 @@ nohup sh /data/adb/modules/mem_control/bin/memctl.sh daemon >/dev/null 2>&1 &
 - daemon **只**看二级压缩器配置：`ZRAM_ALGO2` 被清空时下一轮退出；与 `ENABLED` 无关；
 - 进程退出时**只删属于自己的** `daemon.pid`（pid 对不上就不动，避免删掉接替自己的新 daemon 的 pid 文件）。
 
-**改参数不会立刻作用在正在跑的这一轮**：daemon 每轮开头重新读配置，新的 idle/threshold
-从下一轮开始生效；周期本身也是下一轮 `sleep` 时才用新值。这些都只写配置、不重置设备。
+**改参数不会立刻作用在正在跑的这一轮**：daemon 每个分片都重新读配置，新的 idle/threshold
+从下一次 pass 开始生效；周期本身在下一个分片用新值。这些都只写配置、不重置设备。
+
+### 2.3.1 daemon 定时语义、失活与冻结（v2.1.6）
+
+真机（小米 15）上 daemon 曾出现"进程还在、但很久不干活"：**不是被 cgroup 冻住，而是设备
+长期处于 s2idle**（dmesg 里累计 30 次 `PM: suspend entry (s2idle)`），而 `sleep` 走
+CLOCK_MONOTONIC、不含挂起时间，于是 `sleep RECOMP_INTERVAL` 实际是"每 RECOMP_INTERVAL 秒
+醒着的时间"。完整证据链与假设判别见 `docs/MEMCONTROL-DAEMON-DURABILITY.md`，这里只列行为：
+
+- **计时基准**：截止时间用 `/proc/uptime`（CLOCK_BOOTTIME，含挂起），60 秒分片轮询；
+  `RECOMP_INTERVAL` 仍是"墙钟秒"，但实际执行落在最近的亮屏分片上；resume 后最多 60 秒
+  内补跑。
+- **亮屏闸门**：pass 只在亮屏时运行。pass 是同步 sysfs 写、不可冻结，撞上 suspend 会让 PM
+  核 freeze 超时（`Freezing user space processes failed`）从而中止挂起；亮屏闸门是主要缓解。
+  没有可读 backlight 节点的设备上"视为亮屏"，不阻塞。
+- **心跳**：`/data/adb/mem_control/daemon.heartbeat`（seq / boottime / boot_id + `screen=`、
+  `pending=`、`next_bt=`、pass 证据）；`daemon.log` 是 200 行环形，事件同时写主日志
+  `mem_control.log`（`durability:` 前缀）。`mem_control.log` 的时间戳是 boottime。
+- **外部 kick**：`memctl.sh kick` 在 pid 不存在 / boot_id 不符 / 心跳年龄超过
+  `RECOMP_INTERVAL + 900` 秒时重启 daemon，否则打印 `{"kick":"healthy",…}`；
+  `post-fs-data.sh`、`service.sh`、WebUI `status` 拉取（节流 ≥300s）都会触发。
+  显式 `stop`（`daemon.stopped`）不会被 kick 复活。
+- **感知与降级**：分片里若"多花的时间"没有对应 suspend 计数，记
+  `daemon: was frozen for Xs` 并写 `daemon.lastgap`；600 秒内 3 次 kick 重启 → 写
+  `daemon.degraded`，`status` JSON 暴露 `daemon_degraded` / `daemon_last_gap_s`，
+  WebUI 提示"系统在冻结后台进程，建议改用一次性触发"。
 
 ### 2.4 zstd 压缩等级
 
@@ -573,6 +609,21 @@ KERNEL_ID=''
 | 「清除压缩器设置」后再把二级压缩器切回 zstd，daemon 一直显示未运行 | daemon 只在 `boot` 末尾启动；`zram-config` 只会 `stop_daemon`，运行时改压缩器后没人再把它拉起来 | 抽出 `start_daemon()`（无二级或内核无 idle 节点就只停不启），`zram-config` 改完配置立即调用；`boot` 共用同一段逻辑 |
 
 ---
+
+### v2.1.6（2026-12-11，小米 15 / 6.6.144-android15-8-4k）
+
+针对"daemon 进程还在、按 RECOMP_INTERVAL 不干活"的真机报告。机理不是 cgroup 冻结，而是
+系统长期 s2idle + `sleep`（CLOCK_MONOTONIC）不计挂起时间，以及 pass 与 suspend 对撞
+（pass 不可冻结，反而中止挂起）。详见 `docs/MEMCONTROL-DAEMON-DURABILITY.md`。
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 夜间几乎不跑 pass；日志里两轮相隔数千秒 | `sleep RECOMP_INTERVAL` 走 CLOCK_MONOTONIC，挂起时间不计入；错过的时间点不补跑 | 改为 boottime（`/proc/uptime`）截止时间 + 60 秒分片；到点补跑一次并重同步，不雪崩 |
+| 息屏时 pass 被推迟，亮屏后要等很久才补 | 没有欠账记忆 | `pending` 标记：息屏到点不推进 deadline，亮屏后第一个分片立刻补跑（`reason=pending`） |
+| pass 撞上 suspend 导致挂起失败（`failed_freeze` 增长） | pass 是同步 sysfs 写、任务不可冻结，PM 核 freeze 超时 | 亮屏闸门：pass 只在亮屏时跑；日志记录 pass 前后 `failed_freeze` 增量 |
+| daemon 失联后无人知晓，kick 无处可依 | 没有跨进程进度记账 | 每分片写 `daemon.heartbeat`；新增 `kick`（post-fs-data / service / WebUI status 节流触发），按心跳年龄与 boot_id 判定重启 |
+| 被冻结/被挂起时无法自救 | 被冻进程不运行 | 外部 kick + 心跳；连续 3 次 10 分钟内重启失败 → `daemon.degraded`，status/WebUI 暴露 |
+
 
 ## 6. 静态验证（已完成）
 
@@ -930,6 +981,16 @@ ps -A | grep memctl
 - 模块不接管厂商的 zram 初始化：如果厂商脚本在 `early-boot` 之前就把 zram 初始化好了，
   且压缩器与配置不一致，模块会放弃自动重建，需要用户手工「切换并重置」。
 - daemon 只按周期写 `idle` / `recompress` 参数，不修复 zram、不监控 swap 用量。
+- **daemon 与 suspend**：pass 是同步 sysfs 写且不可冻结，若在 suspend 的 freeze 阶段运行会
+  中止挂起。v2.1.6 用"亮屏才跑"来规避（suspend 只在息屏发起），但没有内核侧 wakeup
+  source 就无法 100% 排除竞态；`suspend_stats.failed_freeze` 与日志里的 `collided with a
+  suspend` 行是观测点。
+- **纯 shell 计时**：无法使用 `timerfd_create(CLOCK_BOOTTIME)`，因此 resume 后的补跑精度是
+  一个分片（60 秒）。`mono_s()` 依赖 `/proc/timer_list`，不可读时退化为用 suspend 计数
+  推断 asleep/awake，最坏情况会把"醒得太晚"记为 `was frozen`（只影响日志，不影响调度）。
+- **kick 的判据依赖心跳文件**：状态目录被清掉或心跳写失败时，kick 会在
+  `RECOMP_INTERVAL+900` 秒后按 pid/boot_id 判定重启；`MEMCTL_KICK_DISABLE=1` 可整体关闭
+  WebUI 侧的自动 kick。
 
 ## 9. TODO
 
@@ -940,3 +1001,7 @@ ps -A | grep memctl
   位置统一。**不要为这一个改动单独发版**。
 - 新版 WebUI 的 zram / 冷页卡片需要真机端到端点一遍（`webroot/index.html` 正在重写）。
 - `artifacts/mem_control-v2.1.0.zip` 待重新打包（本次只更新了文档）。
+- 若真机上亮屏闸门仍不足以避免 pass 与 suspend 对撞，后续可在 mem-control 内核模块里
+  于 pass 期间持 wakeup source，或用 `delayed_work + PM_POST_SUSPEND` notifier 做内核侧
+  补跑（**不要**用 `call_usermodehelper`：umh 在 freeze 阶段被禁用，且 `u:r:kernel:s0`
+  从 `/data` exec 过不了 stock sepolicy，见设计文档 §5）。

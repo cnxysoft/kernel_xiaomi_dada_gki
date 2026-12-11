@@ -194,6 +194,168 @@ check_fail "apply rejects wsf 5" "watermark_scale_factor" apply 5 1 100 0
 check_fail "apply rejects swappiness 201" "swappiness" apply 150 1 201 0
 check_fail "unknown command" "unknown command" frobnicate
 
+echo "== daemon heartbeat / kick / degraded (v2.1.6) =="
+# No secondary compressor means no daemon at all: kick must say so and leave
+# everything untouched.
+run kick
+case "$OUT" in
+*'"kick": "off"'* | *'"kick":"off"'*) ok "kick reports off without a secondary compressor" ;;
+*) bad "kick did not report off: $OUT" ;;
+esac
+
+# Kick restarts a missing daemon.  The sandbox has no zram node, so
+# start_daemon cannot come up and kick has to report the failure and remember
+# the attempt (that memory is what later becomes the degraded marker).
+cat >"$STATE/config.env" <<'EOC'
+ENABLED='0'
+ZRAM_ALGO='lz4kd'
+ZRAM_ALGO2='zstd'
+ZRAM_ALGO2_PRIO='1'
+RECOMP_IDLE='1800'
+RECOMP_THRESH='2048'
+RECOMP_INTERVAL='900'
+EOC
+run kick
+case "$OUT" in
+*'"restart-failed"'*) ok "kick reports restart-failed when the daemon cannot start" ;;
+*) bad "kick should have reported a failed restart: $OUT" ;;
+esac
+[ -s "$STATE/daemon.kicklog" ] && ok "kick records the restart attempt" ||
+	bad "kick did not record the restart attempt"
+
+# An explicit stop (uninstall, "memctl.sh stop") must never be undone by a
+# boot hook or a WebUI status pull.
+printf 'since=1\n' >"$STATE/daemon.stopped"
+run kick
+case "$OUT" in
+*'"stopped"'*) ok "kick respects an explicit stop" ;;
+*) bad "kick ignored daemon.stopped: $OUT" ;;
+esac
+rm -f "$STATE/daemon.stopped"
+
+# Three restarts within ten minutes mean the system keeps taking the daemon
+# down: the module has to say "degraded" instead of restarting forever.
+_i=0
+while [ "$_i" -lt 2 ]; do
+	run kick
+	_i=$((_i + 1))
+done
+[ -f "$STATE/daemon.degraded" ] && ok "three restarts mark the daemon degraded" ||
+	bad "the degraded marker was not written"
+
+run status
+if [ -n "$PY" ]; then
+	printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)["zram"]
+assert d["daemon_degraded"] == 1, d
+assert isinstance(d["daemon_last_gap_s"], int), d
+assert isinstance(d["daemon_heartbeat_age_s"], int), d
+' >/dev/null 2>&1 && ok "status exposes the degraded flag, the last gap and the heartbeat age" ||
+		bad "status is missing the daemon durability fields: $OUT"
+else
+	case "$OUT" in
+	*'"daemon_degraded": 1'*) ok "status exposes the degraded flag" ;;
+	*) bad "status is missing daemon_degraded: $OUT" ;;
+	esac
+fi
+
+# A fresh heartbeat alone is not health: the pid still has to exist.  This only
+# checks the age arithmetic against a heartbeat we just wrote.
+printf '%s\n%s\n%s\n' 7 "$(cut -d. -f1 /proc/uptime 2>/dev/null)" \
+	"$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)" >"$STATE/daemon.heartbeat"
+run status
+if [ -n "$PY" ]; then
+	printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+age = json.load(sys.stdin)["zram"]["daemon_heartbeat_age_s"]
+assert age >= 0 and age <= 60, age
+' >/dev/null 2>&1 && ok "status computes the heartbeat age" ||
+		bad "status did not compute the heartbeat age: $OUT"
+fi
+
+echo "== daemon loop: screen gate, pending catch-up, pass evidence =="
+# A fake zram node (plain files) plus a fake panel let the real loop run in the
+# sandbox: the first slice is forced to pass with the screen off, which has to
+# turn into pending=1 and a "pass deferred" line, and switching the panel on
+# has to run the owed pass within one slice.
+LOOP="$TMP/loop"
+LSTATE="$LOOP/state"
+LZRAM="$LOOP/zram0"
+mkdir -p "$LSTATE" "$LZRAM"
+printf '4096 1000000 2000000 5000000 0 0\n' >"$LZRAM/mm_stat"
+: >"$LZRAM/idle"
+cat >"$LSTATE/config.env" <<'EOC'
+ENABLED='0'
+ZRAM_ALGO='lz4kd'
+ZRAM_ALGO2='zstd'
+ZRAM_ALGO2_PRIO='1'
+RECOMP_IDLE='1800'
+RECOMP_THRESH='2048'
+RECOMP_INTERVAL='60'
+EOC
+echo 0 >"$LOOP/screen"
+MEMCTL_STATE_DIR="$LSTATE" MEMCTL_ZRAM_DEV="$LZRAM" MEMCTL_SCREEN_FILE="$LOOP/screen" \
+MEMCTL_NO_ISOLATE=1 MEMCTL_SLEEP_SLICE=1 MEMCTL_FIRST_SLICE=1 \
+	sh "$CTL" daemon >"$LOOP/daemon.out" 2>&1 &
+_LOOP_SHELL=$!
+
+# wait_grep <file> <pattern> <seconds>
+wait_grep() {
+	_i=0
+	while [ "$_i" -lt "$3" ]; do
+		grep -q "$2" "$1" 2>/dev/null && return 0
+		sleep 1
+		_i=$((_i + 1))
+	done
+	return 1
+}
+
+if wait_grep "$LSTATE/mem_control.log" 'pass deferred' 40; then
+	ok "the loop defers a pass while the screen is off"
+else
+	bad "the loop did not defer the pass (log: $(cat "$LSTATE/mem_control.log" 2>/dev/null))"
+fi
+if wait_grep "$LSTATE/daemon.heartbeat" 'pending=1' 40; then
+	ok "the deferred pass is remembered in the heartbeat"
+else
+	bad "the heartbeat does not report pending=1: $(cat "$LSTATE/daemon.heartbeat" 2>/dev/null)"
+fi
+
+echo 1 >"$LOOP/screen"
+if wait_grep "$LSTATE/mem_control.log" 'pass ran' 40; then
+	ok "the owed pass runs once the screen comes back on"
+else
+	bad "the catch-up pass did not run (log: $(cat "$LSTATE/mem_control.log" 2>/dev/null))"
+fi
+case "$(cat "$LSTATE/mem_control.log" 2>/dev/null)" in
+*'reason=pending'*) ok "the catch-up pass is attributed to pending" ;;
+*) bad "the catch-up pass is not attributed to pending" ;;
+esac
+if grep -q '^pass=ran' "$LSTATE/daemon.heartbeat" 2>/dev/null &&
+	grep -q '^compr_delta=' "$LSTATE/daemon.heartbeat" 2>/dev/null; then
+	ok "the heartbeat carries the pass evidence (mm_stat deltas)"
+else
+	bad "the heartbeat is missing the pass evidence: $(cat "$LSTATE/daemon.heartbeat" 2>/dev/null)"
+fi
+if [ -s "$LSTATE/daemon.pid" ]; then
+	ok "the running daemon wrote its pid file"
+else
+	bad "the daemon did not write a pid file"
+fi
+
+_LPID=$(head -n 1 "$LSTATE/daemon.pid" 2>/dev/null)
+[ -n "$_LPID" ] && kill "$_LPID" 2>/dev/null
+_i=0
+while [ -f "$LSTATE/daemon.pid" ] && [ "$_i" -lt 10 ]; do
+	sleep 1
+	_i=$((_i + 1))
+done
+[ -f "$LSTATE/daemon.pid" ] && bad "the daemon left its pid file behind" ||
+	ok "the daemon removes its own pid file when it stops"
+kill "$_LOOP_SHELL" 2>/dev/null
+wait "$_LOOP_SHELL" 2>/dev/null
+
 echo
 echo "selftest: $PASS passed, $FAIL failed"
 [ "$FAIL" = "0" ]

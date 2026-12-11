@@ -7,6 +7,19 @@
 #   recompress : the daemon that marks cold pages idle and recompresses them
 #   zstd level : /sys/module/zstd/parameters/comp_level
 #
+# The recompression daemon is a long-lived shell loop, and Android is allowed
+# to freeze background processes.  It therefore isolates itself at startup
+# (own session, oom protection, out of freezable cgroups), writes a heartbeat
+# every round, and a separate "kick" command restarts it when that heartbeat
+# goes stale -- a frozen process can never recover itself.
+#
+# The loop also schedules on CLOCK_BOOTTIME instead of sleeping one long
+# interval: sleep() does not count suspended time, so the old loop could skip
+# a whole day of wall time.  It now wakes every 60 s, catches up after a
+# suspend, and only runs the recompression pass while the screen is on -- the
+# pass is a long busy sysfs write, and a busy process makes the PM core abort
+# the suspend ("Freezing user space processes failed").
+#
 # Every command prints one JSON object on stdout.  The WebUI parses it with
 # JSON.parse(), so the output has to stay valid JSON even on failures.
 #
@@ -43,7 +56,9 @@ KLOCK_DIR="/sys/kernel/wsf_lock"
 KLOCK_CTRL="$KLOCK_DIR/control"
 KLOCK_STATE="$KLOCK_DIR/state"
 
-ZRAM_DEV="/sys/block/zram0"
+# MEMCTL_ZRAM_DEV is only used by the offline self test (a directory of plain
+# files stands in for the sysfs device); the module always uses the real node.
+ZRAM_DEV="${MEMCTL_ZRAM_DEV:-/sys/block/zram0}"
 ZRAM_ALGO_FILE="$ZRAM_DEV/comp_algorithm"
 ZRAM_DISKSIZE_FILE="$ZRAM_DEV/disksize"
 ZRAM_RESET_FILE="$ZRAM_DEV/reset"
@@ -53,6 +68,25 @@ ZRAM_IDLE_FILE="$ZRAM_DEV/idle"
 ZRAM_RECOMPRESS_FILE="$ZRAM_DEV/recompress"
 
 DAEMON_PID="$STATE_DIR/daemon.pid"
+# Daemon durability (v2.1.6).  A daemon frozen by the system cannot recover
+# itself, so it leaves a heartbeat behind for an external "kick" to read, and
+# every context that still runs (post-fs-data, service, the WebUI status poll)
+# pokes it.  The same files are the evidence a post-mortem needs.
+DAEMON_HEARTBEAT="$STATE_DIR/daemon.heartbeat"
+DAEMON_LOG="$STATE_DIR/daemon.log"
+DAEMON_LASTGAP="$STATE_DIR/daemon.lastgap"
+DAEMON_DEGRADED_FILE="$STATE_DIR/daemon.degraded"
+DAEMON_KICKLOG="$STATE_DIR/daemon.kicklog"
+DAEMON_STOPPED="$STATE_DIR/daemon.stopped"
+KICK_THROTTLE_FILE="$STATE_DIR/kick.last"
+# How far behind a heartbeat may be before kick decides the daemon is in
+# trouble: one full interval plus fifteen minutes.  The heartbeat is refreshed
+# on every 60 s slice, so a healthy loop is never more than a slice behind; the
+# extra room covers a long synchronous recompression pass, which blocks the
+# loop while it runs.
+KICK_GRACE=900
+# WebUI status pulls trigger a kick at most this often.
+KICK_THROTTLE=300
 
 ZSTD_PARAM="/sys/module/zstd/parameters/comp_level"
 
@@ -805,6 +839,9 @@ stop_daemon() {
 # next start does not know about.
 start_daemon() {
 	stop_daemon
+	# An explicit start outranks a previous "stop": a kick must not resurrect a
+	# daemon the user stopped, but boot/zram-config must.
+	rm -f "$DAEMON_STOPPED" 2>/dev/null
 	if [ -z "$ZRAM_ALGO2_SEL" ]; then
 		log "daemon: no secondary compressor, not starting it"
 		return 0
@@ -832,6 +869,240 @@ start_daemon() {
 
 daemon_running() {
 	daemon_pid >/dev/null 2>&1
+}
+
+# ------------------------------------------------- daemon durability (v2.1.6)
+
+# Monotonic seconds since boot.  /proc/uptime is the clock to use here: unlike
+# the wall clock it cannot jump, and a frozen process resumes with the uptime
+# it had when it stopped, so the size of a gap is the size of the freeze.
+# The date fallback only exists for hosts without /proc/uptime (the offline
+# self test runs on Windows).
+now_s() {
+	_n=$(cut -d. -f1 /proc/uptime 2>/dev/null | tr -dc '0-9')
+	[ -n "$_n" ] || _n=$(date +%s 2>/dev/null | tr -dc '0-9')
+	[ -n "$_n" ] || _n=0
+	printf '%s' "$_n"
+}
+
+# Seconds since boot at which <pid> was started: /proc/<pid>/stat field 22
+# (starttime, in clock ticks; USER_HZ is 100 on every Android ABI).  The comm
+# field may contain spaces, so cut everything up to the last ")" first.
+proc_start_s() {
+	[ -n "${1:-}" ] || return 1
+	_t=$(sed 's/^[^)]*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}')
+	case "$_t" in '' | *[!0-9]*) return 1 ;; esac
+	printf '%s' "$((_t / 100))"
+}
+
+proc_age_s() {
+	_s=$(proc_start_s "${1:-}") || return 1
+	_n=$(now_s)
+	[ "$_n" -ge "$_s" ] || return 1
+	printf '%s' "$((_n - _s))"
+}
+
+# Write the heartbeat atomically: seq, boottime seconds, boot id, then the
+# optional summary lines of the last pass (asleep=, compr_delta=, ...).  The
+# boot id keeps a heartbeat left by a previous boot from being trusted, exactly
+# like daemon.pid does.  kick only reads line 2, the extra lines are for
+# post-mortem reading and for the probe script.
+daemon_hb_write() {
+	_tmp="$DAEMON_HEARTBEAT.tmp.$$"
+	if printf '%s\n%s\n%s\n' "${1:-0}" "$(now_s)" "$(boot_id)" >"$_tmp" 2>/dev/null; then
+		[ -n "${2:-}" ] && printf '%s\n' "$2" >>"$_tmp" 2>/dev/null
+		mv -f "$_tmp" "$DAEMON_HEARTBEAT" 2>/dev/null && return 0
+	fi
+	rm -f "$_tmp" 2>/dev/null
+	return 1
+}
+
+# Read the heartbeat into HB_SEQ/HB_UPTIME.  Returns 1 when it is missing,
+# corrupted or belongs to another boot.
+daemon_hb_read() {
+	HB_SEQ=""
+	HB_UPTIME=""
+	[ -f "$DAEMON_HEARTBEAT" ] || return 1
+	HB_SEQ=$(sed -n '1p' "$DAEMON_HEARTBEAT" 2>/dev/null | tr -dc '0-9')
+	HB_UPTIME=$(sed -n '2p' "$DAEMON_HEARTBEAT" 2>/dev/null | tr -dc '0-9')
+	_bid=$(sed -n '3p' "$DAEMON_HEARTBEAT" 2>/dev/null)
+	[ -n "$HB_SEQ" ] && [ -n "$HB_UPTIME" ] || return 1
+	[ "$_bid" = "$(boot_id)" ] || return 1
+	return 0
+}
+
+# Seconds since the last heartbeat, empty when it is unknown.
+daemon_hb_age() {
+	daemon_hb_read || return 1
+	_now=$(now_s)
+	[ "$_now" -ge "$HB_UPTIME" ] || return 1
+	printf '%s' "$((_now - HB_UPTIME))"
+}
+
+# Suspend accounting.  The observed "the daemon did not run for a day" is not
+# a freezer: the device suspends to s2idle, every userspace task is frozen by
+# the PM core, and sleep() is driven by CLOCK_MONOTONIC, which does not count
+# suspended time.  A 900 s sleep therefore means 900 s of *awake* time and can
+# span a whole night of wall time.  boottime (CLOCK_BOOTTIME, /proc/uptime)
+# does include suspend, and these counters tell a suspend from a freeze:
+# kernel/power/main.c counts every completed cycle in suspend_stats.success and
+# every aborted "Freezing user space processes failed" in failed_freeze.
+suspend_stat() {
+	[ -r "/sys/power/suspend_stats/$1" ] || return 1
+	_v=$(cat "/sys/power/suspend_stats/$1" 2>/dev/null | tr -dc '0-9')
+	[ -n "$_v" ] || return 1
+	printf '%s' "$_v"
+}
+
+# CLOCK_MONOTONIC in seconds (the clock sleep() uses).  /proc/uptime is
+# CLOCK_BOOTTIME, so boottime - monotonic = time spent suspended.  The only
+# userspace-readable monotonic clock is /proc/timer_list ("now at <ns> nsecs");
+# kernels without CONFIG_TIMER_LIST answer "unknown" and the caller falls back
+# to the suspend counters.
+mono_s() {
+	_n=""
+	if [ -r /proc/timer_list ]; then
+		_n=$(sed -n 's/^now at \([0-9][0-9]*\) nsecs$/\1/p' /proc/timer_list 2>/dev/null | head -n 1)
+	fi
+	case "$_n" in
+	'' | *[!0-9]*) _n="" ;;
+	*) _n=$((_n / 1000000000)) ;;
+	esac
+	if [ -z "$_n" ]; then
+		_s=$(suspend_stat total_hw_sleep)
+		_b=$(now_s)
+		if [ -n "$_s" ] && [ "$_s" -gt 0 ]; then
+			_n=$((_b - _s / 1000000))
+		fi
+	fi
+	printf '%s' "$_n"
+}
+
+# zram mm_stat: field 2 is compr_data_size, field 3 mem_used_total.  The
+# driver has no recompression counter (debug_stat only counts writestall /
+# miss_free), so the daemon reports the deltas of a pass.
+mmstat_field() {
+	[ -r "$ZRAM_MMSTAT_FILE" ] || return 1
+	_v=$(awk -v f="${1:-1}" '{print $f; exit}' "$ZRAM_MMSTAT_FILE" 2>/dev/null | tr -dc '0-9')
+	[ -n "$_v" ] || return 1
+	printf '%s' "$_v"
+}
+
+# Bytes -> "1.2 MB" / "812 KB" / "42 B" (sign preserved: negative means saved).
+bytes_human() {
+	case "${1:-}" in '' | *[!0-9-]*) printf 'unknown'; return 0 ;; esac
+	_b=$1
+	_sign=""
+	if [ "$_b" -lt 0 ]; then
+		_sign="-"
+		_b=$((-_b))
+	fi
+	if [ "$_b" -ge 1048576 ]; then
+		printf '%s%s.%s MB' "$_sign" "$((_b / 1048576))" "$(((_b % 1048576) * 10 / 1048576))"
+	elif [ "$_b" -ge 1024 ]; then
+		printf '%s%s KB' "$_sign" "$((_b / 1024))"
+	else
+		printf '%s%s B' "$_sign" "$_b"
+	fi
+}
+
+# daemon.log is the freeze log: the daemon (or a kick) appends here and the
+# file is trimmed to the last 200 lines, so a device that runs for months
+# cannot fill /data with "was frozen" lines.
+daemon_log() {
+	[ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" 2>/dev/null
+	[ -w "$STATE_DIR" ] || return 0
+	printf '[%ss] %s\n' "$(now_s)" "$*" >>"$DAEMON_LOG" 2>/dev/null
+	_n=$(wc -l <"$DAEMON_LOG" 2>/dev/null | tr -dc '0-9')
+	case "$_n" in '' | *[!0-9]*) return 0 ;; esac
+	if [ "$_n" -gt 200 ]; then
+		if tail -n 200 "$DAEMON_LOG" >"$DAEMON_LOG.tmp.$$" 2>/dev/null; then
+			mv -f "$DAEMON_LOG.tmp.$$" "$DAEMON_LOG" 2>/dev/null ||
+				rm -f "$DAEMON_LOG.tmp.$$" 2>/dev/null
+		else
+			rm -f "$DAEMON_LOG.tmp.$$" 2>/dev/null
+		fi
+	fi
+	# The main log ($STATE_DIR/mem_control.log) is what a user reads and what
+	# the WebUI shows; a durability event must not be invisible there.  The
+	# ring file above stays the bounded, probe-friendly copy.
+	log "durability: $*"
+	return 0
+}
+
+daemon_lastgap_write() {
+	case "${1:-}" in '' | *[!0-9]*) return 0 ;; esac
+	if printf '%s\n' "$1" >"$DAEMON_LASTGAP.tmp.$$" 2>/dev/null; then
+		mv -f "$DAEMON_LASTGAP.tmp.$$" "$DAEMON_LASTGAP" 2>/dev/null ||
+			rm -f "$DAEMON_LASTGAP.tmp.$$" 2>/dev/null
+	fi
+	return 0
+}
+
+daemon_lastgap_read() {
+	_g=$(sed -n '1p' "$DAEMON_LASTGAP" 2>/dev/null | tr -dc '0-9')
+	[ -n "$_g" ] || _g=0
+	printf '%s' "$_g"
+}
+
+daemon_degraded_read() {
+	if [ -f "$DAEMON_DEGRADED_FILE" ]; then printf '1'; else printf '0'; fi
+}
+
+daemon_degraded_set() {
+	if printf 'since=%s restarts=%s\n' "$(now_s)" "${1:-3}" \
+		>"$DAEMON_DEGRADED_FILE.tmp.$$" 2>/dev/null &&
+		mv -f "$DAEMON_DEGRADED_FILE.tmp.$$" "$DAEMON_DEGRADED_FILE" 2>/dev/null; then
+		daemon_log "daemon: degraded mode: ${1:-3} kick restarts within 10 minutes. The system keeps freezing this background process; prefer the one-shot trigger"
+	else
+		rm -f "$DAEMON_DEGRADED_FILE.tmp.$$" 2>/dev/null
+	fi
+	return 0
+}
+
+daemon_degraded_clear() {
+	[ -f "$DAEMON_DEGRADED_FILE" ] || return 0
+	rm -f "$DAEMON_DEGRADED_FILE" 2>/dev/null
+	daemon_log "daemon: healthy again after a full pass, clearing the degraded mark"
+	return 0
+}
+
+# Remember one kick restart.  Three of them inside ten minutes mean that
+# restarting does not help any more: the daemon is frozen or dies again
+# before it can finish a pass, and a user should stop trusting it.
+daemon_restart_record() {
+	_now=$(now_s)
+	printf '%s\n' "$_now" >>"$DAEMON_KICKLOG" 2>/dev/null
+	if tail -n 10 "$DAEMON_KICKLOG" >"$DAEMON_KICKLOG.tmp.$$" 2>/dev/null; then
+		mv -f "$DAEMON_KICKLOG.tmp.$$" "$DAEMON_KICKLOG" 2>/dev/null ||
+			rm -f "$DAEMON_KICKLOG.tmp.$$" 2>/dev/null
+	fi
+	_n=0
+	while read -r _t; do
+		case "$_t" in '' | *[!0-9]*) continue ;; esac
+		if [ "$_t" -le "$_now" ] && [ "$((_now - _t))" -le 600 ]; then
+			_n=$((_n + 1))
+		fi
+	done <"$DAEMON_KICKLOG"
+	[ "$_n" -ge 3 ] && daemon_degraded_set "$_n"
+	return 0
+}
+
+# The status command calls this at its end: at most one kick per throttle
+# window and always in the background, so a frozen daemon can never delay or
+# break the WebUI poll that just detected it.
+kick_async() {
+	[ "${MEMCTL_KICK_DISABLE:-0}" = "1" ] && return 0
+	[ -n "$ZRAM_ALGO2_SEL" ] || return 0
+	_now=$(now_s)
+	_last=$(sed -n '1p' "$KICK_THROTTLE_FILE" 2>/dev/null | tr -dc '0-9')
+	if [ -n "$_last" ] && [ "$_now" -ge "$_last" ] &&
+		[ "$((_now - _last))" -lt "$KICK_THROTTLE" ]; then
+		return 0
+	fi
+	printf '%s\n' "$_now" >"$KICK_THROTTLE_FILE" 2>/dev/null || true
+	( sh "$0" kick >/dev/null 2>&1 & ) 2>/dev/null || true
+	return 0
 }
 
 # ------------------------------------------------------------------ zstd
@@ -999,6 +1270,15 @@ cmd_status() {
 	ZRAM_DAEMON=0
 	daemon_running && ZRAM_DAEMON=1
 
+	# ---- daemon durability (v2.1.6): heartbeat age, last freeze gap, degraded
+	# The age is reported even when no daemon runs: a stale heartbeat is the
+	# best evidence of when the loop stopped.
+	DAEMON_AGE=-1
+	_da_age=$(daemon_hb_age 2>/dev/null)
+	[ -n "$_da_age" ] && DAEMON_AGE=$_da_age
+	DAEMON_DEGRADED=$(daemon_degraded_read)
+	DAEMON_LASTGAP=$(daemon_lastgap_read)
+
 	# A pending switch means: the user picked a compressor that is not the one
 	# the kernel is using right now.  Either the write failed, or the device
 	# still holds pages compressed with the old algorithm.
@@ -1081,7 +1361,10 @@ cmd_status() {
     "secondary_active": "$(json_escape "$ZRAM_SECONDARY_ACTIVE")",
     "secondary_active_prio": $ZRAM_SECONDARY_ACTIVE_PRIO,
     "idle_supported": $ZRAM_IDLE,
-    "daemon_running": $ZRAM_DAEMON
+    "daemon_running": $ZRAM_DAEMON,
+    "daemon_heartbeat_age_s": $DAEMON_AGE,
+    "daemon_degraded": $DAEMON_DEGRADED,
+    "daemon_last_gap_s": $DAEMON_LASTGAP
   },
   "zstd": {
     "present": $ZSTD_PRESENT,
@@ -1104,6 +1387,10 @@ cmd_status() {
   }
 }
 EOF
+
+	# Every status poll is also a chance to recover a frozen daemon.  The kick
+	# is throttled and backgrounded so the poll itself never waits for it.
+	kick_async
 }
 
 # ------------------------------------------------------------------ apply
@@ -1447,6 +1734,253 @@ cmd_zram_config() {
 	cmd_status
 }
 
+# Best-effort self isolation at daemon start.  Every step is optional: when
+# the kernel or the SELinux policy denies it the daemon still runs, it is only
+# easier to freeze again - the heartbeat + kick layer is the real safety net.
+DAEMON_ISOLATION=""
+
+daemon_cgroup_try() {
+	[ -n "${1:-}" ] || return 1
+	[ -w "$1/cgroup.procs" ] || return 1
+	_f=$(cat "$1/cgroup.freeze" 2>/dev/null)
+	[ "$_f" = "0" ] || return 1
+	printf '%s\n' "$$" >"$1/cgroup.procs" 2>/dev/null || return 1
+	return 0
+}
+
+daemon_isolate() {
+	DAEMON_ISOLATION=""
+
+	# Offline self test hook: the sandbox cannot create sessions or move
+	# itself between cgroups, and the test only exercises the loop.
+	if [ -n "${MEMCTL_NO_ISOLATE:-}" ]; then
+		DAEMON_ISOLATION="skipped(test)"
+		return 0
+	fi
+
+	# 1. New session.  A signal sent to the process group that spawned us
+	#    (KernelSU's service shell, a WebUI command, ...) no longer reaches
+	#    the daemon.  setsid(2) only succeeds when we are not the process
+	#    group leader; the "session id != pid" test below guarantees that,
+	#    so the exec cannot fail after the test passed.
+	if [ "${MEMCTL_DAEMON_SESSION:-0}" != "1" ] && command -v setsid >/dev/null 2>&1; then
+		_sid=$(sed 's/^[^)]*) //' /proc/self/stat 2>/dev/null | awk '{print $4}')
+		if [ -n "$_sid" ] && [ "$_sid" != "$$" ]; then
+			MEMCTL_DAEMON_SESSION=1
+			export MEMCTL_DAEMON_SESSION
+			exec setsid sh "$0" daemon
+		fi
+	fi
+	[ "${MEMCTL_DAEMON_SESSION:-0}" = "1" ] && DAEMON_ISOLATION="session=own"
+
+	# 2. oom_score_adj=-1000: LMKD and the vendor memory-pressure paths skip
+	#    a process that cannot be reclaimed, including the kill passes that
+	#    run next to a freeze.  Root stays allowed to raise it again.
+	if printf '%s\n' -1000 >/proc/self/oom_score_adj 2>/dev/null; then
+		DAEMON_ISOLATION="$DAEMON_ISOLATION oom_score_adj=-1000"
+	fi
+
+	# 3. nice -n -5: the pass is short and latency sensitive; a busy system
+	#    must not stretch the sleep window.  Denied without CAP_SYS_NICE.
+	if command -v renice >/dev/null 2>&1 && renice -n -5 $$ >/dev/null 2>&1; then
+		DAEMON_ISOLATION="$DAEMON_ISOLATION nice=-5"
+	fi
+
+	# 4. Move out of a per-uid/per-pid cgroup.  The app freezer (AOSP
+	#    CachedAppOptimizer, MIUI Greeze/Millet) writes cgroup.freeze into
+	#    /sys/fs/cgroup/{apps|system}/uid_<uid>/pid_<pid>, so every ancestor
+	#    with freeze=0 is a cgroup it does not manage.  When that fails, try
+	#    a dedicated cgroup directly under the root.
+	_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null | head -n1)
+	_moved=""
+	case "$_cg" in
+	*"/uid_"* | *"/pid_"*)
+		_p=$_cg
+		while [ -n "$_p" ] && [ "$_p" != "/" ]; do
+			if daemon_cgroup_try "/sys/fs/cgroup$_p"; then
+				_moved="/sys/fs/cgroup$_p"
+				break
+			fi
+			_p=${_p%/*}
+		done
+		;;
+	esac
+	if [ -z "$_moved" ] && mkdir -p /sys/fs/cgroup/memctl 2>/dev/null &&
+		daemon_cgroup_try /sys/fs/cgroup/memctl; then
+		_moved=/sys/fs/cgroup/memctl
+	fi
+	if [ -n "$_moved" ]; then
+		DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=$_moved"
+	else
+		DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=inherited"
+		daemon_log "daemon: could not move out of ${_cg:-unknown} (no writable cgroup with cgroup.freeze=0). A system freezer can still freeze this process; only kick can recover it"
+	fi
+
+	daemon_log "daemon: isolation: $DAEMON_ISOLATION"
+	return 0
+}
+
+# kick: the external "are you alive?" check.  A frozen daemon cannot run its
+# own recovery code, so every context that still runs (post-fs-data, service,
+# the WebUI status poll) pokes it from outside.  A pid alone proves nothing -
+# a frozen daemon keeps its pid and its cmdline - so a missing/other-boot pid
+# or a heartbeat older than two passes plus five minutes is what counts.
+cmd_kick() {
+	load_cfg
+	if [ -z "$ZRAM_ALGO2_SEL" ]; then
+		log "kick: no secondary compressor, the daemon is not supposed to run"
+		printf '{"ok":true,"kick":"off","reason":"no-secondary"}\n'
+		return 0
+	fi
+	if [ -f "$DAEMON_STOPPED" ]; then
+		log "kick: the daemon was stopped explicitly, leaving it stopped"
+		printf '{"ok":true,"kick":"stopped","reason":"stopped-by-user"}\n'
+		return 0
+	fi
+	if [ -d "$LOCK_DIR" ] && lock_owner_alive "$LOCK_DIR"; then
+		# A zram rebuild is in progress; starting the daemon now would have it
+		# write idle/recompress against a device that is being reset.
+		log "kick: a memctl command holds the lock, skipping this kick"
+		printf '{"ok":true,"kick":"busy","reason":"lock-held"}\n'
+		return 0
+	fi
+
+	_limit=$((RECOMP_INTERVAL + KICK_GRACE))
+	_pid=$(daemon_pid)
+	_age=$(daemon_hb_age 2>/dev/null)
+	if [ -n "$_pid" ] && [ -n "$_age" ] && [ "$_age" -le "$_limit" ]; then
+		# A fresh heartbeat is the only proof that the loop runs.  The
+		# degraded mark is cleared only after a full pass (seq >= 2), so a
+		# restart that is immediately frozen again cannot hide the problem.
+		if daemon_hb_read && [ "$HB_SEQ" -ge 2 ]; then
+			daemon_degraded_clear
+		fi
+		log "kick: healthy pid=$_pid age=${_age}s"
+		printf '{"ok":true,"kick":"healthy","pid":%s,"age_s":%s}\n' "$_pid" "$_age"
+		return 0
+	fi
+
+	# A daemon that has not written a heartbeat yet is judged by its process
+	# age: right after start_daemon the pid exists but the first heartbeat
+	# may be a few milliseconds away.
+	if [ -z "$_age" ] && [ -n "$_pid" ]; then
+		_age=$(proc_age_s "$_pid")
+	fi
+	if [ -n "$_pid" ] && [ -n "$_age" ] && [ "$_age" -le "$_limit" ]; then
+		log "kick: healthy pid=$_pid age=${_age}s (no heartbeat yet, process is young)"
+		printf '{"ok":true,"kick":"healthy","pid":%s,"age_s":%s}\n' "$_pid" "$_age"
+		return 0
+	fi
+
+	if [ -z "$_pid" ]; then
+		_reason="no-pid"
+	elif [ -z "$_age" ]; then
+		_reason="no-heartbeat"
+	else
+		_reason="stale-heartbeat"
+	fi
+	if [ -n "$_age" ] && [ "$_age" -gt "$(daemon_lastgap_read)" ]; then
+		# Record what the outside saw: even when the daemon never logged the
+		# freeze itself (it was frozen before its first pass), the last gap
+		# is the age of its final heartbeat.
+		daemon_lastgap_write "$_age"
+	fi
+
+	log "kick: the daemon looks dead (reason=$_reason, pid=${_pid:-none}, age=${_age:-unknown}s), restarting it"
+	daemon_log "kick: restart reason=$_reason old_pid=${_pid:-none} last_heartbeat_age=${_age:-unknown}s"
+	stop_daemon
+	daemon_restart_record
+	start_daemon
+
+	_new=$(daemon_pid)
+	if [ -z "$_new" ]; then
+		log "kick: the daemon did not come back (reason=$_reason)"
+		printf '{"ok":false,"kick":"restart-failed","reason":"%s","error":"the daemon did not come back"}\n' "$_reason"
+		return 1
+	fi
+	log "kick: restarted pid=$_new (reason=$_reason)"
+	printf '{"ok":true,"kick":"restarted","pid":%s,"reason":"%s"}\n' "$_new" "$_reason"
+	return 0
+}
+
+
+# Screen state.  A recompression pass runs synchronously inside the sysfs write
+# and such a task is not freezable: the PM core then aborts the suspend with
+# "Freezing user space processes failed" (observed on the device: 55 failed
+# freezes, 43 failed suspends).  The pass therefore only runs while the screen
+# is on, which keeps a sleeping device asleep.  brightness is 0 while the panel
+# is off; when no readable node exists the pass is not blocked.
+screen_on() {
+	# Offline self test hook: one file stands in for the panel; a value >0
+	# means "screen on".  The device reads the real backlight nodes below.
+	if [ -n "${MEMCTL_SCREEN_FILE:-}" ]; then
+		_v=$(cat "$MEMCTL_SCREEN_FILE" 2>/dev/null | tr -dc '0-9')
+		case "$_v" in
+		'' | *[!0-9]*) return 0 ;;
+		esac
+		[ "$_v" -gt 0 ] && return 0
+		return 1
+	fi
+	_found=0
+	_on=0
+	for _f in /sys/class/backlight/*/brightness \
+		/sys/class/backlight/*/actual_brightness; do
+		[ -e "$_f" ] || continue
+		_v=$(cat "$_f" 2>/dev/null | tr -dc '0-9')
+		case "$_v" in
+		'' | *[!0-9]*) continue ;;
+		esac
+		_found=1
+		[ "$_v" -gt 0 ] && _on=1
+	done
+	[ "$_found" = "0" ] && return 0
+	[ "$_on" = "1" ] && return 0
+	return 1
+}
+
+# One recompression pass.  The sysfs write is synchronous: the driver walks
+# every zram slot and recompresses all pages that became idle before it
+# returns, so this process is busy (not freezable, not sleeping) while it runs.
+# Sets PASS_OK, PASS_DUR_S, PASS_COMPR_DELTA/PASS_MEM_DELTA (mm_stat deltas in
+# bytes, negative = the pass made zram smaller) and PASS_FAILED_FREEZE (how
+# many suspends were aborted by "Freezing user space processes failed" while
+# the pass ran; the zram driver has no recompression counter, so the mm_stat
+# deltas are the pass evidence).
+daemon_pass() {
+	PASS_OK=0
+	PASS_DUR_S=0
+	PASS_COMPR_DELTA=""
+	PASS_MEM_DELTA=""
+	PASS_FAILED_FREEZE=""
+	_c0=$(mmstat_field 2)
+	_m0=$(mmstat_field 3)
+	_ff0=$(suspend_stat failed_freeze)
+	_p0=$(now_s)
+	if ! printf '%s\n' "$RECOMP_IDLE" >"$ZRAM_IDLE_FILE" 2>/dev/null; then
+		PASS_DUR_S=$(( $(now_s) - _p0 ))
+		return 1
+	fi
+	if printf 'type=idle threshold=%s\n' "$RECOMP_THRESH" >"$ZRAM_RECOMPRESS_FILE" 2>/dev/null; then
+		PASS_OK=1
+	else
+		log "daemon: the recompression pass failed"
+	fi
+	PASS_DUR_S=$(( $(now_s) - _p0 ))
+	_c1=$(mmstat_field 2)
+	_m1=$(mmstat_field 3)
+	if is_uint "$_c0" && is_uint "$_c1"; then
+		PASS_COMPR_DELTA=$((_c1 - _c0))
+	fi
+	if is_uint "$_m0" && is_uint "$_m1"; then
+		PASS_MEM_DELTA=$((_m1 - _m0))
+	fi
+	_ff1=$(suspend_stat failed_freeze)
+	if is_uint "$_ff0" && is_uint "$_ff1" && [ "$_ff1" -ge "$_ff0" ]; then
+		PASS_FAILED_FREEZE=$((_ff1 - _ff0))
+	fi
+	return 0
+}
+
 # The recompression daemon: mark the pages that have not been touched for
 # RECOMP_IDLE seconds as idle and let the kernel recompress them with the
 # secondary compressor.  service.sh starts this when a secondary compressor
@@ -1470,6 +2004,14 @@ cmd_daemon() {
 		return 0
 	fi
 	mkdir -p "$STATE_DIR" 2>/dev/null
+	# An explicit start (boot, zram-config, a manual "daemon") overrides a
+	# previous "stop".
+	rm -f "$DAEMON_STOPPED" 2>/dev/null
+
+	# Self isolation runs before the pid file: it may exec setsid, and the
+	# pid file has to name the process that finally runs the loop.
+	daemon_isolate
+
 	if ! daemon_pid_write "$$"; then
 		log "daemon: cannot write the pid file $DAEMON_PID"
 		return 1
@@ -1477,25 +2019,33 @@ cmd_daemon() {
 	# The pid file belongs to this process from now on; an exit through a
 	# signal must not delete somebody else's file either.
 	trap 'daemon_pid_remove "$$"' EXIT INT TERM
-	log "daemon: started (pid $$, idle=${RECOMP_IDLE}s threshold=${RECOMP_THRESH}B interval=${RECOMP_INTERVAL}s)"
+	log "daemon: started (pid $$, idle=${RECOMP_IDLE}s threshold=${RECOMP_THRESH}B interval=${RECOMP_INTERVAL}s, isolation=[$DAEMON_ISOLATION])"
+	# Timing engine (v2.1.6).  sleep() uses CLOCK_MONOTONIC, which does not
+	# count suspended time: a single `sleep $RECOMP_INTERVAL` therefore means
+	# "every RECOMP_INTERVAL seconds of awake time" and can skip a whole night
+	# in wall time.  /proc/uptime is CLOCK_BOOTTIME (suspend included), so the
+	# loop sleeps in short slices, decides on boottime, and only runs a pass
+	# while the screen is on (a busy pass makes the PM core abort suspends).
+	# A pass that came due while asleep or while the screen was off is
+	# remembered as pending and run by the first slice that sees the screen
+	# on, without advancing the schedule for every missed interval.
+	SLEEP_SLICE=${MEMCTL_SLEEP_SLICE:-60}
+	FIRST_SLICE=${MEMCTL_FIRST_SLICE:-5}
+	DEFER_LOG_EVERY=600
+	_seq=0
+	_next_deadline=0
+	_pending=0
+	_pending_since=0
+	_defer_logged=0
+	_last_pass_bt=0
+	_last_pass_mono=""
+	_asleep_acc=0
+	_awake_acc=0
+	_hb_meta=""
 	while :; do
-		sleep "$RECOMP_INTERVAL"
-		load_cfg
-		if [ -z "$ZRAM_ALGO2_SEL" ]; then
-			log "daemon: the configuration changed, stopping"
-			break
-		fi
-		if ! printf '%s\n' "$RECOMP_IDLE" >"$ZRAM_IDLE_FILE" 2>/dev/null; then
-			log "daemon: the kernel rejected idle=$RECOMP_IDLE"
-			break
-		fi
-		if ! printf 'type=idle threshold=%s\n' "$RECOMP_THRESH" >"$ZRAM_RECOMPRESS_FILE" 2>/dev/null; then
-			log "daemon: the recompression pass failed"
-			continue
-		fi
-		log "daemon: recompression pass done"
-		# Pick a configuration change up before the next long sleep: a
-		# zram-reset has to stop this daemon, not wait one interval.
+		_seq=$((_seq + 1))
+		# Re-read the configuration before every slice: a zram-reset or an
+		# unlock must stop this daemon without waiting for the next pass.
 		load_cfg
 		if [ -z "$ZRAM_ALGO2_SEL" ]; then
 			log "daemon: the configuration changed, stopping"
@@ -1504,6 +2054,128 @@ cmd_daemon() {
 		if ! zram_idle_supported; then
 			log "daemon: the kernel lost the idle node, stopping"
 			break
+		fi
+		_screen="off"
+		screen_on && _screen="on"
+		_hb_meta="screen=$_screen
+pending=$_pending
+next_bt=$_next_deadline
+last_pass_bt=$_last_pass_bt
+asleep_s=$_asleep_acc
+awake_s=$_awake_acc"
+		# The heartbeat is written before the sleep: a frozen or killed
+		# daemon stops updating it, which is exactly what kick looks for.
+		daemon_hb_write "$_seq" "$_hb_meta"
+		_bt0=$(now_s)
+		_mono0=$(mono_s)
+		_s0=$(suspend_stat success)
+		_slice=$SLEEP_SLICE
+		[ "$_seq" -eq 1 ] && _slice=$FIRST_SLICE
+		sleep "$_slice"
+		_bt1=$(now_s)
+		_mono1=$(mono_s)
+		_s1=$(suspend_stat success)
+		_d_bt=$((_bt1 - _bt0))
+		[ "$_d_bt" -lt 0 ] && _d_bt=0
+		_over=$((_d_bt - _slice))
+		[ "$_over" -lt 0 ] && _over=0
+		_d_susp=""
+		if is_uint "$_s0" && is_uint "$_s1" && [ "$_s1" -ge "$_s0" ]; then
+			_d_susp=$((_s1 - _s0))
+		fi
+		# Split the slice into awake and asleep time.  With CLOCK_MONOTONIC
+		# the split is exact; without it, sleep() not counting suspend makes
+		# the overshoot the suspend time.  An overshoot without a suspend
+		# counter moving means this process was frozen (or woke very late).
+		_mono_delta=""
+		_asleep=""
+		_frozen=0
+		if is_uint "$_mono0" && is_uint "$_mono1" && [ "$_mono1" -ge "$_mono0" ]; then
+			_mono_delta=$((_mono1 - _mono0))
+			_asleep=$((_d_bt - _mono_delta))
+			[ "$_asleep" -lt 0 ] && _asleep=0
+			_frozen=$((_mono_delta - _slice))
+			[ "$_frozen" -lt 0 ] && _frozen=0
+		elif is_uint "$_d_susp" && [ "$_d_susp" -gt 0 ]; then
+			_asleep=$_over
+			_mono_delta=$_slice
+		else
+			_mono_delta=$_d_bt
+			_asleep=0
+			_frozen=$_over
+		fi
+		if [ "$_frozen" -gt $((2 * SLEEP_SLICE + 60)) ]; then
+			daemon_log "daemon: was frozen for ${_frozen}s (a ${_slice}s slice took $((_slice + _frozen))s, no suspend was counted)"
+			daemon_lastgap_write "$_frozen"
+		fi
+		_asleep_acc=$((_asleep_acc + _asleep))
+		_awake_acc=$((_awake_acc + _mono_delta))
+
+		_screen="off"
+		screen_on && _screen="on"
+		_run=0
+		_reason=""
+		if [ "$_pending" = "1" ]; then
+			_reason="pending"
+			[ "$_screen" = "on" ] && _run=1
+		elif [ "$_bt1" -ge "$_next_deadline" ]; then
+			_reason="deadline"
+			if [ "$_screen" = "on" ]; then
+				_run=1
+			else
+				# The pass is owed.  Do not advance the deadline: the next
+				# slice checks again as soon as the screen is back on.
+				_pending=1
+				[ "$_pending_since" = "0" ] && _pending_since=$_bt1
+			fi
+		fi
+		if [ "$_run" = "0" ] && [ "$_pending" = "1" ]; then
+			# One line per ten minutes is enough; this runs every 60 s.
+			if [ "$_defer_logged" = "0" ] ||
+				[ $((_bt1 - _defer_logged)) -ge "$DEFER_LOG_EVERY" ]; then
+				daemon_log "daemon: pass deferred (reason=$_reason screen=off overdue=$((_bt1 - _next_deadline))s pending_for=$((_bt1 - _pending_since))s)"
+				_defer_logged=$_bt1
+			fi
+		fi
+		if [ "$_run" = "1" ]; then
+			_pending=0
+			_pending_since=0
+			_defer_logged=0
+			if ! daemon_pass; then
+				log "daemon: the kernel rejected idle=$RECOMP_IDLE, stopping"
+				break
+			fi
+			# Keep the cadence when on schedule; when several intervals were
+			# missed (boot, hours of screen-off) run one pass and resync
+			# instead of catching up pass after pass.
+			_next_deadline=$((_next_deadline + RECOMP_INTERVAL))
+			[ "$_next_deadline" -le "$_bt1" ] &&
+				_next_deadline=$((_bt1 + RECOMP_INTERVAL))
+			_last_pass_bt=$_bt1
+			_last_pass_mono=$_mono1
+			_asleep_used=$_asleep_acc
+			_awake_used=$_awake_acc
+			_asleep_acc=0
+			_awake_acc=0
+			_hb_meta="screen=on
+pending=0
+next_bt=$_next_deadline
+last_pass_bt=$_last_pass_bt
+pass=ran
+pass_reason=$_reason
+asleep_s=$_asleep_used
+awake_s=$_awake_used
+dur_s=$PASS_DUR_S
+compr_delta=${PASS_COMPR_DELTA:-unknown}
+mem_delta=${PASS_MEM_DELTA:-unknown}
+failed_freeze_delta=${PASS_FAILED_FREEZE:-unknown}"
+			# The heartbeat has to be refreshed after the pass: the pass
+			# blocks this loop, and kick must not mistake work for a freeze.
+			daemon_hb_write "$_seq" "$_hb_meta"
+			log "daemon: pass ran (reason=$_reason, asleep ${_asleep_used}s awake ${_awake_used}s, compr $(bytes_human "${PASS_COMPR_DELTA:-unknown}"), mem $(bytes_human "${PASS_MEM_DELTA:-unknown}"), dur ${PASS_DUR_S}s, failed_freeze +${PASS_FAILED_FREEZE:-?}, next_deadline=${_next_deadline}s)"
+			if is_uint "$PASS_FAILED_FREEZE" && [ "$PASS_FAILED_FREEZE" -gt 0 ]; then
+				log "daemon: the pass collided with a suspend and aborted ${PASS_FAILED_FREEZE} cycle(s) (suspend_stats.failed_freeze); the pass only runs while the screen is on to keep this rare"
+			fi
 		fi
 	done
 	daemon_pid_remove "$$"
@@ -1607,6 +2279,9 @@ cmd_cfg_set() {
 cmd_stop() {
 	load_cfg
 	stop_daemon
+	# Remember the explicit stop: the WebUI status pull and the boot kick would
+	# otherwise start the daemon again (uninstall.sh uses this command too).
+	printf 'since=%s\n' "$(now_s)" >"$DAEMON_STOPPED" 2>/dev/null || true
 	log "stop: the recompression daemon is stopped"
 	printf '{"ok":true,"daemon_running":false}\n'
 }
@@ -1825,5 +2500,9 @@ early-boot)
 	cmd_early_boot
 	;;
 daemon) cmd_daemon ;;
+# External liveness check for the daemon: restarts it when its heartbeat went
+# stale (e.g. because the system froze it), never takes the global lock so it
+# can run while another command holds it.
+kick) cmd_kick ;;
 *) fail "unknown command" ;;
 esac

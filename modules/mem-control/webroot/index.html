@@ -648,7 +648,7 @@
   </div>
 
   <div class="foot">
-    Mem Control v2.1.5 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
+    Mem Control v2.1.6 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
     WSF 锁：写入静默成功、内核值保持锁定、随时可解锁 · 应用即持久化，取消即还原
   </div>
 </div>
@@ -1088,9 +1088,16 @@
     const daemonSub = $("daemonSubText");
     if (daemonSub) {
       const secName = zr.secondary_active || "";
-      daemonSub.textContent = secName
+      const hbAge = Number(zr.daemon_heartbeat_age_s);
+      const degraded = Number(zr.daemon_degraded) === 1;
+      let sub = secName
         ? `二级 ${secName} · 每 ${Number(cfgAll.recomp_interval) || 1800}s 一轮`
         : "未配置二级压缩器，daemon 不常驻";
+      if (daemonOn && hbAge >= 0) sub += ` · 心跳 ${hbAge}s 前`;
+      if (degraded) {
+        sub += ` · ⚠️ 系统在冻结后台进程（最近失联 ${Number(zr.daemon_last_gap_s) || 0}s），建议改用一次性触发`;
+      }
+      daemonSub.textContent = sub;
     }
 
     let zramPending = false;
