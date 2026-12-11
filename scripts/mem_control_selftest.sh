@@ -589,6 +589,7 @@ start_pass_daemon() {
 	MEMCTL_STATE_DIR="$RSTATE" MEMCTL_ZRAM_DEV="$RZ" MEMCTL_SCREEN_FILE="$LOOP/screen" \
 		MEMCTL_NO_ISOLATE=1 MEMCTL_SLEEP_SLICE=1 MEMCTL_FIRST_SLICE=1 \
 		MEMCTL_FAKE_RECOMP_HOOK="$RDIR/hook.sh" \
+		MEMCTL_SETTLE_DELAY_S="${MEMCTL_SETTLE_DELAY_S:-90}" \
 		sh "$CTL" daemon >>"$RDIR/daemon.out" 2>&1 &
 	_RD_WRAP=$!
 }
@@ -640,17 +641,57 @@ else
 fi
 stop_pass_daemon
 
+echo "== v2.1.8 settle sample (the pass-end reading under-reports) =="
+# The pass-end sample says +22.5 MB while the real saving shows up later,
+# once zsmalloc frees the old class pages.  Arm a second sample 1 s later and
+# make the mm_stat read smaller in between: it has to be recorded, not folded
+# into the pass counters.
+printf '11431452672 4000000000 3000000000 0 0 0\n' >"$RZ/mm_stat"
+MEMCTL_SETTLE_DELAY_S=1 start_pass_daemon
+_i=0
+while [ "$_i" -lt 60 ]; do
+	_sdb=$(stats_get "$_RST" settle_due_bt)
+	[ -n "$_sdb" ] && [ "$_sdb" != "0" ] && break
+	sleep 1
+	_i=$((_i + 1))
+done
+# keep the post-pass value low until the daemon picks it up (1 s slice)
+_i=0
+while [ "$_i" -lt 30 ]; do
+	printf '11431452672 3900000000 3000000 0 0 0\n' >"$RZ/mm_stat"
+	grep -q 'settle sample' "$RSTATE/mem_control.log" 2>/dev/null && break
+	sleep 1
+	_i=$((_i + 1))
+done
+[ "$(stats_get "$_RST" settle_passes)" = "1" ] &&
+	ok "the settle sample runs once after the pass" ||
+	bad "settle_passes=$(stats_get "$_RST" settle_passes)"
+[ "$(stats_get "$_RST" last_settle_mem_bytes)" = "-1000000" ] &&
+	ok "the settle delta keeps the signed mem_used_total difference" ||
+	bad "last_settle_mem_bytes=$(stats_get "$_RST" last_settle_mem_bytes)"
+[ "$(stats_get "$_RST" settle_due_bt)" = "0" ] &&
+	ok "the settle pending marker is cleared after the sample" ||
+	bad "settle_due_bt=$(stats_get "$_RST" settle_due_bt)"
+[ "$(stats_get "$_RST" settle_saved_mem_bytes)" = "1000000" ] &&
+	ok "a negative settle delta is accumulated as a positive saving" ||
+	bad "settle_saved_mem_bytes=$(stats_get "$_RST" settle_saved_mem_bytes)"
+[ "$(stats_get "$_RST" passes)" = "2" ] &&
+	ok "the settle sample does not count as a pass" ||
+	bad "passes after settle=$(stats_get "$_RST" passes)"
+stop_pass_daemon
+
 # A second process has to keep counting from the stored file: counters are
 # monotonic and survive a daemon restart.
 printf '1000000 2000000 5000000 0 0 0\n' >"$RZ/mm_stat"
 start_pass_daemon
 _i=0
-while [ "$_i" -lt 90 ]; do
-	[ "$(grep -c 'recompression pass done' "$RSTATE/mem_control.log" 2>/dev/null)" -ge 2 ] && break
+while [ "$_i" -lt 120 ]; do
+	_p3=$(stats_get "$_RST" passes)
+	[ -n "$_p3" ] && [ "$_p3" -ge 3 ] && break
 	sleep 1
 	_i=$((_i + 1))
 done
-[ "$(stats_get "$_RST" passes)" = "2" ] && ok "the pass counter survives a daemon restart (monotonic)" ||
+[ "$(stats_get "$_RST" passes)" = "3" ] && ok "the pass counter survives a daemon restart (monotonic)" ||
 	bad "passes after restart=$(stats_get "$_RST" passes)"
 [ "$(stats_get "$_RST" effective_saved_mem_bytes)" = "2000000" ] &&
 	ok "the effective savings accumulate across restarts" ||
@@ -678,7 +719,12 @@ assert want <= set(rc), sorted(want - set(rc))
 assert "last_net_compr_bytes" not in rc, rc
 assert "saved_compr_bytes" not in rc, rc
 assert "saved_mem_bytes" not in rc, rc
-assert rc["passes"] == 2 and rc["effective_passes"] == 2, rc
+assert rc["passes"] == 3 and rc["effective_passes"] == 2, rc
+assert rc["settle_passes"] == 1, rc
+assert rc["last_settle_mem_bytes"] == -1000000, rc
+assert rc["settle_saved_mem_bytes"] == 1000000, rc
+assert rc["last_settle_after_s"] >= 0, rc
+assert rc["settle_pending"] in (0, 1), rc
 assert rc["effective_saved_mem_bytes"] == 2000000, rc
 assert rc["effective_saved_compr_bytes"] == 1000000, rc
 assert rc["last_delta_mem"] == -1000000 and rc["last_net_bytes"] == -1000000, rc

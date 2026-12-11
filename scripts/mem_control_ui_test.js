@@ -293,7 +293,7 @@ function main() {
   tj.render(st);
   assertEq("v217 #rsPasses", text(ctx.dom, "rsPasses"), "12 次");
   assertEq("v217 #rsEffective", text(ctx.dom, "rsEffective"), "0.42 GiB");
-  if (!/有效轮次累计（12 轮）/.test(text(ctx.dom, "rsEffectiveSub"))) {
+  if (!/粗筛：压缩后下降且当场占用不升（12 轮）/.test(text(ctx.dom, "rsEffectiveSub"))) {
     fail("v217: effective sub label = " + JSON.stringify(text(ctx.dom, "rsEffectiveSub")));
   }
   assertEq("v217 #rsNet", text(ctx.dom, "rsNet"), "-5 MiB（净省）");
@@ -309,6 +309,27 @@ function main() {
   st.zram.recomp.last_net_bytes = 8388608;
   tj.render(st);
   assertEq("v217 net-grow #rsNet", text(ctx.dom, "rsNet"), "+8 MiB（净增）");
+  // v2.1.8: the second post-pass sample is shown next to the pass numbers.
+  st.zram.recomp.settle_passes = 12;
+  st.zram.recomp.settle_saved_mem_bytes = 0;
+  st.zram.recomp.last_settle_mem_bytes = -115000000;
+  st.zram.recomp.last_settle_after_s = 91;
+  st.zram.recomp.settle_pending = 0;
+  tj.render(st);
+  assertEq("v218 #rsSettle", text(ctx.dom, "rsSettle"),
+    tj.fmtSignedBytes(-115000000) + "（净省）");
+  assertEq("v218 #rsSettleAfter", text(ctx.dom, "rsSettleAfter"), "补采于 pass 后 91 s");
+  st.zram.recomp.settle_pending = 1;
+  tj.render(st);
+  assertEq("v218 pending #rsSettle", text(ctx.dom, "rsSettle"), "补采中…");
+  // A page that predates the settle fields must not print garbage.
+  delete st.zram.recomp.settle_passes;
+  delete st.zram.recomp.last_settle_mem_bytes;
+  delete st.zram.recomp.last_settle_after_s;
+  delete st.zram.recomp.settle_pending;
+  tj.render(st);
+  assertEq("v218 absent #rsSettle", text(ctx.dom, "rsSettle"), "--");
+
   // No secondary compressor -> hidden.
   delete st.config.zram_algo2;
   delete st.zram.secondary_active;

@@ -1343,6 +1343,11 @@ cmd_status() {
 	# ignore the index and blame concurrent allocations on the pass.
 	RR_LAST_NET=$RC_LAST_D_MEM
 	is_int "$RR_LAST_NET" || RR_LAST_NET=0
+	# v2.1.8: a second post-pass sample is armed or done.
+	RC_SETTLE_PENDING=0
+	if is_uint "$RC_SETTLE_DUE_BT" && [ "$RC_SETTLE_DUE_BT" -gt 0 ]; then
+		RC_SETTLE_PENDING=1
+	fi
 
 	# ---- daemon durability (v2.1.6): heartbeat age, last freeze gap, degraded
 	# The age is reported even when no daemon runs: a stale heartbeat is the
@@ -1495,7 +1500,12 @@ cmd_status() {
       "last_pass_ago_s": $RR_LAST_AGO,
       "last_asleep_s": $RC_LAST_ASLEEP_S,
       "last_dur_s": $RC_LAST_DUR_S,
-      "last_reason": "$(json_escape "$RC_LAST_REASON")"
+      "last_reason": "$(json_escape "$RC_LAST_REASON")",
+      "settle_passes": $RC_SETTLE_PASSES,
+      "settle_saved_mem_bytes": $RC_SETTLE_SAVED_MEM,
+      "last_settle_mem_bytes": $RC_LAST_SETTLE_MEM,
+      "last_settle_after_s": $RC_LAST_SETTLE_AFTER,
+      "settle_pending": $RC_SETTLE_PENDING
     }
   },
   "daemon": {
@@ -2012,6 +2022,13 @@ recomp_stats_load() {
 	RC_LAST_D_ORIG=0
 	RC_LAST_D_COMPR=0
 	RC_LAST_D_MEM=0
+	RC_SETTLE_PASSES=0
+	RC_SETTLE_SAVED_MEM=0
+	RC_LAST_SETTLE_MEM=0
+	RC_LAST_SETTLE_AFTER=0
+	RC_SETTLE_DUE_BT=0
+	RC_SETTLE_PASS_BT=0
+	RC_SETTLE_BASE_MEM=0
 	_rsv=$(recomp_stats_read passes)
 	is_uint "$_rsv" && RC_PASSES=$_rsv
 	_rsv=$(recomp_stats_read effective_passes)
@@ -2032,6 +2049,20 @@ recomp_stats_load() {
 	is_int "$_rsv" && RC_LAST_D_COMPR=$_rsv
 	_rsv=$(recomp_stats_read last_delta_mem)
 	is_int "$_rsv" && RC_LAST_D_MEM=$_rsv
+	_rsv=$(recomp_stats_read settle_passes)
+	is_uint "$_rsv" && RC_SETTLE_PASSES=$_rsv
+	_rsv=$(recomp_stats_read settle_saved_mem_bytes)
+	is_uint "$_rsv" && RC_SETTLE_SAVED_MEM=$_rsv
+	_rsv=$(recomp_stats_read last_settle_mem_bytes)
+	is_int "$_rsv" && RC_LAST_SETTLE_MEM=$_rsv
+	_rsv=$(recomp_stats_read last_settle_after_s)
+	is_uint "$_rsv" && RC_LAST_SETTLE_AFTER=$_rsv
+	_rsv=$(recomp_stats_read settle_due_bt)
+	is_uint "$_rsv" && RC_SETTLE_DUE_BT=$_rsv
+	_rsv=$(recomp_stats_read settle_pass_bt)
+	is_uint "$_rsv" && RC_SETTLE_PASS_BT=$_rsv
+	_rsv=$(recomp_stats_read settle_base_mem)
+	is_uint "$_rsv" && RC_SETTLE_BASE_MEM=$_rsv
 	_rsv=$(recomp_stats_read last_reason)
 	case "$_rsv" in
 	'' | *[!a-z-]*) ;;
@@ -2055,6 +2086,13 @@ recomp_stats_save() {
 		echo "last_delta_orig='$RC_LAST_D_ORIG'"
 		echo "last_delta_compr='$RC_LAST_D_COMPR'"
 		echo "last_delta_mem='$RC_LAST_D_MEM'"
+		echo "settle_passes='$RC_SETTLE_PASSES'"
+		echo "settle_saved_mem_bytes='$RC_SETTLE_SAVED_MEM'"
+		echo "last_settle_mem_bytes='$RC_LAST_SETTLE_MEM'"
+		echo "last_settle_after_s='$RC_LAST_SETTLE_AFTER'"
+		echo "settle_due_bt='$RC_SETTLE_DUE_BT'"
+		echo "settle_pass_bt='$RC_SETTLE_PASS_BT'"
+		echo "settle_base_mem='$RC_SETTLE_BASE_MEM'"
 	} >"$_rstmp" 2>/dev/null; then
 		rm -f "$_rstmp" 2>/dev/null
 		return 1
@@ -2110,6 +2148,50 @@ recomp_stats_record() {
 	*) RC_LAST_REASON=$6 ;;
 	esac
 	recomp_stats_save
+}
+
+# v2.1.8: the pass measurement alone under-reports the real gain.  zsmalloc
+# keeps the old class pages around until a whole slab is free, so right after
+# a pass mem_used_total can even grow (field data 2026-12-11: compr -91.7 MB,
+# mem_used +22.5 MB).  Arm a second sample SETTLE_DELAY_S later; it runs in the
+# daemon slice loop, never sleeps and never delays the next pass.
+# recomp_stats_arm_settle <pass_bt>; writes settle_due_bt/settle_pass_bt/
+# settle_base_mem into recomp_stats so the panel sees a pending sample and a
+# daemon restart does not invent one.
+recomp_stats_arm_settle() {
+	_rsar_bt=${1:-0}
+	is_uint "$_rsar_bt" || return 1
+	_rsar_mem=$(mmstat_field 3) || return 1
+	recomp_stats_load
+	RC_SETTLE_DUE_BT=$((_rsar_bt + SETTLE_DELAY_S))
+	RC_SETTLE_PASS_BT=$_rsar_bt
+	RC_SETTLE_BASE_MEM=$_rsar_mem
+	recomp_stats_save
+}
+
+# recomp_stats_settle <now_bt>: take the second sample, store the signed delta
+# (negative = the pass really saved) and clear the pending marker.  Returns 1
+# when there was nothing pending or the value is unreadable.
+recomp_stats_settle() {
+	_rsen_now=${1:-0}
+	is_uint "$_rsen_now" || return 1
+	recomp_stats_load
+	[ "$RC_SETTLE_DUE_BT" -gt 0 ] || return 1
+	_rsen_mem=$(mmstat_field 3) || return 1
+	_rsen_d=$(awk -v a="$_rsen_mem" -v b="$RC_SETTLE_BASE_MEM" 'BEGIN { printf "%.0f", a - b }')
+	_rsen_after=$((_rsen_now - RC_SETTLE_PASS_BT))
+	[ "$_rsen_after" -lt 0 ] && _rsen_after=0
+	RC_SETTLE_DUE_BT=0
+	RC_SETTLE_PASS_BT=0
+	RC_SETTLE_BASE_MEM=0
+	RC_SETTLE_PASSES=$((RC_SETTLE_PASSES + 1))
+	RC_LAST_SETTLE_MEM=$_rsen_d
+	RC_LAST_SETTLE_AFTER=$_rsen_after
+	if awk -v d="$_rsen_d" 'BEGIN { exit !(d < 0) }'; then
+		RC_SETTLE_SAVED_MEM=$(awk -v a="$RC_SETTLE_SAVED_MEM" -v b="$_rsen_d" 'BEGIN { printf "%.0f", a - b }')
+	fi
+	recomp_stats_save
+	printf '%s' "$_rsen_d"
 }
 
 daemon_isolate() {
@@ -2549,6 +2631,11 @@ cmd_daemon() {
 	# pass per missed interval.
 	SLEEP_SLICE=${MEMCTL_SLEEP_SLICE:-60}
 	FIRST_SLICE=${MEMCTL_FIRST_SLICE:-5}
+	# v2.1.8: the pass itself is measured too early to be trusted (the old
+	# zsmalloc class pages are still in place), so a second sample is taken
+	# this many seconds later.  It is a slice-polled check, not an extra
+	# sleep: the next deadline is untouched.
+	SETTLE_DELAY_S=${MEMCTL_SETTLE_DELAY_S:-90}
 	_seq=0
 	_next_deadline=0
 	_first_pass=1
@@ -2625,6 +2712,27 @@ awake_s=$_awake_acc$_hb_pass"
 		fi
 		_asleep_acc=$((_asleep_acc + _asleep))
 		_awake_acc=$((_awake_acc + _mono_delta))
+
+		# v2.1.8: second sample of the previous pass, taken here so it cannot
+		# delay the deadline below.  A sample that came due more than 10
+		# minutes ago (long suspend) says nothing about that pass, so it is
+		# dropped instead of being reported as a 90 s reading.
+		recomp_stats_load
+		if is_uint "$RC_SETTLE_DUE_BT" && [ "$RC_SETTLE_DUE_BT" -gt 0 ] &&
+			[ "$_bt1" -ge "$RC_SETTLE_DUE_BT" ]; then
+			if [ $((_bt1 - RC_SETTLE_DUE_BT)) -gt 600 ]; then
+				daemon_log "daemon: settle sample skipped (${_bt1}s, due ${RC_SETTLE_DUE_BT}s)"
+				RC_SETTLE_DUE_BT=0
+				RC_SETTLE_PASS_BT=0
+				RC_SETTLE_BASE_MEM=0
+				recomp_stats_save
+			elif _rsd=$(recomp_stats_settle "$_bt1"); then
+				recomp_stats_load
+				daemon_log "daemon: settle sample $(signed_num "$_rsd") bytes after ${RC_LAST_SETTLE_AFTER}s (mem_used_total)"
+			else
+				daemon_log "daemon: settle sample failed"
+			fi
+		fi
 
 		_screen="off"
 		screen_on && _screen="on"
@@ -2714,6 +2822,8 @@ failed_freeze_delta=${PASS_FAILED_FREEZE:-unknown}"
 			recomp_stats_record "${PASS_ORIG_DELTA:-0}" "${PASS_COMPR_DELTA:-0}" \
 				"${PASS_MEM_DELTA:-0}" "$PASS_DUR_S" "$_asleep_used" "$_reason_tag" "$_bt1" ||
 				log "daemon: could not update $RECOMP_STATS"
+			recomp_stats_arm_settle "$_bt1" ||
+				log "daemon: could not arm the settle sample"
 			log "daemon: recompression pass done (idle ${RECOMP_IDLE}s thresh ${RECOMP_THRESH}B, asleep ${_asleep_used}s, compr $(signed_num "${PASS_COMPR_DELTA:-unknown}") mem_used $(signed_num "${PASS_MEM_DELTA:-unknown}"), failed_freeze +${PASS_FAILED_FREEZE:-0}${_extra} reason=${_reason_tag} screen=${_screen} dur=${PASS_DUR_S}s orig=$(signed_num "${PASS_ORIG_DELTA:-unknown}") next_deadline=${_next_deadline}s)"
 			if is_uint "$PASS_FAILED_FREEZE" && [ "$PASS_FAILED_FREEZE" -gt 0 ]; then
 				log "daemon: the pass collided with a suspend and aborted ${PASS_FAILED_FREEZE} cycle(s) (suspend_stats.failed_freeze); that is logged, not prevented: the deadline wins over the screen state"

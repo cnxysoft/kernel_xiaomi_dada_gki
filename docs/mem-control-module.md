@@ -12,8 +12,8 @@ v2.1.0 起模块**独占 zram 管理**：主压缩器（`comp_algorithm`）和�
 不再需要单独的 `zram-multicomp` 模块。
 
 - 模块 id：`mem_control`
-- 版本：`v2.1.7`（versionCode 217）
-- 安装包：`artifacts/mem_control-v2.1.7.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 版本：`v2.1.8`（versionCode 218）
+- 安装包：`artifacts/mem_control-v2.1.8.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
 - 持久化语义：**应用即持久化**，开机自动恢复当前配置，没有单独的「开机自动应用」开关。
   两类设置互相独立：WSF/swappiness 的锁由 `ENABLED` 控制，「取消固定」只解除它们；
   压缩器、冷页参数与 zstd 等级只要存过就在开机时恢复，清掉要用 zram 卡的
@@ -469,7 +469,12 @@ WebUI 顶部「内核状态总览」卡显示：
 | `secondary` / `prio` | 二级压缩器与优先级（未配置为空串 / 0） |
 | `idle` / `thresh` / `interval` | 冷页重压缩参数（秒 / 字节 / 秒） |
 | `passes` | 累计**真正执行**的重压缩轮次数 |
-| `effective_passes` | 其中「本轮净变化 < 0」的有效轮次 |
+| `effective_passes` | 其中 `Δcompr < 0` 且 `Δmem_used` 不上升的轮次。**这是粗筛，不是结论**：pass 结束时 zsmalloc 的新旧 class 页并存，`Δmem_used` 会系统性偏高，所以另有一个 90 s 后的补采值 |
+| `settle_passes` | 已完成的补采次数（每次 pass 结束 arm 一次，约 90 s 后采；daemon 重启或长时间挂起会丢弃未采的那次） |
+| `settle_saved_mem_bytes` | 补采 `Δmem_used < 0` 的正值累加（与 pass 口径分开累加，不混算） |
+| `last_settle_mem_bytes` | 上一次补采的 `Δmem_used`（负 = 补采时看到的净省；`0` 表示尚无补采） |
+| `last_settle_after_s` | 该次补采距 pass 结束的秒数 |
+| `settle_pending` | `1` = 已 arm、补采尚未执行（面板显示「补采中…」） |
 | `effective_saved_compr_bytes` / `effective_saved_mem_bytes` | 有效轮次上 `−Δcompr` / `−Δmem_used` 的正值累加 |
 | `last_delta_orig` / `last_delta_compr` / `last_delta_mem` | 上一轮 `mm_stat` 第 1/2/3 列增量，**保留内核原始符号**（负 = 变小） |
 | `last_net_bytes` | 等于 `last_delta_mem`：负 = 净省，正 = 净增（含索引与并发分配，可能为正） |
@@ -491,6 +496,13 @@ last_reason='deadline'
 last_delta_orig='0'
 last_delta_compr='-5470876'
 last_delta_mem='-5242880'
+settle_passes='9'
+settle_saved_mem_bytes='410000000'
+last_settle_mem_bytes='-62000000'
+last_settle_after_s='91'
+settle_due_bt='0'
+settle_pass_bt='0'
+settle_base_mem='0'
 ```
 
 口径与边界：
@@ -502,6 +514,12 @@ last_delta_mem='-5242880'
 - 二压节省 = **daemon 逐轮实测增量累加**：内核不提供按算法分解的压缩计数，所以这个数不能
   与主卡的 `saved_bytes` 直接相加或换算成「二压相对单主算法的比值」；有效轮次累计
   **不含负值轮次与并发增长，不代表当前实际节省**。
+- **为什么有补采（v2.1.8）**：pass 结束时的 `mem_used_total` 包含尚未回收的旧 zsmalloc
+  class 页（现场实测 `compr −91.7 MB` 而 `mem_used +22.5 MB`，两者并不矛盾）。补采在 pass
+  结束 `SETTLE_DELAY_S`（默认 90 s，可用 `MEMCTL_SETTLE_DELAY_S` 覆盖）后读一次
+  `mm_stat` 第 3 列，只在 daemon 的 60 s 切片循环里检查是否到期，**不额外 sleep、不推迟
+  下一轮 deadline**；到期超过 10 分钟（例如跨了一次长挂起）则丢弃，不把陈旧的采样当成
+  90 s 读数。面板把「本轮压缩后 / 当场占用 / 补采」三个数并列，不合并成单一判定。
 - 不同时刻读到的比例不可直接比较（zram 内容在变，`mm_stat` 是瞬时快照）。
 
 ---
@@ -753,6 +771,19 @@ CLOCK_MONOTONIC 计时。逐字证据、判别表与分层设计见
 累计/跳过/跨重启/原子写、`zram.recomp` schema 与旧键名缺席、`bytes_human` 三段边界、
 `(already)` vs `(warn)` 标签、WebUI 无头渲染（`scripts/mem_control_ui_test.js`，
 真机 fixture + 空 status，无 NaN/undefined）。
+
+### v2.1.8（2026-12-11，小米 15 / 6.6.144-android15-8-4k）
+
+鲸宝指出 `effective_passes` 是**粗筛**：pass 结束时的 `mem_used_total` 含尚未回收的旧
+zsmalloc class 页（实测 `compr −91.7 MB` 而 `mem_used +22.5 MB`，两者不矛盾），当场采样
+会系统性低估重压收益。这一版只补观测，不改压缩/调度行为：
+
+| 改动 | 说明 |
+|---|---|
+| pass 后补采 | pass 结束记 `settle_due_bt = pass_bt + SETTLE_DELAY_S`（默认 90 s）与 `settle_base_mem`；daemon 的 60 s 切片里检查到期后读一次 `mm_stat` 第 3 列，**不 sleep、不推迟下一轮 deadline**；到期逾 10 分钟（跨长挂起）则丢弃 |
+| 新计数 | `settle_passes`、`settle_saved_mem_bytes`、`last_settle_mem_bytes`、`last_settle_after_s`、`settle_pending`；与 pass 口径分开累加，不混算 |
+| 面板 | 「有效轮次」改标 `有效轮次 · 粗筛`；新增一行「90 s 后实际占用 + 补采时间」，与「本轮压缩后 / 当场占用」并列，不合并成单一判定 |
+| 测试 | selftest 新增 arm→settle→清 pending 全流程（`MEMCTL_SETTLE_DELAY_S=1`）；UI 测试新增补采完成/进行中/字段缺席三态 |
 
 ## 6. 静态验证（已完成）
 

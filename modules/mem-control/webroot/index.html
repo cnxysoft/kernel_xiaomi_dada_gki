@@ -624,9 +624,9 @@
           <div class="s" id="rsPassesSub">daemon 实际执行的轮数</div>
         </div>
         <div class="metric">
-          <div class="k">有效轮次累计</div>
+          <div class="k">有效轮次 · 粗筛</div>
           <div class="v" id="rsEffective">--</div>
-          <div class="s" id="rsEffectiveSub">无收益轮次不计入</div>
+          <div class="s" id="rsEffectiveSub">压缩后下降且当场占用不升，仅供参考</div>
         </div>
         <div class="metric">
           <div class="k">本轮净变化</div>
@@ -641,6 +641,12 @@
         <span>Δ实际占用 <b id="rsDMem">--</b></span>
       </div>
 
+      <div class="stat-line">
+        <span>90 s 后实际占用 <b id="rsSettle">--</b></span>
+        <span id="rsSettleAfter">补采 --</span>
+        <span id="rsSettleNote">（当场占用可能偏低，等 90 s 再采一次）</span>
+      </div>
+
       <div class="stat-line" style="margin-bottom:0;">
         <span id="rsLastPass">上次压缩 --</span>
         <span id="rsAsleep">睡眠 --</span>
@@ -650,6 +656,7 @@
 
       <div class="info-box" style="margin-bottom:0;">
         二压节省 = daemon 逐轮实测增量累加，内核不提供按算法分解的计数；不含负值轮次与并发增长，不代表当前实际节省。
+        「有效轮次」只是粗筛（压缩后下降且当场占用不升）：重压后 zsmalloc 的新旧 class 页会并存一段时间，当场占用可能偏高，所以另有一个 90 s 后的补采值，两者并列参考，不合并成单一结论。
       </div>
     </div>
 
@@ -975,8 +982,33 @@
     setText("rsPassesSub", "daemon 实际执行的轮数");
     setText("rsEffective", effMem === null ? "--" : fmtBytes(effMem));
     setText("rsEffectiveSub", effPasses === null
-      ? "无收益轮次不计入"
-      : `有效轮次累计（${Math.round(effPasses)} 轮）`);
+      ? "压缩后下降且当场占用不升，仅供参考"
+      : `粗筛：压缩后下降且当场占用不升（${Math.round(effPasses)} 轮）`);
+
+    // v2.1.8: the pass-end sample under-reports the saving (old zsmalloc
+    // class pages are still there), so a second sample runs ~90 s later.
+    // Both are shown side by side; never merged into one verdict.
+    const settlePasses = numOrNull(rc.settle_passes);
+    const settleMem = numOrNull(rc.last_settle_mem_bytes);
+    const settleAfter = numOrNull(rc.last_settle_after_s);
+    const settlePending = rc.settle_pending === 1 || rc.settle_pending === true;
+    const hasSettle = settlePasses !== null && settlePasses > 0 && settleMem !== null;
+    if (settlePending) {
+      setText("rsSettle", "补采中…");
+      setText("rsSettleAfter", "90 s 后自动记录");
+      setText("rsSettleNote", "补偿 zsmalloc 回收延迟");
+    } else if (!hasSettle) {
+      setText("rsSettle", "--");
+      setText("rsSettleAfter", settlePasses === null ? "尚无补采" : `已补采 ${Math.round(settlePasses)} 轮`);
+      setText("rsSettleNote", "（当场占用可能偏低，等 90 s 再采一次）");
+    } else {
+      const sTag = settleMem < 0 ? "（净省）" : settleMem > 0 ? "（净增）" : "（无变化）";
+      setText("rsSettle", fmtSignedBytes(settleMem) + sTag);
+      const sEl = $("rsSettle");
+      if (sEl) sEl.style.color = settleMem < 0 ? "var(--green)" : settleMem > 0 ? "var(--amber)" : "";
+      setText("rsSettleAfter", settleAfter === null ? "补采已完成" : `补采于 pass 后 ${Math.round(settleAfter)} s`);
+      setText("rsSettleNote", settlePasses === null ? "" : `累计补采 ${Math.round(settlePasses)} 轮`);
+    }
 
     const netEl = $("rsNet");
     if (!hasPass || net === null) {
