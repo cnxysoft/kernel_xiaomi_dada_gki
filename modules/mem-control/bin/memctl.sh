@@ -1505,6 +1505,9 @@ cmd_status() {
       "settle_saved_mem_bytes": $RC_SETTLE_SAVED_MEM,
       "last_settle_mem_bytes": $RC_LAST_SETTLE_MEM,
       "last_settle_after_s": $RC_LAST_SETTLE_AFTER,
+      "last_settle_same_pages": $RC_LAST_SETTLE_SAME,
+      "last_settle_huge_pages": $RC_LAST_SETTLE_HUGE,
+      "last_settle_huge_compr_bytes": $RC_LAST_SETTLE_HUGE_SIZE,
       "settle_pending": $RC_SETTLE_PENDING
     }
   },
@@ -2029,6 +2032,12 @@ recomp_stats_load() {
 	RC_SETTLE_DUE_BT=0
 	RC_SETTLE_PASS_BT=0
 	RC_SETTLE_BASE_MEM=0
+	RC_SETTLE_BASE_SAME=0
+	RC_SETTLE_BASE_HUGE=0
+	RC_SETTLE_BASE_HUGE_SIZE=0
+	RC_LAST_SETTLE_SAME=0
+	RC_LAST_SETTLE_HUGE=0
+	RC_LAST_SETTLE_HUGE_SIZE=0
 	_rsv=$(recomp_stats_read passes)
 	is_uint "$_rsv" && RC_PASSES=$_rsv
 	_rsv=$(recomp_stats_read effective_passes)
@@ -2063,6 +2072,18 @@ recomp_stats_load() {
 	is_uint "$_rsv" && RC_SETTLE_PASS_BT=$_rsv
 	_rsv=$(recomp_stats_read settle_base_mem)
 	is_uint "$_rsv" && RC_SETTLE_BASE_MEM=$_rsv
+	_rsv=$(recomp_stats_read settle_base_same)
+	is_uint "$_rsv" && RC_SETTLE_BASE_SAME=$_rsv
+	_rsv=$(recomp_stats_read settle_base_huge)
+	is_uint "$_rsv" && RC_SETTLE_BASE_HUGE=$_rsv
+	_rsv=$(recomp_stats_read settle_base_huge_size)
+	is_uint "$_rsv" && RC_SETTLE_BASE_HUGE_SIZE=$_rsv
+	_rsv=$(recomp_stats_read last_settle_same_pages)
+	is_int "$_rsv" && RC_LAST_SETTLE_SAME=$_rsv
+	_rsv=$(recomp_stats_read last_settle_huge_pages)
+	is_int "$_rsv" && RC_LAST_SETTLE_HUGE=$_rsv
+	_rsv=$(recomp_stats_read last_settle_huge_compr_bytes)
+	is_int "$_rsv" && RC_LAST_SETTLE_HUGE_SIZE=$_rsv
 	_rsv=$(recomp_stats_read last_reason)
 	case "$_rsv" in
 	'' | *[!a-z-]*) ;;
@@ -2093,6 +2114,12 @@ recomp_stats_save() {
 		echo "settle_due_bt='$RC_SETTLE_DUE_BT'"
 		echo "settle_pass_bt='$RC_SETTLE_PASS_BT'"
 		echo "settle_base_mem='$RC_SETTLE_BASE_MEM'"
+		echo "settle_base_same='$RC_SETTLE_BASE_SAME'"
+		echo "settle_base_huge='$RC_SETTLE_BASE_HUGE'"
+		echo "settle_base_huge_size='$RC_SETTLE_BASE_HUGE_SIZE'"
+		echo "last_settle_same_pages='$RC_LAST_SETTLE_SAME'"
+		echo "last_settle_huge_pages='$RC_LAST_SETTLE_HUGE'"
+		echo "last_settle_huge_compr_bytes='$RC_LAST_SETTLE_HUGE_SIZE'"
 	} >"$_rstmp" 2>/dev/null; then
 		rm -f "$_rstmp" 2>/dev/null
 		return 1
@@ -2162,10 +2189,16 @@ recomp_stats_arm_settle() {
 	_rsar_bt=${1:-0}
 	is_uint "$_rsar_bt" || return 1
 	_rsar_mem=$(mmstat_field 3) || return 1
+	_rsar_same=$(mmstat_field 6 2>/dev/null) || _rsar_same=0
+	_rsar_huge=$(mmstat_field 8 2>/dev/null) || _rsar_huge=0
+	_rsar_hsize=$(mmstat_field 9 2>/dev/null) || _rsar_hsize=0
 	recomp_stats_load
 	RC_SETTLE_DUE_BT=$((_rsar_bt + SETTLE_DELAY_S))
 	RC_SETTLE_PASS_BT=$_rsar_bt
 	RC_SETTLE_BASE_MEM=$_rsar_mem
+	RC_SETTLE_BASE_SAME=$_rsar_same
+	RC_SETTLE_BASE_HUGE=$_rsar_huge
+	RC_SETTLE_BASE_HUGE_SIZE=$_rsar_hsize
 	recomp_stats_save
 }
 
@@ -2179,14 +2212,28 @@ recomp_stats_settle() {
 	[ "$RC_SETTLE_DUE_BT" -gt 0 ] || return 1
 	_rsen_mem=$(mmstat_field 3) || return 1
 	_rsen_d=$(awk -v a="$_rsen_mem" -v b="$RC_SETTLE_BASE_MEM" 'BEGIN { printf "%.0f", a - b }')
+	# huge pages and same-page accounting tell "really freed" from "moved out
+	# of the huge class", which mem_used_total alone cannot.
+	_rsen_same=$(mmstat_field 6 2>/dev/null) || _rsen_same=0
+	_rsen_huge=$(mmstat_field 8 2>/dev/null) || _rsen_huge=0
+	_rsen_hsize=$(mmstat_field 9 2>/dev/null) || _rsen_hsize=0
+	_rsen_dsame=$(awk -v a="$_rsen_same" -v b="$RC_SETTLE_BASE_SAME" 'BEGIN { printf "%.0f", a - b }')
+	_rsen_dhuge=$(awk -v a="$_rsen_huge" -v b="$RC_SETTLE_BASE_HUGE" 'BEGIN { printf "%.0f", a - b }')
+	_rsen_dhsize=$(awk -v a="$_rsen_hsize" -v b="$RC_SETTLE_BASE_HUGE_SIZE" 'BEGIN { printf "%.0f", a - b }')
 	_rsen_after=$((_rsen_now - RC_SETTLE_PASS_BT))
 	[ "$_rsen_after" -lt 0 ] && _rsen_after=0
 	RC_SETTLE_DUE_BT=0
 	RC_SETTLE_PASS_BT=0
 	RC_SETTLE_BASE_MEM=0
+	RC_SETTLE_BASE_SAME=0
+	RC_SETTLE_BASE_HUGE=0
+	RC_SETTLE_BASE_HUGE_SIZE=0
 	RC_SETTLE_PASSES=$((RC_SETTLE_PASSES + 1))
 	RC_LAST_SETTLE_MEM=$_rsen_d
 	RC_LAST_SETTLE_AFTER=$_rsen_after
+	RC_LAST_SETTLE_SAME=$_rsen_dsame
+	RC_LAST_SETTLE_HUGE=$_rsen_dhuge
+	RC_LAST_SETTLE_HUGE_SIZE=$_rsen_dhsize
 	if awk -v d="$_rsen_d" 'BEGIN { exit !(d < 0) }'; then
 		RC_SETTLE_SAVED_MEM=$(awk -v a="$RC_SETTLE_SAVED_MEM" -v b="$_rsen_d" 'BEGIN { printf "%.0f", a - b }')
 	fi

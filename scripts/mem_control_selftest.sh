@@ -658,7 +658,7 @@ done
 # keep the post-pass value low until the daemon picks it up (1 s slice)
 _i=0
 while [ "$_i" -lt 30 ]; do
-	printf '11431452672 3900000000 3000000 0 0 0\n' >"$RZ/mm_stat"
+	printf '11431452672 3900000000 3000000 0 0 777 0 12000 15000000\n' >"$RZ/mm_stat"
 	grep -q 'settle sample' "$RSTATE/mem_control.log" 2>/dev/null && break
 	sleep 1
 	_i=$((_i + 1))
@@ -675,6 +675,15 @@ done
 [ "$(stats_get "$_RST" settle_saved_mem_bytes)" = "1000000" ] &&
 	ok "a negative settle delta is accumulated as a positive saving" ||
 	bad "settle_saved_mem_bytes=$(stats_get "$_RST" settle_saved_mem_bytes)"
+[ "$(stats_get "$_RST" last_settle_same_pages)" = "777" ] &&
+	ok "the settle sample records the same-page delta" ||
+	bad "last_settle_same_pages=$(stats_get "$_RST" last_settle_same_pages)"
+[ "$(stats_get "$_RST" last_settle_huge_pages)" = "12000" ] &&
+	ok "the settle sample records the huge-page delta" ||
+	bad "last_settle_huge_pages=$(stats_get "$_RST" last_settle_huge_pages)"
+[ "$(stats_get "$_RST" last_settle_huge_compr_bytes)" = "15000000" ] &&
+	ok "the settle sample records the huge compressed-size delta" ||
+	bad "last_settle_huge_compr_bytes=$(stats_get "$_RST" last_settle_huge_compr_bytes)"
 [ "$(stats_get "$_RST" passes)" = "2" ] &&
 	ok "the settle sample does not count as a pass" ||
 	bad "passes after settle=$(stats_get "$_RST" passes)"
@@ -724,6 +733,9 @@ assert rc["settle_passes"] == 1, rc
 assert rc["last_settle_mem_bytes"] == -1000000, rc
 assert rc["settle_saved_mem_bytes"] == 1000000, rc
 assert rc["last_settle_after_s"] >= 0, rc
+assert rc["last_settle_same_pages"] == 777, rc
+assert rc["last_settle_huge_pages"] == 12000, rc
+assert rc["last_settle_huge_compr_bytes"] == 15000000, rc
 assert rc["settle_pending"] in (0, 1), rc
 assert rc["effective_saved_mem_bytes"] == 2000000, rc
 assert rc["effective_saved_compr_bytes"] == 1000000, rc

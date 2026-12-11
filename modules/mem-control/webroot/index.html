@@ -647,6 +647,12 @@
         <span id="rsSettleNote">（当场占用可能偏低，等 90 s 再采一次）</span>
       </div>
 
+      <div class="stat-line">
+        <span>huge 页 <b id="rsSettleHuge">--</b></span>
+        <span>huge 压缩 <b id="rsSettleHugeSize">--</b></span>
+        <span>same 页 <b id="rsSettleSame">--</b></span>
+      </div>
+
       <div class="stat-line" style="margin-bottom:0;">
         <span id="rsLastPass">上次压缩 --</span>
         <span id="rsAsleep">睡眠 --</span>
@@ -657,6 +663,7 @@
       <div class="info-box" style="margin-bottom:0;">
         二压节省 = daemon 逐轮实测增量累加，内核不提供按算法分解的计数；不含负值轮次与并发增长，不代表当前实际节省。
         「有效轮次」只是粗筛（压缩后下降且当场占用不升）：重压后 zsmalloc 的新旧 class 页会并存一段时间，当场占用可能偏高，所以另有一个 90 s 后的补采值，两者并列参考，不合并成单一结论。
+        补采同时记录 huge 页 / huge 压缩大小 / same 页的增量，用来区分「真的释放了」和「只是从 huge class 挪回普通 class」。
       </div>
     </div>
 
@@ -993,6 +1000,19 @@
     const settleAfter = numOrNull(rc.last_settle_after_s);
     const settlePending = rc.settle_pending === 1 || rc.settle_pending === true;
     const hasSettle = settlePasses !== null && settlePasses > 0 && settleMem !== null;
+    // huge-class deltas tell "really freed" from "moved out of huge class".
+    const hugePages = numOrNull(rc.last_settle_huge_pages);
+    const hugeSize = numOrNull(rc.last_settle_huge_compr_bytes);
+    const samePages = numOrNull(rc.last_settle_same_pages);
+    if (hasSettle) {
+      setText("rsSettleHuge", (hugePages === null ? "--" : (hugePages > 0 ? "+" : "") + Math.round(hugePages) + " 页"));
+      setText("rsSettleHugeSize", hugeSize === null ? "--" : fmtSignedBytes(hugeSize));
+      setText("rsSettleSame", (samePages === null ? "--" : (samePages > 0 ? "+" : "") + Math.round(samePages) + " 页"));
+    } else {
+      setText("rsSettleHuge", "--");
+      setText("rsSettleHugeSize", "--");
+      setText("rsSettleSame", "--");
+    }
     if (settlePending) {
       setText("rsSettle", "补采中…");
       setText("rsSettleAfter", "90 s 后自动记录");

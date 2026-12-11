@@ -314,8 +314,15 @@ function main() {
   st.zram.recomp.settle_saved_mem_bytes = 0;
   st.zram.recomp.last_settle_mem_bytes = -115000000;
   st.zram.recomp.last_settle_after_s = 91;
+  st.zram.recomp.last_settle_huge_pages = -12000;
+  st.zram.recomp.last_settle_huge_compr_bytes = -15000000;
+  st.zram.recomp.last_settle_same_pages = 777;
   st.zram.recomp.settle_pending = 0;
   tj.render(st);
+  assertEq("v218 #rsSettleHuge", text(ctx.dom, "rsSettleHuge"), "-12000 页");
+  assertEq("v218 #rsSettleHugeSize", text(ctx.dom, "rsSettleHugeSize"),
+    tj.fmtSignedBytes(-15000000));
+  assertEq("v218 #rsSettleSame", text(ctx.dom, "rsSettleSame"), "+777 页");
   assertEq("v218 #rsSettle", text(ctx.dom, "rsSettle"),
     tj.fmtSignedBytes(-115000000) + "（净省）");
   assertEq("v218 #rsSettleAfter", text(ctx.dom, "rsSettleAfter"), "补采于 pass 后 91 s");
@@ -327,8 +334,12 @@ function main() {
   delete st.zram.recomp.last_settle_mem_bytes;
   delete st.zram.recomp.last_settle_after_s;
   delete st.zram.recomp.settle_pending;
+  delete st.zram.recomp.last_settle_huge_pages;
+  delete st.zram.recomp.last_settle_huge_compr_bytes;
+  delete st.zram.recomp.last_settle_same_pages;
   tj.render(st);
   assertEq("v218 absent #rsSettle", text(ctx.dom, "rsSettle"), "--");
+  assertEq("v218 absent #rsSettleHuge", text(ctx.dom, "rsSettleHuge"), "--");
 
   // No secondary compressor -> hidden.
   delete st.config.zram_algo2;

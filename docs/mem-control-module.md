@@ -474,6 +474,13 @@ WebUI 顶部「内核状态总览」卡显示：
 | `settle_saved_mem_bytes` | 补采 `Δmem_used < 0` 的正值累加（与 pass 口径分开累加，不混算） |
 | `last_settle_mem_bytes` | 上一次补采的 `Δmem_used`（负 = 补采时看到的净省；`0` 表示尚无补采） |
 | `last_settle_after_s` | 该次补采距 pass 结束的秒数 |
+| `last_settle_same_pages` | 补采窗口内 `same_pages`（第 6 列）增量 |
+| `last_settle_huge_pages` | 补采窗口内 `huge_pages`（第 8 列）增量；负 = huge class 页被回收 |
+| `last_settle_huge_compr_bytes` | 补采窗口内 `huge_compressed_size`（第 9 列）增量（带符号） |
+
+`mem_used_total` 的下降分不清「页真的释放了」和「页从 huge class 挪回了普通 class」，
+所以补采同时存第 6/8/9 列的增量；arm 时把三个基线写进 `settle_base_same` /
+`settle_base_huge` / `settle_base_huge_size`。
 | `settle_pending` | `1` = 已 arm、补采尚未执行（面板显示「补采中…」） |
 | `effective_saved_compr_bytes` / `effective_saved_mem_bytes` | 有效轮次上 `−Δcompr` / `−Δmem_used` 的正值累加 |
 | `last_delta_orig` / `last_delta_compr` / `last_delta_mem` | 上一轮 `mm_stat` 第 1/2/3 列增量，**保留内核原始符号**（负 = 变小） |
@@ -783,7 +790,8 @@ zsmalloc class 页（实测 `compr −91.7 MB` 而 `mem_used +22.5 MB`，两者�
 | pass 后补采 | pass 结束记 `settle_due_bt = pass_bt + SETTLE_DELAY_S`（默认 90 s）与 `settle_base_mem`；daemon 的 60 s 切片里检查到期后读一次 `mm_stat` 第 3 列，**不 sleep、不推迟下一轮 deadline**；到期逾 10 分钟（跨长挂起）则丢弃 |
 | 新计数 | `settle_passes`、`settle_saved_mem_bytes`、`last_settle_mem_bytes`、`last_settle_after_s`、`settle_pending`；与 pass 口径分开累加，不混算 |
 | 面板 | 「有效轮次」改标 `有效轮次 · 粗筛`；新增一行「90 s 后实际占用 + 补采时间」，与「本轮压缩后 / 当场占用」并列，不合并成单一判定 |
-| 测试 | selftest 新增 arm→settle→清 pending 全流程（`MEMCTL_SETTLE_DELAY_S=1`）；UI 测试新增补采完成/进行中/字段缺席三态 |
+| huge/same 增量 | 补采取 `mem_stat` 第 6/8/9 列（`same_pages` / `huge_pages` / `huge_compressed_size`）增量，区分「真的释放」与「从 huge class 挪回普通 class」 |
+| 测试 | selftest 新增 arm→settle→清 pending 全流程（`MEMCTL_SETTLE_DELAY_S=1`）与三列增量断言；UI 测试新增补采完成/进行中/字段缺席三态 |
 
 ## 6. 静态验证（已完成）
 
