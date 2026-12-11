@@ -1,0 +1,48 @@
+Check the exclusivity of the page UFFDIO_MOVE is about to move.
+
+UFFDIO_MOVE validates PageAnonExclusive on the first page of the source
+folio even when the source PTE maps another page of that folio.  Reclaim
+unshares a large folio page by page into swap entries: try_to_unmap_one()
+can replace earlier pages before it refuses a later one, for example because
+of a concurrent GUP-fast pin.  The first page then loses its exclusive flag
+while the page this PTE maps keeps it, and the move is rejected with -EBUSY
+even though moving that page is safe.
+
+Look up the page the source PTE maps, test that page's exclusive flag and
+derive the folio from it.  The folio locking, reference counting and split
+handling below are unchanged, and a PTE that maps no normal page still gets
+-EBUSY as before.  A memcomp rollback leaves a large folio partially mapped,
+which makes the false -EBUSY easier to hit with the series applied.
+
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -1350,6 +1350,7 @@
+ 		 */
+ 		if (!src_folio) {
+ 			struct folio *folio;
++			struct page *page;
+ 			bool locked;
+ 
+ 			/*
+@@ -1363,8 +1364,19 @@
+ 				goto out;
+ 			}
+ 
+-			folio = vm_normal_folio(src_vma, src_addr, orig_src_pte);
+-			if (!folio || !PageAnonExclusive(&folio->page)) {
++			/*
++			 * Check the page being moved, not the first page of its
++			 * folio.  Reclaim unshares a large folio page by page into
++			 * swap entries, so after it gave up partway - or while it
++			 * still holds the folio - the first page can have lost its
++			 * exclusive flag while the page this PTE maps has not.
++			 * While reclaim still holds the folio, the trylock below
++			 * sends a large one back with -EAGAIN; once the folio is
++			 * split both are the same.
++			 */
++			page = vm_normal_page(src_vma, src_addr, orig_src_pte);
++			folio = page ? page_folio(page) : NULL;
++			if (!folio || !PageAnonExclusive(page)) {
+ 				spin_unlock(src_ptl);
+ 				ret = -EBUSY;
+ 				goto out;

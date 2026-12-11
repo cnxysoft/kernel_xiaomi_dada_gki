@@ -1,0 +1,51 @@
+Retry the in-memory store when shmem's swap fallback itself fails.
+
+shmem_writepage() tries memcomp first for a single-page uptodate folio and
+then falls back to the ordinary swap path.  Two points of that fallback could
+not reach memcomp again: when folio_alloc_swap() cannot hand out a swap entry
+(the swap device is full, or the kernel was booted without swap at all), and
+when add_to_swap_cache() fails after that entry was allocated.  Both paths
+only redirty the folio, so on a memcomp-only setup - memcomp is exactly the
+configuration that does not need swap - every shmem page under reclaim is
+redirtied instead of being compressed.  The same fallback also left
+`memcomp_attempted' as a set-but-never-read variable.
+
+Retry try_memcomp from both sites, guarded by that same flag so that a second
+failure cannot bounce between the two paths, and count the attempt as an
+initial compression.  A folio that the store rejects still reaches redirty
+exactly as before.
+
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1598,8 +1598,16 @@
+ 	}
+ 
+ 	swap = folio_alloc_swap(folio);
+-	if (!swap.val)
++	if (!swap.val) {
++#ifdef CONFIG_MEMCOMP
++		if (!memcomp_attempted && memcomp_available() &&
++		    !folio_test_large(folio)) {
++			memcomp_count_initial_compress();
++			goto try_memcomp;
++		}
++#endif
+ 		goto redirty;
++	}
+ 
+ 	/*
+ 	 * Add inode to shmem_unuse()'s list of swapped-out inodes,
+@@ -1629,6 +1637,13 @@
+ 
+ 	mutex_unlock(&shmem_swaplist_mutex);
+ 	put_swap_folio(folio, swap);
++#ifdef CONFIG_MEMCOMP
++	if (!memcomp_attempted && memcomp_available() &&
++	    !folio_test_large(folio)) {
++		memcomp_count_initial_compress();
++		goto try_memcomp;
++	}
++#endif
+ redirty:
+ 	folio_mark_dirty(folio);
+ 	if (wbc->for_reclaim)

@@ -1,0 +1,67 @@
+Precheck a fresh reservation before taking it on the reclaim path.
+
+memcomp_reclaim_ctx_precheck() exists to reject a folio before the expensive
+part of the store: it answers whether a foreground compression context can
+be had right now, and only for the direct-reclaim source.  The reclaim hook
+never called it.  It reserved the folio, unmapped it, and only then asked for
+the context, rolling the reservation back when none was available.  The
+rollback is correct, but it wastes a slot flip and, when the compression
+context is contended, unmaps a folio that could have gone straight to the
+swap path.
+
+Wrap the precheck in the upstream helper pair.  A folio that is already
+memcomp-reserved, or not eligible at all, is not a fresh reservation and
+keeps the previous answer; a fresh eligible folio is checked before
+memcomp_reserve().  Select the reclaim source above the reserve so that the
+precheck and the context lookup share it.  A folio that fails the precheck
+simply falls through to the swap path, exactly like an incompressible one.
+
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -190,6 +190,23 @@
+ };
+ 
+ #ifdef CONFIG_MEMCOMP
++
++static bool memcomp_fresh_reservation(struct folio *folio)
++{
++	return memcomp_reserve_eligible(folio) &&
++	       !folio_memcomp_reserved(folio);
++}
++
++static bool
++memcomp_precheck_fresh_ctx(struct folio *folio, unsigned int nr_pages,
++			   enum memcomp_reclaim_source source)
++{
++	if (!memcomp_fresh_reservation(folio))
++		return true;
++
++	return memcomp_reclaim_ctx_precheck(nr_pages, source);
++}
++
+ static void memcomp_count_unmap_fail(unsigned int nr_pages)
+ {
+ 	memcomp_count_anon_fail(MEMCOMP_ANON_UNMAP_FAIL, nr_pages);
+@@ -2237,16 +2254,18 @@
+ 			if (!folio_test_swapcache(folio) && memcomp_available() &&
+ 			    (sc->gfp_mask & __GFP_IO) &&
+ 			    memcomp_reserve_eligible(folio)) {
++				memcomp_source = current_is_kswapd() ?
++					MEMCOMP_RECLAIM_KSWAPD :
++					MEMCOMP_RECLAIM_DIRECT;
+ 				if (memcomp_folio_incompressible(folio))
+ 					memcomp_count_anon_fail(
+ 						MEMCOMP_ANON_INCOMPRESSIBLE_SKIP,
+ 						nr_pages);
+-				else if (memcomp_reserve(folio)) {
++				else if (memcomp_precheck_fresh_ctx(folio, nr_pages,
++					 memcomp_source) &&
++					 memcomp_reserve(folio)) {
+ 					memcomp_reserved = true;
+ 					memcomp_defer_room(&mc_deferred, nr_pages);
+-					memcomp_source = current_is_kswapd() ?
+-						MEMCOMP_RECLAIM_KSWAPD :
+-						MEMCOMP_RECLAIM_DIRECT;
+ 					memcomp_ctx = memcomp_reclaim_ctx_get(nr_pages,
+ 										memcomp_source);
+ 					if (!memcomp_ctx) {
