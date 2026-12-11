@@ -18,7 +18,7 @@
 | 能不能直接替代现在的 zram+lz4kd？ | **短期不能**。zram 有 writeback 这条"压缩页写回闪存"的退路，memcomp 没有：内存极端紧张时它只能 OOM。这是架构差异，不是调参能补的 **【源码已核实 + 推断】** |
 
 **【2026-12-10 更新】** 上面「没有真实回写」这条已经不成立：`feat/memcomp-wb` 分支
-把上游 0007 的回写按 6.6 形态移植完成（补丁 0008），并在 QEMU 里拿到端到端证据
+把上游 0007 的回写按 6.6 形态移植完成（补丁 0018），并在 QEMU 里拿到端到端证据
 （4096 页 ↔ 264 个 swap 页写入 brd、读回 0 字节损坏，见 §13.4）。但**自动触发**
 （内存压力驱动）仍未移植，且没有真机数据，所以"短期不能替代 zram"的结论不变。
 
@@ -96,7 +96,7 @@ memcomp 的思路和 zram 不同，值得评估的地方在于：
 | zsmalloc 直接写入（跨页对象免 map） | ✅ | ✅（r95 `zs_obj_write()`） | ❌ 仍用 `zs_map_object()` |
 | swapoff 安全路径 | ✅（`swapoff.h`/`swapoff_walk.h`） | ✅ | ❌ 无 `swapoff.h` |
 | workingset 老化 | ✅（`workingset_load/store.h`） | ✅ | ❌ |
-| 真实回写 | ✅（`writeback*.h`） | ✅ | **✅ 冷页回写/读回/swapoff（本分支 0008，S1；无自动压力触发）**，见 §13 |
+| 真实回写 | ✅（`writeback*.h`） | ✅ | **✅ 冷页回写/读回/swapoff（本分支 0018，S1；无自动压力触发）**，见 §13 |
 | zsmalloc 碎片整理/回收 | ✅（`defrag.h`/`drain.h`） | ✅ | ❌ |
 | KUnit / selftests | ✅ 完整 | ✅（44 pass / 2 skip） | 只有 `mm/memcomp/tests/{format,zero}_test.c` |
 
@@ -105,7 +105,7 @@ workingset_load/workingset_store/writeback/writeback_batch`），`mm/memcomp.c` 
 `memcomp_writeback_zs_reclaimed`、`memcomp_writeback_lock` 仍是未使用的残留符号。
 
 **【2026-12-10 更新】**：本分支 `feat/memcomp-wb` 已把 `writeback.h`、`writeback_batch.h`、
-`drain.h`、`swapoff.h`、`swapoff_walk.h` 五个头文件按 6.6 形态移植进来（补丁 0008），
+`drain.h`、`swapoff.h`、`swapoff_walk.h` 五个头文件按 6.6 形态移植进来（补丁 0018），
 overlay 的头文件数变成 32，`MC16_SWAPPED` 状态第一次有真正的生产者与消费者。
 仍未移植的是 `defrag.h`、`workingset_*.h` 以及 6.12 的 feedback/gate/budget 控制器
 与 kswapd 侧高压判定（详见 §13.5）。
@@ -480,7 +480,7 @@ CI 上要做的改动（约 0.5 人日）：`.github/workflows/Build_Kernel.yml`
 直写（R6）；③ `workingset_*.h` 老化（R3）；④ defrag/drain（R4）；
 ⑤ swapoff 安全路径（R2）；⑥ 真实 writeback（R1，最贵，且需要"往哪写"的产品决策）。
 
-**【2026-12-10 更新】** ⑥ 已完成 S1：上游 0007 的回写按 6.6 形态移植（补丁 0008，
+**【2026-12-10 更新】** ⑥ 已完成 S1：上游 0007 的回写按 6.6 形态移植（补丁 0018，
 `memcomp.wb_type=` 定向到独立 swap 设备），QEMU 端到端通过（§13）；⑤ 的 swapoff
 路径也随之接线（`try_to_unuse()` → `memcomp_swapoff()`），但仍缺 QEMU 用例与真机验证。
 ⑥ 剩下的部分（feedback/gate/budget 控制器、drain worker、defrag、vmscan 高压判定）
@@ -1169,24 +1169,24 @@ QEMU 能跑到 userspace，`zram0` 由内核自己创建，不再依赖 `system_
 
 | 文件 | 补丁 | 内容 |
 | --- | --- | --- |
-| `mm/memcomp.c` | 0007 +118/−11、0008 +514/−24 | 观测计数器、`memcomp.wb_type=` 参数、slot 池与定向分配 glue、`memcomp_slot_dup/count/keep_cached`、`drop_swapcache_folio`、`swap_folio_alloc`、`read_swapped_page`、swapoff ops、显式触发 `memcomp_writeback_force()`、sysfs 扩展 |
-| `mm/memcomp/writeback.h` | 0008 新增 132 行 | claim / revert / settle / finish 状态机 |
-| `mm/memcomp/writeback_batch.h` | 0008 新增 392 行 | 成员打包、批量 `__swap_writepage()`、flush、resolve、错误回滚 |
-| `mm/memcomp/drain.h` | 0008 新增 83 行 | `mc16_writeback_drain_queue()`（显式触发复用） |
-| `mm/memcomp/swapoff.h` | 0008 新增 186 行 | SWAPPED 条目读回 → 重压缩 → 提交回 STORED/SAMEFILL |
-| `mm/memcomp/swapoff_walk.h` | 0008 新增 122 行 | token 空间遍历（`mc16_scan_next()`） |
-| `mm/memcomp/load.h` | 0007 +2、0008 +28 | 缺页读回的 `MC16_SWAPPED` 分支 |
-| `mm/memcomp/storage.h` | 0007 +27 | cluster epoch（`reserved[8]` → `jiffies`），供载荷年龄分桶 |
-| `mm/memcomp/access.h` | 0007 +3 | 载荷永久离开池时记年龄直方图 |
-| `mm/swapfile.c` | 0008 +56 | `get_swap_page_type()`（按 type 定向取槽）+ `try_to_unuse()` 里的 `memcomp_swapoff()` |
-| `include/linux/swap.h` | 0008 +8 | `get_swap_page_type()` 声明 + `!CONFIG_SWAP` stub |
-| `include/linux/memcomp.h` | 0008 +8 | `memcomp_swapoff()` 声明 + stub |
+| `mm/memcomp.c` | 0017 +118/−11、0018 +514/−24 | 观测计数器、`memcomp.wb_type=` 参数、slot 池与定向分配 glue、`memcomp_slot_dup/count/keep_cached`、`drop_swapcache_folio`、`swap_folio_alloc`、`read_swapped_page`、swapoff ops、显式触发 `memcomp_writeback_force()`、sysfs 扩展 |
+| `mm/memcomp/writeback.h` | 0018 新增 132 行 | claim / revert / settle / finish 状态机 |
+| `mm/memcomp/writeback_batch.h` | 0018 新增 392 行 | 成员打包、批量 `__swap_writepage()`、flush、resolve、错误回滚 |
+| `mm/memcomp/drain.h` | 0018 新增 83 行 | `mc16_writeback_drain_queue()`（显式触发复用） |
+| `mm/memcomp/swapoff.h` | 0018 新增 186 行 | SWAPPED 条目读回 → 重压缩 → 提交回 STORED/SAMEFILL |
+| `mm/memcomp/swapoff_walk.h` | 0018 新增 122 行 | token 空间遍历（`mc16_scan_next()`） |
+| `mm/memcomp/load.h` | 0017 +2、0018 +28 | 缺页读回的 `MC16_SWAPPED` 分支 |
+| `mm/memcomp/storage.h` | 0017 +27 | cluster epoch（`reserved[8]` → `jiffies`），供载荷年龄分桶 |
+| `mm/memcomp/access.h` | 0017 +3 | 载荷永久离开池时记年龄直方图 |
+| `mm/swapfile.c` | 0018 +56 | `get_swap_page_type()`（按 type 定向取槽）+ `try_to_unuse()` 里的 `memcomp_swapoff()` |
+| `include/linux/swap.h` | 0018 +8 | `get_swap_page_type()` 声明 + `!CONFIG_SWAP` stub |
+| `include/linux/memcomp.h` | 0018 +8 | `memcomp_swapoff()` 声明 + stub |
 | `scripts/70_qemu_boot.sh` | 本次改 | `QEMU_WRITEBACK` 写回测试（brd + swapon + MADV_PAGEOUT + 显式触发 + 逐页校验 + vmstat 证据）|
 | `.github/workflows/Build_Kernel.yml` | 本次改 | 输入 `use_qemu_writeback`（默认 false）与 `QEMU_WRITEBACK/QEMU_WB_MIB/QEMU_WB_MB` |
 
 两个补丁都是 6.6 厂商树基线（`patches/memcomp/0001..0006` 应用之后）的纯 unified diff，
 `35_apply_memcomp.sh` 按序号自动收集，**改成了逐补丁 check+apply**（系列是累积的，
-0002..0008 都改 0001 才创建的文件，先整体 `--check` 必然失败）。
+0002..0018 都改 0001 才创建的文件，先整体 `--check` 必然失败）。
 
 ### 13.3 关键语义
 

@@ -77,7 +77,7 @@ A11 hmm 路径），
 | `fix/memcomp-incompressible-off-main` @ `c77239a` | 已合 main |
 | `feat/memcomp-race-qemu` @ `8b4f0ef` | peer 的 QEMU scudo_race/compaction 验证臂（`coexist_compact` 等），实验分支 |
 | `feat/memcomp-zram` @ `9265dcd` | memcomp+zram 共存基线，已合 main |
-| `feat/memcomp-wb` | 上游 v1-0007 回写路线；S0/S1/S2 QEMU 取证完成，真机未验 |
+| `feat/memcomp-wb` | 上游 v1-0007 回写路线；S0/S1/S2 QEMU 取证完成，真机未验。2026-12-11 已 rebase 到 main，回写补丁重编号 `0017`/`0018` |
 | `feat/memcomp-wb-bespoke` @ `7673fbe` | 自研块设备回写原型，**已归档**（`docs/archive/memcomp-wb-bespoke/`） |
 | `feat/kpm-lkm` @ `5c55c1d` | 自研 KP LKM 线冻结（stage=7 干净返回、=8 硬挂；管理器宿主模块路线已可用） |
 | `feat/kpm-sample` @ `8dc1179` | `.kpm` 样本与社区样本 |
@@ -122,10 +122,11 @@ A11 hmm 路径），
    对 memcomp entry 走 fault 而非迁移）已合 main（`ee9bc61`）；`scripts/35_apply_memcomp.sh`
    的判别性检查会在下一次 memcomp 构建时证明补丁真的在树里，但**还没有 QEMU 臂和真机数据**。
 3. **memcomp 回写**：`feat/memcomp-wb` 按上游 v1-0007 packed swap 路线；S0/S1/S2 QEMU 取证完成，
-   真机未验（需专用 `/data` swapfile + Enforcing 权限核实）。
+   真机未验（需专用 `/data` swapfile + Enforcing 权限核实）。回写补丁 2026-12-11 随
+   rebase 到 main 重编号为 `0017`/`0018`（main 占用 `0007`–`0016`）。
 4. **KPM M4**：自研 LKM shim 在调用 KPM init 前冻住；管理器宿主模块路线已可用，自研线冻结。
 5. **memcomp 回写真机灰度**：用户已批准用 `fastboot boot`（不写 flash）跑 2 小时；
-   runbook 见 `feat/memcomp-wb` 的 `docs/MEMCOMP-WRITEBACK-DEVICE.md`，需先把 main 合进该分支。
+   runbook 见 `feat/memcomp-wb` 的 `docs/MEMCOMP-WRITEBACK-DEVICE.md`；main 已合入（2026-12-11）。
 6. Mem Control 算法 chip 排布是已知 TODO（`docs/mem-control-module.md §9`）。
 7. Mem Control v2.1.7 面板未装机（等唤醒源排查结束后再排）。
 

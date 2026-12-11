@@ -1,8 +1,10 @@
 # MEMCOMP 真实回写（writeback）路线与里程碑
 
 状态：**S0、S1、S2 已实现并验证**（本分支 `feat/memcomp-wb`，补丁
-`patches/memcomp/0007-memcomp-writeback-observability.patch` 与
-`patches/memcomp/0008-memcomp-writeback-swap-entries.patch`）。S1 的端到端证据见
+`patches/memcomp/0017-memcomp-writeback-observability.patch` 与
+`patches/memcomp/0018-memcomp-writeback-swap-entries.patch`）。
+编号说明：2026-12-11 合入 main 时这两个补丁从 `0007`/`0008` 重编号为
+`0017`/`0018`（main 已占用 `0007`–`0016`），下文历史记录的编号已同步。S1 的端到端证据见
 §3.4 的 CI run 48386102744；四个性质各有带失败判据的 QEMU 用例，五个场景
 （basic / control / fail / swapoff / swapfile）在 run 48402854001 / 48402871430 /
 48407786314 / 48402906071 / 48407812481 全部 `pass`。S2 的五个场景
@@ -104,7 +106,7 @@ QEMU 测试必须用一个确定性的显式触发（见 §2 S1 第 6 条、§3.
    STORED 槽回写」（N=0 只报告不触发），同步在写入线程里跑一批；这是全部 QEMU
    测试的驱动源（压力驱动不可用，见 §1.2）。
 
-以上 1～6 已全部落地（补丁 0008，`mm/memcomp.c` +514/−24、`mm/memcomp/load.h` +28、
+以上 1～6 已全部落地（补丁 0018，`mm/memcomp.c` +514/−24、`mm/memcomp/load.h` +28、
 `mm/swapfile.c` +56、`include/linux/swap.h` +8、`include/linux/memcomp.h` +8，新增
 `mm/memcomp/{writeback.h,writeback_batch.h,drain.h,swapoff.h,swapoff_walk.h}` 共 915 行）。
 `drain.h` 的 `mc16_writeback_drain_queue()` 被显式触发复用（同样走
@@ -258,8 +260,8 @@ gh workflow run Build_Kernel.yml --ref feat/memcomp-wb \
 | 里程碑 | CI run | 关键日志行 | 结论 |
 | --- | --- | --- | --- |
 | S0 | 48373123655 | 未进入构建（`MEMCOMP_WITH_ZRAM=true` 需 `USE_LZ4KD=true`，参数用错） | 失败（参数） |
-| S0 | 48373676718 | `0007 ... does not apply`（`35_apply_memcomp.sh` 先整体 `--check`，而 0007 改的是 0001 才创建的文件） | 失败（脚本） |
-| S0 | 48374721327 | `mm/memcomp.c:834: error: use of undeclared identifier 'MEMCOMP_AGE_UNIT_MS'`（0007 漏了宏定义） | 失败（补丁） |
+| S0 | 48373676718 | `0017 ... does not apply`（`35_apply_memcomp.sh` 先整体 `--check`，而 0017 改的是 0001 才创建的文件） | 失败（脚本） |
+| S0 | 48374721327 | `mm/memcomp.c:834: error: use of undeclared identifier 'MEMCOMP_AGE_UNIT_MS'`（0017 漏了宏定义） | 失败（补丁） |
 | S0 | 48379177977 | `include/linux/swap.h:665: error: static declaration of 'get_swap_page_type' follows non-static declaration`（stub 落在 `#ifdef CONFIG_SWAP` 之外） | 失败（补丁） |
 | S0 | 48379997042 | `mm/memcomp/writeback_batch.h:243: error: call to undeclared function 'memcomp_decompress_payload'`（缺前向声明） | 失败（补丁） |
 | S0 + S1 写 | 48381604971 | `settled 4096`、`migrated 102304`、`written 1081344`、`verified pages 4096 mismatches 0`；但 `writeback test: corrupted` | 数据路径通过，harness 判据 bug（串口 CRLF 被吞进字段） |
@@ -430,7 +432,7 @@ S1 落地后仍然没有的部分（与 S0 时相比，`writeback.h`/`writeback_
 
 ## 9. 操作手册
 
-- 补丁：`patches/memcomp/0007-memcomp-writeback-observability.patch`，由
+- 补丁：`patches/memcomp/0017-memcomp-writeback-observability.patch`，由
   `scripts/35_apply_memcomp.sh` 按文件名顺序自动收集，无需改脚本。
 - CI：`gh workflow run Build_Kernel.yml --ref <branch> -f use_memcomp=true
   -f use_lz4kd=true -f kernel_name=Mi15-Dada-Memcomp`。**`use_lz4kd` 必须是
