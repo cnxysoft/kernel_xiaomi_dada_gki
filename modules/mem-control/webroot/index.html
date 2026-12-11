@@ -1087,15 +1087,27 @@
     }
     const daemonSub = $("daemonSubText");
     if (daemonSub) {
+      const dn = st.daemon || {};
       const secName = zr.secondary_active || "";
-      const hbAge = Number(zr.daemon_heartbeat_age_s);
-      const degraded = Number(zr.daemon_degraded) === 1;
+      const hbAge = Number(dn.heartbeat_age_s != null ? dn.heartbeat_age_s : zr.daemon_heartbeat_age_s);
+      const degraded = Number(dn.degraded != null ? dn.degraded : zr.daemon_degraded) === 1;
+      const lastAgo = Number(dn.last_pass_ago_s) || 0;
+      const asleep = Number(dn.asleep_s) || 0;
+      const cg = String(dn.cgroup || "");
+      const frozen = Number(dn.frozen) === 1;
       let sub = secName
         ? `二级 ${secName} · 每 ${Number(cfgAll.recomp_interval) || 1800}s 一轮`
         : "未配置二级压缩器，daemon 不常驻";
-      if (daemonOn && hbAge >= 0) sub += ` · 心跳 ${hbAge}s 前`;
+      if (daemonOn) {
+        // 冻结时心跳不再更新，所以「上次压缩」比心跳更能说明它是否还在干活。
+        if (lastAgo > 0) sub += ` · 上次压缩 ${Math.round(lastAgo / 60)} 分钟前`;
+        else if (hbAge >= 0) sub += ` · 心跳 ${hbAge}s 前`;
+        if (asleep > 0) sub += ` · 睡眠 ${Math.round(asleep / 60)} 分钟`;
+        if (cg) sub += cg === "/" ? " · cgroup 根组" : ` · ⚠️ cgroup ${cg}`;
+        if (frozen) sub += ` · 🧊 被冻结在 ${dn.frozen_at || "?"}（watchdog 5 分钟内迁回）`;
+      }
       if (degraded) {
-        sub += ` · ⚠️ 系统在冻结后台进程（最近失联 ${Number(zr.daemon_last_gap_s) || 0}s），建议改用一次性触发`;
+        sub += ` · ⚠️ 系统在冻结后台进程（最近失联 ${Number(dn.last_gap_s != null ? dn.last_gap_s : zr.daemon_last_gap_s) || 0}s），建议改用一次性触发`;
       }
       daemonSub.textContent = sub;
     }

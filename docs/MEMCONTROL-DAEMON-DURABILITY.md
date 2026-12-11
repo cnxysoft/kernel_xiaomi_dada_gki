@@ -1,260 +1,267 @@
-# Mem Control daemon 失活与冻结：机理、取证与分层修复
+# Mem Control daemon 失活与冻结：机理、取证与分层修复（v2.1.6）
 
-本文记录 `mem-control` 冷页重压缩 daemon（`bin/memctl.sh daemon`）在真机上"进程还在、
-却按 `RECOMP_INTERVAL` 不干活"这一问题的调查结论与 v2.1.6 的修复设计。结论先行：
+> 设备：小米 15（dada）/ HyperOS / Android 16 / 内核 6.6.144 GKI + KernelSU + SuSFS
+> 模块：`modules/mem-control`，daemon = `bin/memctl.sh daemon`，`$STATE_DIR=/data/adb/mem_control`
+> 本文的结论以 2026-12-11 的现场逐字取证为准（见 §1），早期「只有 suspend、不是 cgroup freezer」的判断已被推翻，不再沿用。
 
-**它不是被 cgroup 冻住的，而是设备在 system suspend（s2idle）里睡着了，而旧实现用
-`sleep RECOMP_INTERVAL`（CLOCK_MONOTONIC）计时，挂起时间不计入，于是"每 900 秒"实际是
-"每 900 秒醒着的时间"，一晚上只跑一轮很正常。** 次要发现：重压缩 pass 本身是一段不可冻结
-的忙等（同步 sysfs 写），pass 撞上 suspend 会让 PM 核的 freeze 超时、挂起失败——方向与
-"daemon 被冻"正好相反。v2.1.6 因此把调度改成 boottime 截止时间 + 60 秒分片 + 亮屏闸门，
-并补上心跳、外部 kick、失活/降级记账。
+## 0. 结论摘要（TL;DR）
 
----
+1. **主因：MIUI 的 cgroup v2 freezer 冻结了 daemon。** daemon 被冻结前在
+   `0::/apps/uid_10136/pid_29517`，祖先层 `apps/uid_10136/cgroup.freeze=1`，
+   `wchan=do_freezer_trap`。从 WebUI/Manager 触发 apply 时 KernelSU 以 manager
+   进程上下文 spawn 子进程，daemon 继承了 manager 的 `/apps/uid_<uid>` cgroup；
+   manager 被 MIUI 冻结后 daemon 一起冻。
+2. **次因：suspend + `sleep` 的时钟语义。** `sleep` 用 `CLOCK_MONOTONIC`，不跨睡眠，
+   `sleep 900` 实际是「900 秒清醒时间」，会把 900 s 间隔拉长到 ~912 s 甚至更久；
+   另外 pass 与 suspend 对撞会让本次 suspend 失败约 1 秒（`failed_freeze`）。
+3. **修复：外部恢复路径 + 自迁 cgroup。** daemon 启动即迁入 cgroup v2 root（root
+   不可冻结），每轮 pass 前复核；`service.sh` 用 busybox crond 每 5 分钟跑
+   `memctl.sh watchdog` 做「祖先链冻结检测 → 迁移回 root → 心跳检查 → kick」；
+   调度改为 boottime 截止时间 + 60 秒分片，到期即跑（不看亮灭屏）。
+4. **可观测性：** `status` JSON 与 WebUI 暴露 `daemon.cgroup` / `daemon.frozen` /
+   `daemon.frozen_at` / `daemon.last_pass_ago_s` / `daemon.asleep_s` 等字段，
+   日志固定 `daemon: cgroup before=… after=… (moved|no change|failed)`、
+   `daemon: watchdog cgroup=… frozen=… layer=… heartbeat_ago=…`、
+   `daemon: recompression pass done (idle … thresh …, asleep …, compr …, mem_used …, failed_freeze +…)`。
+5. **调度模型暂不改：** 先落地「常驻 daemon + crond 看门狗」；纯 crond 定时方案
+   等 v2.1.6 稳定两周后再评估（取舍见 §5）。
 
-## 1. 现场数据（小米 15 / dada / HyperOS / 6.6.144 GKI + KSU）
+## 1. 现场证据（逐字取证）
 
-| 观测 | 值 | 含义 |
+> 来源：设备侧 `android_shell`（uid 0）只读采集，2026-12-11 11:38 CST，由手机侧
+> agent「鲸宝」执行，lead 复核设备节点。以下均为原始读数，未经改写。
+
+**冻结前的 daemon（pid 4658）**
+
+```
+/proc/4658/cgroup
+  0::/apps/uid_10136/pid_29517
+  4:memory:/mimd/uid_10136
+  3:cpuset:/top-app
+  2:cpu:/background
+  1:blkio:/background
+
+ps -o PID,PPID,USER,STAT,WCHAN -p 4658
+  4658  1  root  S  do_freezer_trap        # S 而不是 T
+栈：do_freezer_trap ← get_signal ← do_notify_resume
+
+/sys/fs/cgroup/apps/uid_10136/cgroup.freeze          = 1   ← 祖先层被冻
+/sys/fs/cgroup/apps/uid_10136/pid_29517/cgroup.freeze = 0   ← 叶子自己是 0
+```
+
+**同一时刻被冻结的 app 组（MIUI 常态）**
+
+```
+uid_10133 / uid_10136 / uid_10547 / uid_99000 / uid_99005
+uid_10136 = com.sukisu.nova（KernelSU manager）
+同组进程：15204 sleep 900 · 29517 com.sukisu.nova · 29564 sh · 29608 sh
+          32332 webview:sandboxed_process0… · 4658 sh memctl.sh daemon
+```
+
+**解冻实验（因果证据）**
+
+```
+# 手工把 daemon 迁到 root 组
+echo 4658 > /sys/fs/cgroup/cgroup.procs
+# 2 秒内出现 pass 子进程，随后日志出现：
+child: printf type=idle threshold=%s\n 2048
+[31367s] daemon: recompression pass done
+```
+
+daemon 的 monotonic deadline 早就过了，挡住它的就是 freezer；迁移出冻组后立即执行。
+
+**对照组：service.d 拉起的 crond 从未中招**
+
+```
+pid 3423  crond
+/proc/3423/cgroup: 0::/ 4:memory:/apps
+wchan: __arm64_sys_nanosleep
+```
+
+**为什么 WebUI apply 会落进 apps 组**
+
+- KernelSU 的 WebUI/Manager 触发命令时，以 manager 进程上下文 fork 子进程
+  （`su -c`/命令执行都发生在 manager 的进程树里），子进程继承 manager 的
+  `apps/uid_<manager>` cgroup；
+- `service.d` 的脚本由 init 拉起，天生在 root cgroup（`0::/`），所以 boot/kick
+  链路从未中招——这解释了「手动跑就好、开机自启有时候也活着」的差异。
+
+**补充说明**
+
+- v2 迁到 `/` 后，**v1 memory 仍是 `4:memory:/mimd/uid_10136`**；freeze 只在 v2，
+  功能无影响。若要彻底脱离 manager 的 v1 组，需要另写 v1 的 `cgroup.procs`，当前不做。
+- 旧结论「11:08–11:38 手机醒着但没跑 pass，纯 suspend 解释不了」依然成立，但它证明的是
+  「有东西挡住了 pass」，不是「suspend 是唯一原因」——真正的挡路者是 freezer。
+
+## 2. 机理
+
+### 2.1 cgroup v2 freezer 语义（内核 6.6 代码证据）
+
+来源：`artifacts/recon/vendor-src/kernel`（小米 6.6 源码快照，main checkout）。
+
+- `cgroup/freezer.c:156-177` `cgroup_freeze_task()`：置/清 `task->jobctl` 的
+  `JOBCTL_TRAP_FREEZE`，并 `signal_wake_up()` 让任务进入冻结陷阱。
+- `kernel/signal.c:2588-2626` `do_freezer_trap()`：以
+  `TASK_INTERRUPTIBLE|TASK_FREEZABLE` 睡眠 → `ps` 里 STAT 是 **S**、wchan 是
+  `do_freezer_trap`（SIGSTOP 是 **T** + `do_signal_stop`，可据此区分）。
+- `cgroup/freezer.c:182-225` `cgroup_do_freeze()`：置 `CGRP_FREEZE`，记录
+  `freeze_start_nsec`，遍历任务跳过 `PF_KTHREAD`。
+- `cgroup/freezer.c:233-268` `cgroup_freezer_migrate_task()`：任务被迁入冻结组时
+  立即冻结；**迁出时立即解冻**（这正是 watchdog 迁移能救活 daemon 的原因）。
+- `cgroup/freezer.c:271-336` `cgroup_freeze()`：沿 `e_freeze` 递归向下传播，
+  **冻一个 cgroup 就冻整个子树**；root cgroup 不能写 `cgroup.freeze`。
+- `cgroup/cgroup.c:3692-3699` `cgroup.events`：`populated N` + `frozen N`。
+- `cgroup/cgroup.c:3993-4025` `cgroup.freeze` 只接受 0/1；
+  `:5735-5748` 新建子组继承父的 `e_freeze`；`:6743-6761` fork 进冻组的子进程
+  直接带 `JOBCTL_TRAP_FREEZE`。
+- `cgroup/cgroup.c:3714-3732` `cgroup.stat.local`：`frozen_usec <us>`（累计冻结
+  时间，可用于判断某层是否长期冻过）。
+- `kernel/freezer.c:39-58` `freezing_slow_path()`：`PF_NOFREEZE`、OOM victim 不冻；
+  `kernel/power/process.c:30-90,127-149` 是系统 suspend 的冻结点路径（与 cgroup
+  freezer 是两套机制，但都走同一个 trap）。
+
+**关键推论：判断「是否被冻」必须走完整祖先链。** 现场就是
+`apps/uid_10136/cgroup.freeze=1` 而 `apps/uid_10136/pid_29517/cgroup.freeze=0`，
+只读叶子会误判为「没冻」。
+
+### 2.2 谁会冻结一个 uid 0 的 `sh`：判决表
+
+| 可能 | 判别方法（真机只读） | 现场结论 |
 | --- | --- | --- |
-| daemon 进程 | pid 4658，PPid 1，`State: S` | 活着，可中断睡眠 |
-| wchan | `sigsuspend` | shell 在等它的 `sleep` 子进程，不是在等锁 |
-| cgroup | `4:memory:/mimd/uid_10136`、`3:cpuset:/top-app`、`2:cpu:/background`、`1:blkio:/background`、`0::/` | v1/hybrid 布局；`0::/` 是 root cgroup |
-| `cgroup.freeze` | 路径上没有任何冻结 | 排除 cgroup v2 freezer |
-| dmesg | 30× `PM: suspend entry (s2idle)` | 设备长期挂起 |
-| 日志前后轮 | `23351s → 28238s`（墙钟 4887 s） | 两轮之间绝大部分时间在睡；日志时间戳是 boottime |
-| 手动 pass | `echo 1800 > /sys/block/zram0/idle` + `echo "type=idle threshold=2048" > /sys/block/zram0/recompress` | 真机确实重压缩成功（mm_stat 变化 + dmesg `zram_recompress`），pass 本身没问题 |
-| pass 与挂起对撞 | `Freezing user space processes failed after 1.002 seconds (2 tasks refusing to freeze)`、`OOM killer enabled. Restarting tasks` | 挂起被中止；现场 `task:printf state:R running task pid:4477 ppid:4658`，ppid 就是 daemon |
-| suspend_stats | success 267 / fail 122 / **failed_freeze 55** / failed_prepare 11 / failed_suspend 43 | 冻结失败是除正常挂起外最大的失败来源 |
+| cgroup v2 freezer（MIUI/HyperOS app freezer） | `0::` 路径祖先链任一 `cgroup.freeze=1`；`wchan=do_freezer_trap`；`ps STAT=S`；`cgroup.events` 显示 frozen | **主因（已证）** |
+| 厂商自有 freezer / SIGSTOP | `ps STAT=T`，wchan `do_signal_stop`；无 freeze 标志；`/proc/<pid>/status` SigPnd/SigBlk 可见 SIGSTOP | 未发现 |
+| LMKD / OOM | 进程消失（pid 不存在）或 `oom_score_adj`；dmesg 有 lmkd 记录 | 未发现（daemon 活着） |
+| D 状态：pass 卡在 zram 同步写 | `ps STAT=D`，wchan 在 zram 写路径；`mm_stat` 在变；pass 会自己返回 | 未发现（当时 STAT=S） |
+| 系统 suspend（s2idle） | `wchan=sigsuspend`，PM 日志 `PM: suspend entry (s2idle)`；boottime 与 monotonic 差值大 | **次因（真实存在）** |
+| 纯定时缺陷 | 进程活着、心跳新鲜，但间隔对不上（MONOTONIC 不跨睡眠） | **次因（真实存在）** |
+| 进程已消失 / pid 文件过期 | `kill -0` 失败或 pid 被复用（boot_id 不匹配） | 需要 kick 区分 |
 
-设备配置（`/data/adb/mem_control/config.env`）：`RECOMP_IDLE=1800`、`RECOMP_INTERVAL=900`、
-`ZRAM_ALGO=lz4kd`、`ZRAM_ALGO2=zstd`、`ENABLED=0`。手动重启日志：
-`daemon: started (pid 4658, idle=1800s threshold=2048B interval=900s)`。
+### 2.3 为什么 uid 0 也会被 sort 进 app 冰箱
 
-## 2. 假设清单与判别方法
-
-每条假设都给出"真机上怎么一眼区分"，`artifacts/recon/daemon-freeze-probe.sh` 把这些检查
-打包成一次只读运行。
-
-### H1 cgroup v2 freezer（app freezer / 厂商 freezer）— 已排除
-
-- 机理：Android 11+ 的 `CachedAppOptimizer` 把**缓存应用进程**用 `Process.setProcessFrozen()`
-  冻结，落到 `/sys/fs/cgroup/{apps|system}/uid_<uid>/pid_<pid>/cgroup.freeze` 写 1；
-  cgroup v2 的冻结是整棵子树继承的，任务被迁移进已冻结的 cgroup 也会立刻被冻
-  （`kernel/cgroup/freezer.c:233-268`）。被冻任务状态是 `TASK_INTERRUPTIBLE|TASK_FREEZABLE`，
-  ps 里显示 `S`、wchan `do_freezer_trap`（`kernel/signal.c:2588-2626`），不是 `T`。
-- 判别：读 `/proc/<pid>/cgroup` 的祖先，逐个看 `cgroup.freeze` 是否 1、`cgroup.events` 的
-  `frozen` 是否 1、`cgroup.stat.local` 的 `frozen_usec` 是否在涨；wchan 是否为
-  `do_freezer_trap`。
-- 现场：cgroup 是 v1/hybrid 布局（`4:memory:`、`3:cpuset:`…），unified 路径只有 `0::/`；
-  daemon 在 root cgroup 里，而 freeze 只写 per-app 子树。uid 0 的 root 进程不在 AMS 的
-  `ProcessRecord`/`UidRecord` 账本里，AOSP 路径根本不会把它当目标。
-- 结论：H1 不成立；「把 daemon 移出 uid cgroup」对防冻结没有收益（见 §5 的真实收益）。
-
-### H2 厂商 freezer / SIGSTOP — 已排除
-
-- HyperOS 的 "Millet"（`GreezeManagerService` in system_server + `com.miui.powerkeeper`）
-  对外暴露 `freezeUids`/`freezePids`/`freezeAction`/`thawUid(s)` 等门控，公开资料里它的
-  目标是应用进程；老 MIUI 时代确有 SIGSTOP 式冻结。任何 `SIGSTOP` 的判别很直接：
-  ps `STAT T`、`/proc/<pid>/status` 的 `SigPnd/ShdPnd`、wchan `do_signal_stop`，
-  且 cgroup freeze 文件全为 0。
-- 现场是 `S` + `sigsuspend`，H2 不成立。
-
-### H3 LMKD / OOM — 已排除
-
-回收/杀死会让进程消失或换 pid，不会留下一个 `S` 状态的旧进程。判别：pid 是否还在、
-dmesg 是否有 `Killed process`、pid 文件 boot_id 是否属于本次启动。
-
-### H4 D 状态：pass 卡在 zram 同步写 — 现场不成立，但真实存在
-
-- zram 的 `recompress` 是**同步** sysfs 写：驱动在写者上下文里遍历所有 slot
-  （`drivers/block/zram/zram_drv.c:1740-1868`，`cond_resched()` 只是让出 CPU，不睡眠），
-  大 pass 会让进程看起来在忙（R），短时也可能落进 D。判别：`STAT D`、wchan 在 zram 路径、
-  `/proc/<pid>/stack`、以及日志里 `pass ran ... dur` 的时长。
-- 现场 daemon `STAT S`+`sigsuspend`（sleep 子进程在睡），H4 不是本次原因；但 v2.1.6 仍把
-  pass 时长写进日志，用来区分"在干活"与"被冻/睡着"。
-
-### H5 系统 suspend（s2idle）— 真正原因
-
-- 判别：`/sys/power/suspend_stats/success` 在涨、dmesg 有 `PM: suspend entry/exit (s2idle)`、
-  `sleep` 期间 boottime 涨而 monotonic 不涨。`/proc/uptime` 是 CLOCK_BOOTTIME（含挂起），
-  `sleep`/`timeout` 用 CLOCK_MONOTONIC（不含挂起）。
-- 结果：旧循环 `sleep 900` = 900 秒**醒着**的时间。设备夜间挂起，一轮就跨掉几个小时；
-  日志时间戳（boottime）之间的差看起来像"很久没动"，其实是睡得久。
-
-### H6 定时语义缺陷（本次真正的 bug）
-
-即使没有挂起，`sleep` 循环的相位漂移、pass 自身耗时、配置重读都在把"每 900 s"拖成
-"每 900 s + pass 时长"，而且**错过的时间点不会补跑**（睡醒后不会因为 deadline 已过大半天
-就补一次）。修复见 L1。
-
-### H7 pass 挡住 suspend（衍生问题，方向相反）
-
-- 不是 daemon 被冻，而是 daemon 的写 sysfs 子进程（现场 `task:printf ... ppid:4658`）
-  在重压缩时**不可冻结**，PM 核 freeze 等 1 s 超时 → `Freezing user space processes failed`
-  → `OOM killer enabled. Restarting tasks`，挂起中止。`suspend_stats.failed_freeze=55` 与
-  `failed_suspend=43` 就是它的痕迹。
-- 缓解：**亮屏闸门**（suspend 只在息屏时发起，pass 只在亮屏跑，就不正面撞上）。这是主要
-  缓解手段，比任何 cgroup 操作都重要。
+uid 0 不在 AMS 的 `ProcessRecord`/`UidRecord` 里，AOSP `CachedAppOptimizer` 只按 app
+进程处理，理论上永远不管 uid 0 的 `sh`。但 **cgroup 继承与 uid 无关**：KernelSU 在
+manager 进程上下文 fork 子进程，子进程落在 `apps/uid_<manager>`；MIUI 的
+Greeze/Millet（`freezeUids`/`freezePids`，以及 `/apps/uid_*` 子树的整体冻结）按 uid/
+cgroup 集合下发，不会二次校验「这个进程是不是 app」。因此「daemon 是 uid 0」并不能
+保护它——**保护它的是 cgroup 位置**。
 
 ## 3. 为什么不能只靠守护进程自愈
 
-被冻（H1/H2）或被挂起（H5）时，daemon 自己**没有机会运行**：它不能在冻结中给自己发信号、
-不能在 suspend 中定时；而"自愈"的前提是"能跑"。所以必须有三件外部的东西：
+被 cgroup freezer 冻住的任务停在 `do_freezer_trap`（`TASK_INTERRUPTIBLE|TASK_FREEZABLE`），
+不执行任何用户态代码：它无法写心跳、无法检查自己的 cgroup、无法重新调度 pass，也无法
+自己 `echo $$ > cgroup.procs`。所以恢复必须来自**冻组之外**的进程：
 
-1. 一个**在其他上下文里仍会运行**的探针（post-fs-data、service、WebUI status 拉取），
-   读心跳并决定是否重启 daemon —— 即 `kick`；
-2. 一份**跨进程可读的进度记账**（心跳 + 日志），让外部知道"它最后动过是什么时候"；
-3. **正确的计时基准**（boottime）与**补跑语义**（pending），让"醒来后"能立刻补上欠的 pass。
+- 迁移：把 daemon 的 pid 写入 root 组的 `cgroup.procs`（内核在迁移路径里清
+  `JOBCTL_TRAP_FREEZE`，任务立即恢复运行）——`watchdog` 做的就是这个；
+- 或者杀掉重启（`SIGKILL` 对冻结任务有效），由 root 组的新进程重新拉起。
 
-## 4. v2.1.6 的分层修复
+`kick` 和 `watchdog` 本身必须**不在** `apps/uid_*` 里：所以 `service.sh` 注册的 crond
+从 root 组每 5 分钟执行一次。daemon 自己的「冻结感知」（比较本轮 boottime 与上轮）
+只能在解冻后记录「was frozen for Xs」，属于事后取证，不是自愈。
 
-### L0 亮屏闸门（主要缓解，`screen_on` + `daemon_pass` 决策）
+## 4. 分层修复（v2.1.6）
 
-- 原理：pass 只在 `/sys/class/backlight/*/brightness`、`actual_brightness` 可读且 >0 时运行；
-  suspend 只在息屏时发起，于是 pass 不再撞 freeze。没有可读 backlight 节点的设备上
-  "视为亮屏"，不阻塞（失败打开）。
-- 代价：息屏期间 pass 不跑，重压缩被推迟到下次亮屏；符合"用户能感知的时候才值得花 CPU"。
-- 失败模式：某些机型 brightness 不归零（如 AOD）→ 闸门失效，退回 H7 的日志告警；节点
-  不可读 → 不阻塞，靠 failed_freeze 增量发现对撞。
+| 层 | 实现 | 原理 | 代价 | 失败模式 |
+| --- | --- | --- | --- | --- |
+| L1 cgroup 自迁 | `daemon_isolate()` + `cmd_daemon` 开头 + `daemon_pass` 开头：`echo $$ > /sys/fs/cgroup/cgroup.procs`，日志 `cgroup before/after (moved|no change|failed)` | root 组不可冻结；子进程继承 root | 一次 sysfs 写；SELinux 需允许 `u:r:ksu:s0` 写 cgroup.procs | 不可写时只能 WARN，靠 watchdog 兜底 |
+| L2 外部看门狗 | `memctl.sh watchdog`（祖先链检测 → 迁回 root → 心跳超 `INTERVAL+900` → kick）；`service.sh` 用 busybox crond 每 5 min 注册；无 busybox 退回 300 s 后台循环 | 恢复路径在冻组之外，周期远小于一次冻死 | 每 5 分钟一次只读检查；crond 常驻内存 ~100 KB | busybox/crond 不可用 → fallback 循环；crond 被 SELinux 拒绝 → 日志留痕 |
+| L3 boottime 调度 | `cmd_daemon` 60 s 分片，`now_s` 用 `/proc/uptime`；`next_deadline += RECOMP_INTERVAL`；「到期即跑」不看亮灭屏；`asleep_s`/`awake_s` 记账 | sleep 用 MONOTONIC 不跨睡眠，`sleep 900` 变成「900 s 清醒」；boottime 才等于墙钟 | 息屏也会跑 pass，与 suspend 对撞概率增加（每次对撞 suspend 失败 ~1 s） | 对撞只能记录 `failed_freeze +N`，不能避免 |
+| L4 pass 证据 | pass 日志带 `idle/thresh/compr/mem_used/orig/failed_freeze`；mm_stat 只用第 1/2/3 列增量 | zram 没有二压计数器；第 7 列 `pages_compacted` 是 compaction（实测无 pass 40 分钟从 1,082,003 涨到 1,413,852） | 无 | 设备没有 `mm_stat` 时显示 unknown |
+| L5 status/WebUI | JSON `daemon.{cgroup,frozen,frozen_at,in_root_cgroup,last_pass_at,last_pass_ago_s,asleep_s,degraded,last_gap_s}`；面板「上次压缩 N 分钟前 · 睡眠 M 分钟 · cgroup 根组/被移出」 | 冻结/失联不用再手翻 `/proc` | 每次 status 多读几次 /proc 与 cgroup | 无 pid 时字段为空/0 |
+| L6 降级 | 3 次 kick 重启都在 10 分钟内再失联 → `daemon.degraded`，status `degraded:1` | 把「系统在冻后台进程」显式化 | 无 | 误报（例如设备连续重启） |
 
-### L1 boottime 截止时间 + 60 秒分片（`cmd_daemon` 循环）
+### L1 细节：自迁与子进程
 
-- 原理：以 `/proc/uptime`（CLOCK_BOOTTIME）为准维护 `next_deadline`；每 60 秒醒一次，
-  deadline 到了且亮屏 → 跑一次 pass，`next_deadline += RECOMP_INTERVAL`；若已经落后多个
-  周期（开机、长时间息屏），只补跑**一次**并重同步，不做"雪崩式追帧"。
-- 代价：pass 最多晚 60 秒（分片粒度），对冷页重压缩完全够用。
-- 失败模式：boottime 在极老内核上不可用（本机 6.6 可用）；时钟回退（重启后 uptime 归零，
-  由进程重启兜底）。
+- 启动时：`daemon_isolate` 先 setsid（脱离 spawn 者的进程组）→ `oom_score_adj=-1000`
+  → `nice -n -5` → 迁 root cgroup；`cmd_daemon` 在进主循环前再复核一次；
+- 每次 pass：`daemon_pass` 开头复核一次（pass 用 shell 子进程写 sysfs，子进程继承
+  daemon 的 cgroup），不在 root 就再迁并记日志；
+- `v1 memory` 不迁移：freeze 只在 v2。
 
-### L1b 欠账补跑（pending）
+### L2 细节：watchdog 与 kick
 
-- 原理：deadline 到点但息屏 → 置 `pending=1`，**不推进 deadline**；下一个"亮屏且 pending"
-  的分片立刻补跑并推进 deadline。日志/心跳记录 `pass deferred (reason=… screen=off …)` 与
-  `pending_for=…`。
-- 代价：息屏期间完全不耗 CPU（这正是目的）。
-- 失败模式：长时间息屏后 resume 的第一次补跑可能与刚亮屏的用户操作抢 CPU；已有
-  `nice -n -5` 与分片，影响可控。
+`watchdog`（每 5 分钟，root 组）：
 
-### L1c 每轮记账（asleep/awake 拆分、pass 证据）
+1. 配置没有二级压缩器 / 用户显式 `stop` → 直接退出；
+2. 有 pid：读 `0::` 路径 → 祖先链检测（与 status 同一个函数
+   `daemon_cgroup_frozen`）→ 不在 root 就 `daemon_cgroup_move_root`（迁出即解冻）；
+3. 心跳（boottime）超过 `RECOMP_INTERVAL+KICK_GRACE`（默认 900+900）→ `cmd_kick`；
+4. 没有 pid → `cmd_kick`（按配置重启）；
+5. 固定一行日志：`daemon: watchdog cgroup=… frozen=<0|1> layer=<路径|-> heartbeat_ago=…`。
 
-- 原理：每个分片对比 boottime 与 monotonic 的差，拆出 `asleep_s`/`awake_s`；只有
-  "无挂起计数却多花了时间"才算冻结（`was frozen for Xs`，写 `daemon.lastgap`）。pass 前后
-  读 `/sys/block/zram0/mm_stat` 的 `compr_data_size`/`mem_used_total` 做差值（驱动没有
-  recompression 计数器，`debug_stat` 是 `writestall miss_free`，不是 pass 计数），并读
-  `/sys/power/suspend_stats/failed_freeze` 的增量，>0 时额外告警。
-- 代价：每轮几次小文件读，忽略不计。
-- 失败模式：`mono_s` 依赖 `/proc/timer_list`（内核 CONFIG_TIMER_LIST + 可读性），拿不到时
-  退化为"用 suspend 计数差值推断"，再不行就把超时当冻结（会误报，但只写日志）。
+`kick`（boot / service / WebUI status 节流触发）在原有判据（无 pid / boot_id 不匹配 /
+心跳超时）之外，增加「cgroup 不在 root 组」：先尝试迁移回 root，迁移成功且心跳新鲜算
+healthy；迁不出去或心跳已过期则重启 daemon（新 daemon 启动时自迁）。
 
-### L2 心跳 + 外部 kick
+### L3 细节：为什么改成「到期即跑」
 
-- 原理：每个分片先写 `$STATE_DIR/daemon.heartbeat`（line1 seq、line2 boottime、line3
-  boot_id，随后是 `screen=`/`pending=`/`next_bt=`/`last_pass_bt=`/`asleep_s=`/`awake_s=`；
-  pass 之后升级为 `pass=ran`/`compr_delta=`/`mem_delta=`/`failed_freeze_delta=`）。
-  `memctl.sh kick` 的判据：`ZRAM_ALGO2` 为空 → off；`daemon.stopped` 存在 → stopped；
-  锁被占 → busy；否则 pid 不存在 / boot_id 不符 / 心跳年龄 > `RECOMP_INTERVAL + 900`
-  （KICK_GRACE）→ 重启 daemon，否则输出 `{"ok":true,"kick":"healthy","pid":N,"age_s":M}`。
-- 触发点：`post-fs-data.sh`（早期一次）、`service.sh`（boot 之后一次）、WebUI `status`
-  拉取末尾异步触发（节流 ≥300 s，`MEMCTL_KICK_DISABLE=1` 可关）。
-- 代价：每次 kick 一次进程启动；节流 + 只在配置了二级压缩算法时才动作。
-- 失败模式：重启风暴由 L4 的降级记录兜底；kick 启动失败会打印 `restart-failed` 并记入
-  `daemon.kicklog`。
+早期设计是「只在亮屏跑 pass」，理由是 pass 会让 PM 冻结超时、abort 一次 suspend。
+但现场证明：**闸门本身会造成新的假死**——息屏 30 分钟就没有 pass，用户看到的就是
+「daemon 又不干活了」。v2.1.6 的取舍：
 
-### L3 冻结/挂起感知日志（`daemon_log`）
+- 到期就跑，不看亮灭屏；亮屏只是「下一片就立刻跑」的优先信号；
+- 欠账「补跑」不滚雪球：一次只跑一个 pass，然后 `next_deadline` 从当前时间重排，
+  日志里记 `deferred=<超时秒数>`；
+- 与 suspend 的对撞保持可观测：pass 前后读 `/sys/power/suspend_stats/failed_freeze`，
+  增量写进日志，不因此阻止 pass。
 
-- 原理：事件同时写 `$STATE_DIR/daemon.log`（环形 200 行）与主日志 `mem_control.log`
-  （`durability:` 前缀），主日志的 `[<uptime>s]` 时间戳可换算回墙钟；`was frozen` 只在
-  "多花的时间没有对应 suspend 计数"时写，避免把正常睡眠误报成冻结。
-- 代价：日志量很小（分片级每秒最多一行？不，仅事件行）。
-- 失败模式：`/proc/uptime` 与日志时间戳都基于本次启动，跨重启比较需用 boot_id。
+## 5. 调度模型取舍：为什么先「常驻 daemon + crond 看门狗」
 
-### L4 降级模式
+- **常驻 daemon**：900 s 精确定时、pass 状态（`next_deadline`/`asleep` 累计）跨轮保留、
+  开销最低；缺点是「进程被冻就没戏」——所以需要下面的外部路径。
+- **crond 看门狗**：每 5 分钟从 root 组跑一次 `watchdog`，是唯一能在 daemon 被冻时
+  救活它的路径；缺点是 crond 本身的可用性依赖 busybox（已做三级探测 + 后台循环兜底）。
+- **纯 crond 定时 pass（不常驻）**：会丢掉跨轮状态（每次新进程要重建 mm_stat 基线、
+  无 asleep 记账），且每次 fork 成本更高；等 v2.1.6 稳定运行两周后再评估，不在这版
+  同时改调度模型（手机侧复测也需要稳定基线）。
 
-- 原理：`daemon.kicklog` 记录最近 10 次重启的 uptime；600 秒内 ≥3 次 → 写
-  `$STATE_DIR/daemon.degraded`；`status` JSON 增加 `daemon_degraded` 与
-  `daemon_last_gap_s`，WebUI 显示"系统在冻结后台进程（最近失联 Ns），建议改用一次性触发"。
-- 代价：只是一条状态标记，不改变行为。
-- 失败模式：正常重启（用户手动）也可能计入；阈值 3/10 分钟足够区分。
+## 6. 真机验证步骤与判据（复测口径）
 
-### 隔离（setsid / oom_score_adj / nice）的真实收益
+> 全部使用 **boottime**（`/proc/uptime`）做时间判据，**不要用墙钟 `date` 差值**：
+> suspend 会拉长/缩短墙钟与 boottime 的对应关系，用 `date` 会把正常的跨睡眠间隔
+> 算成「延迟」。
 
-daemon 启动时 `setsid` 新会话、`oom_score_adj=-1000`、`renice -n -5`，并尽力把 cgroup
-换到 `cgroup.freeze=0` 的父级 / 自建 `/sys/fs/cgroup/memctl`。按 §2-H1 的结论，**这些不是
-防冻结手段**：daemon 本来就在 `0::/` root cgroup，`cgroup.freeze` 只写 per-app 子树。
-真实收益是：脱离启动它的进程组（KernelSU service shell 退出、WebUI 命令结束时的信号不会
-误伤）、对 LMKD/OOM 不可回收、CPU 竞争时略占优。文档与日志按此表述，不写成"防冻结"。
+1. **apply 自迁（1 秒判据）**：WebUI apply 后 1 秒内连续读 5 次
+   `grep '^0::' /proc/<daemon_pid>/cgroup`；1 秒内变成 `/` 算生效；5 次都还是
+   `apps/uid_*` 算失败。
+2. **息屏 30 分钟追平**：按 boottime 差 ≥ `RECOMP_INTERVAL+60` 应至少有一次 pass；
+   `status` 的 `last_pass_ago_s` 不超过 `RECOMP_INTERVAL+900`。
+3. **before/after 两行**：
+   `grep 'cgroup before' /data/adb/mem_control/mem_control.log | tail -5` 能看到
+   `before=… after=/ (moved)`；`grep 'daemon: watchdog' ... | tail -5` 能看到每
+   5 分钟一行。
+4. **人为冻结对照**：对 daemon 所在的 app 组执行
+   `echo 1 > /sys/fs/cgroup/apps/uid_<uid>/cgroup.freeze`（或用 probe 脚本定位到的
+   祖先层）→ `status` 应出现 `frozen:1`、`frozen_at=<层>`；≤5 分钟内 watchdog 日志
+   出现迁移记录、daemon 心跳恢复、pass 补跑；再 `echo 0 > …` 解冻确认恢复。
+5. **pass 行**：`grep 'recompression pass done' mem_control.log | tail -5`，检查
+   `idle … thresh …`、`asleep`、`compr`、`mem_used`、`failed_freeze`、`deferred=`。
 
-## 5. 为什么不做内核侧定时器（评审结论）
-
-- `delayed_work` 走 jiffies，suspend 期间不走，语义与现在的用户态循环一样；工作线程还会在
-  suspend 中段被 `freeze_workqueues` 冻住。
-- `call_usermodehelper` 更糟：`freeze_processes()` 期间
-  `__usermodehelper_set_disable_depth(UMH_DISABLED)` 会让 umh 直接失败
-  （vendor `kernel/power/process.c:149` 附近）；且 umh 子进程在 `u:r:kernel:s0`，stock
-  sepolicy `neverallow` 从 `/data` exec，`/data/adb/mem-control/bin/memctl.sh` 只有改过
-  policy 的 root 栈才能跑，等于把模块焊死在特定 root 实现上。
-- 需要"resume 立刻补跑"的原生接口是 `timerfd_create(CLOCK_BOOTTIME)` + `TFD_TIMER_ABSTIME`，
-  但它是 C 接口，shell 里用不了；**本项目采用"60 秒分片 + boottime 轮询"，resume 后最多
-  60 秒内补跑**，在纯 shell 约束下是最优解。
-- 若将来真需要内核侧方案，正确形态是：在已有 mem-control 内核模块里用
-  `delayed_work`，结合 `PM_POST_SUSPEND` notifier 补跑，并直接调 zram recompress；
-  **不要**用 umh。更彻底地避免 pass 与 suspend 对撞，可以让内核模块在 pass 期间持一个
-  wakeup source（shell 侧做不到 `__pm_stay_awake`）——列为后续选项。
-
-## 6. 真机验证步骤与判据
-
-前置：v2.1.6 模块、`ZRAM_ALGO2` 已配置、`ENABLED=1`（或手动 `memctl.sh boot`）。
-
-1. **启动与心跳**：`cat /data/adb/mem_control/daemon.heartbeat`，line2 在涨、line1 递增；
-   `memctl.sh kick` 输出 `healthy`。
-2. **亮屏闸门/补跑**：息屏 10 分钟（或手动灭屏）→ 日志应出现
-   `pass deferred (reason=deadline screen=off …)`，心跳 `pending=1`；亮屏后 60 秒内应出现
-   `pass ran (reason=pending …)`，心跳 `pass=ran` 且 `compr_delta=`/`mem_delta=` 有值。
-3. **suspend 语义**：息屏过夜后亮屏，`/sys/power/suspend_stats/success` 明显增长；日志中
-   `pass ran` 的 `asleep …s awake …s` 应显示大量 asleep；两轮之间的 boottime 差应接近
-   `RECOMP_INTERVAL`（不是 4887 s 这种）。
-4. **人为 SIGSTOP 对照**：`kill -STOP <daemon pid>` 后，`kick` 的心跳年龄在
-   `RECOMP_INTERVAL+900` 后超限 → 应重启 daemon（`SIGTERM` 对 stopped 进程无效，
-   `stop_daemon` 5 秒后发 `SIGKILL`，能确实清掉）。验证完 `kill -CONT` 不需要（已被杀）。
-   判据：`kick` 返回 `restarted` 且新 pid 的心跳恢复递增；这是"外部 kick 能救活被冻进程"
-   的直接证据。
-5. **pass 对撞**：`grep 'collided with a suspend' mem_control.log`；正常情况下亮屏闸门
-   生效后该行不应再增长；`/sys/power/suspend_stats/failed_freeze` 在 pass 前后不应有
-   正增量。
-6. **降级**：连续 3 次 `kick` 重启（可人为 kill -9 三次）→ `daemon.degraded` 出现、
-   `status | grep daemon_degraded` 为 1、WebUI 出现提示。
-7. **取证脚本**：`sh artifacts/recon/daemon-freeze-probe.sh > /dev/sdcard/probe.txt`（root），
-   把输出贴回；脚本只读，按 §7 的判定表读。
+一键取证脚本：`artifacts/recon/daemon-freeze-probe.sh`（root 只读，输出可直接贴回）。
 
 ## 7. 10 分钟定位流程（拿到鲸宝数据后）
 
-1. `grep 'daemon:' /data/adb/mem_control/mem_control.log | tail -n 40`：最近一次
-   `started`/`pass ran`/`pass deferred`/`was frozen`/`collided`。**时间戳是 boottime**，
-   用 `cat /proc/uptime` 换算成"多久以前"。
-2. `cat daemon.heartbeat`：`age = now_uptime - line2`。age > `RECOMP_INTERVAL+900`
-   → 真失联（走 4）；age 正常且 `pending=1` → 只是息屏，正常。
-3. `dmesg | grep -E 'PM: suspend|Freezing user space' | tail`；`cat /sys/power/suspend_stats/*`。
-   suspend entry 密集 → 设备长期睡，检查亮屏后是否补跑（step 1 的 `reason=pending`）。
-4. 失联时看进程状态（probe 的 SUBJECT PID 段）：
-   - `STAT T` + wchan `do_signal_stop` → SIGSTOP 类（H2），查谁发的（无内核审计则只能看
-     厂商日志/复现）；
-   - `STAT D` + zram wchan 或日志 `dur` 很长 → pass 在跑（H4），不是冻结；
-   - 任一祖先 `cgroup.freeze=1` / wchan `do_freezer_trap` → cgroup 冻结（H1），记录路径；
-   - 进程不存在、pid 文件 boot_id 不符 → 被杀/没启动（H3），查 dmesg `Killed process`、
-     logcat AMS kill 行。
-5. 有 `was frozen for Xs` 且无 suspend 计数 → 冻结/长时间无调度；结合 4 的状态行定性。
-6. `failed_freeze` 增量 >0 且日志有 pass `dur` 长 → pass 与 suspend 对撞（H7），确认
-   `screen_on` 是否失效（brightness 节点是否存在、是否为 0）。
-7. 结论只允许落在四类：睡（正常/需补跑）、冻（cgroup/SIGSTOP）、忙（pass）、没了（OOM/
-   未启动）。每类对应上面一条日志证据，其他数据都是佐证。
+1. `ps -A -o PID,PPID,USER,STAT,WCHAN,NAME | grep -E 'memctl|zram|crond'`：STAT=S +
+   wchan `do_freezer_trap` → 冻结；STAT=T → SIGSTOP；STAT=D → 卡 zram 写。
+2. `grep '^0::' /proc/<pid>/cgroup`，再沿路径逐层读 `cgroup.freeze` 与
+   `cgroup.events`：**祖先层=1 即冻结**，记下层级（叶子可能是 0）。
+3. 读 `$STATE_DIR/daemon.heartbeat`（boottime、seq）与 `daemon.lastpass`，算
+   `heartbeat_ago` 与 `last_pass_ago`；对照 `status` JSON。
+4. `grep -E 'cgroup before|daemon: watchdog|recompression pass done' mem_control.log`
+   看最近 10 条：before/after 是否 moved、watchdog 是否每 5 分钟在跑、pass 间隔。
+5. `dmesg | grep -iE 'suspend|freez'` 与 `/sys/power/suspend_stats`：区分 suspend 次因。
+6. `cat /sys/block/zram0/mm_stat` 前后差值（第 1/2/3 列），确认真跑了 pass；
+   `debug_stat` 的 `writestall/miss_free` 不是 pass 计数。
 
 ## 8. 尚未验证 / 需要真机的点
 
-- `screen_on` 在 dada 上的取值（brightness 归零时机、AOD 场景）；代码在节点不可读时选择
-  "视为亮屏"，需真机确认不会因此撞 suspend。
-- `mono_s` 在目标内核上 `/proc/timer_list` 是否可读（不可读时走 suspend 计数推断路径）。
-- pending 补跑与用户刚亮屏操作的 CPU 竞争体感。
-- kick 由 WebUI status 触发的节流在真实 WebUI 轮询频率下的行为。
-- 人为 SIGSTOP 对照与 `stop_daemon` 的 SIGKILL 升级在 KSU `u:r:ksu:s0` 下的实际行为
-  （SIGKILL 应可杀 stopped 进程，待真机确认）。
-- 内核侧 wakeup source 方案（后续选项，未实现）。
+- 真机上 `echo $$ > /sys/fs/cgroup/cgroup.procs` 在 `u:r:ksu:s0` 下是否被 SELinux
+  允许（不允许时只能 WARN，靠 watchdog 迁移，仍受同一限制——需要在真机确认
+  watchdog 有写权限；必要时给模块 sepolicy 或改用 `cgroup.subtree_control` 路径）。
+- boot 早期（`post-fs-data.sh`）cgroup v2 是否已挂载、`cgroup.procs` 是否可写。
+- busybox crond 在 `service.sh` 上下文能否启动、`crond -b -c <dir>` 的 crontab
+  文件名（本实现用 `root`）是否被该 busybox 版本识别。
+- 息屏 30 分钟追平的实际 pass 数；pass 与 suspend 对撞的频率（`failed_freeze` 增量）。
+- 人为冻结后 watchdog 的实际恢复时延（理论 ≤5 分钟）。
+- WebView 上 status 新字段的显示（老 WebView 的 `??` 兼容已规避）。
+- 迁移后 v1 memory 组残留是否影响 MIUI 的其他判定（预期无影响，需观察）。

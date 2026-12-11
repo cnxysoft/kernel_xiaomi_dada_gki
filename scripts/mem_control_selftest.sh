@@ -274,11 +274,105 @@ assert age >= 0 and age <= 60, age
 		bad "status did not compute the heartbeat age: $OUT"
 fi
 
-echo "== daemon loop: screen gate, pending catch-up, pass evidence =="
-# A fake zram node (plain files) plus a fake panel let the real loop run in the
-# sandbox: the first slice is forced to pass with the screen off, which has to
-# turn into pending=1 and a "pass deferred" line, and switching the panel on
-# has to run the owed pass within one slice.
+echo "== daemon cgroup: ancestor freeze detection and root migration =="
+# Field case (2026-12-11): cgroup.freeze is 0 on the leaf apps/uid_10136/pid_29517
+# while the ancestor apps/uid_10136 is 1, so a leaf-only test calls a frozen
+# daemon healthy.  The fake tree also lets the migration path run: writing the
+# pid into the root cgroup.procs is what unfreezes the task on the device.
+CG="$TMP/cg"
+mkdir -p "$CG/tree/apps/uid_10136/pid_29517"
+echo 0 >"$CG/tree/apps/uid_10136/pid_29517/cgroup.freeze"
+echo 1 >"$CG/tree/apps/uid_10136/cgroup.freeze"
+: >"$CG/tree/cgroup.procs"
+printf '0::/apps/uid_10136/pid_29517\n' >"$CG/pid.cgroup"
+CSTATE="$CG/state"
+mkdir -p "$CSTATE"
+cat >"$CSTATE/config.env" <<'EOC'
+ENABLED='0'
+ZRAM_ALGO='lz4kd'
+ZRAM_ALGO2='zstd'
+ZRAM_ALGO2_PRIO='1'
+RECOMP_INTERVAL='60'
+EOC
+
+# run_cg <args...>: memctl against the fake cgroup tree and a fake pid.  The
+# sandbox has no /proc/<pid>/cgroup for a process the runner does not own, so
+# MEMCTL_CGROUP_FILE stands in for that read.
+run_cg() {
+	OUT=$(MEMCTL_STATE_DIR="$CSTATE" MEMCTL_TEST_PID=424242 MEMCTL_KICK_DISABLE=1 \
+		MEMCTL_CGROUP_FILE="$CG/pid.cgroup" MEMCTL_CGROUP_ROOT="$CG/tree" \
+		sh "$CTL" "$@" 2>"$TMP/stderr")
+	RC=$?
+}
+run_cg status
+if [ -n "$PY" ]; then
+	printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)["daemon"]
+assert d["frozen"] == 1, d
+assert d["frozen_at"] == "apps/uid_10136", d
+assert d["cgroup"] == "/apps/uid_10136/pid_29517", d
+assert d["in_root_cgroup"] == 0, d
+' >/dev/null 2>&1 && ok "status reports the frozen ancestor layer, not the leaf" ||
+		bad "status did not report the frozen ancestor: $OUT"
+else
+	case "$OUT" in
+	*'"frozen": 1'*'"frozen_at": "apps/uid_10136"'*) ok "status reports the frozen ancestor layer" ;;
+	*) bad "status did not report the frozen ancestor: $OUT" ;;
+	esac
+fi
+
+# The watchdog walks the same chain, moves the pid into the root group (that
+# write is the unfreeze) and must say so in the fixed one-line format the
+# device-side retest greps.
+printf '%s\n%s\n%s\n' 9 1 "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)" >"$CSTATE/daemon.heartbeat"
+run_cg watchdog
+if grep -q 'daemon: watchdog cgroup=/ frozen=1 layer=apps/uid_10136 heartbeat_ago=' "$CSTATE/mem_control.log" 2>/dev/null; then
+	ok "the watchdog logs the frozen ancestor layer in the fixed format"
+else
+	bad "the watchdog line is missing or malformed: $(cat "$CSTATE/mem_control.log" 2>/dev/null)"
+fi
+if [ "$(cat "$CG/tree/cgroup.procs" 2>/dev/null)" = "424242" ]; then
+	ok "the watchdog writes the daemon pid into the root cgroup.procs"
+else
+	bad "the watchdog did not move the pid: $(cat "$CG/tree/cgroup.procs" 2>/dev/null)"
+fi
+
+# An unwritable root group must not crash anything: the move reports failure and
+# the daemon keeps its place for the next watchdog run.
+CG2="$TMP/cg2"
+mkdir -p "$CG2/tree/apps/uid_10136" "$CG2/state"
+echo 1 >"$CG2/tree/apps/uid_10136/cgroup.freeze"
+printf '0::/apps/uid_10136\n' >"$CG2/pid.cgroup"
+cp "$CSTATE/config.env" "$CG2/state/config.env"
+OUT=$(MEMCTL_STATE_DIR="$CG2/state" MEMCTL_TEST_PID=424243 MEMCTL_KICK_DISABLE=1 \
+	MEMCTL_CGROUP_FILE="$CG2/pid.cgroup" MEMCTL_CGROUP_ROOT="$CG2/tree" \
+	sh "$CTL" watchdog 2>"$TMP/stderr")
+RC=$?
+if [ "$RC" = "0" ] && json_valid "$OUT"; then
+	ok "the watchdog survives a root cgroup it cannot write"
+else
+	bad "the watchdog failed on an unwritable root cgroup (rc=$RC, out=$OUT)"
+fi
+if grep -q 'cannot move daemon pid 424243 out of /apps/uid_10136' "$CG2/state/mem_control.log" 2>/dev/null; then
+	ok "the unwritable move is reported as a warning"
+else
+	bad "the unwritable move was not reported: $(cat "$CG2/state/mem_control.log" 2>/dev/null)"
+fi
+
+# A daemon already in the root group needs no move.
+printf '0::/\n' >"$CG/pid.cgroup"
+run_cg status
+case "$OUT" in
+*'"in_root_cgroup": 1'*) ok "a root-cgroup daemon is reported as such" ;;
+*) bad "status did not report the root cgroup: $OUT" ;;
+esac
+
+echo "== daemon loop: due pass, last-pass bookkeeping, pass evidence =="
+# The pass runs as soon as the deadline is due, whatever the screen state: the
+# daemon is killed by MIUI's freezer and by suspend, not by the panel, and a
+# deferred pass is what the field report missed.  A fake zram node and a fake
+# panel make the real loop runnable offline.
 LOOP="$TMP/loop"
 LSTATE="$LOOP/state"
 LZRAM="$LOOP/zram0"
@@ -311,37 +405,48 @@ wait_grep() {
 	return 1
 }
 
-if wait_grep "$LSTATE/mem_control.log" 'pass deferred' 40; then
-	ok "the loop defers a pass while the screen is off"
+if wait_grep "$LSTATE/mem_control.log" 'recompression pass done (idle 1800s thresh 2048B,' 60; then
+	ok "the loop runs the pass as soon as it is due, even with the screen off"
 else
-	bad "the loop did not defer the pass (log: $(cat "$LSTATE/mem_control.log" 2>/dev/null))"
+	bad "the pass did not run (log: $(cat "$LSTATE/mem_control.log" 2>/dev/null))"
 fi
-if wait_grep "$LSTATE/daemon.heartbeat" 'pending=1' 40; then
-	ok "the deferred pass is remembered in the heartbeat"
-else
-	bad "the heartbeat does not report pending=1: $(cat "$LSTATE/daemon.heartbeat" 2>/dev/null)"
-fi
-
-echo 1 >"$LOOP/screen"
-if wait_grep "$LSTATE/mem_control.log" 'pass ran' 40; then
-	ok "the owed pass runs once the screen comes back on"
-else
-	bad "the catch-up pass did not run (log: $(cat "$LSTATE/mem_control.log" 2>/dev/null))"
-fi
-case "$(cat "$LSTATE/mem_control.log" 2>/dev/null)" in
-*'reason=pending'*) ok "the catch-up pass is attributed to pending" ;;
-*) bad "the catch-up pass is not attributed to pending" ;;
-esac
 if grep -q '^pass=ran' "$LSTATE/daemon.heartbeat" 2>/dev/null &&
 	grep -q '^compr_delta=' "$LSTATE/daemon.heartbeat" 2>/dev/null; then
 	ok "the heartbeat carries the pass evidence (mm_stat deltas)"
 else
 	bad "the heartbeat is missing the pass evidence: $(cat "$LSTATE/daemon.heartbeat" 2>/dev/null)"
 fi
+case "$(cat "$LSTATE/mem_control.log" 2>/dev/null)" in
+*'reason='*) ok "the pass line names the trigger (reason=...)" ;;
+*) bad "the pass line does not name the trigger" ;;
+esac
+if [ -s "$LSTATE/daemon.lastpass" ]; then
+	ok "the last pass time is recorded for the panel"
+else
+	bad "daemon.lastpass was not written"
+fi
 if [ -s "$LSTATE/daemon.pid" ]; then
 	ok "the running daemon wrote its pid file"
 else
 	bad "the daemon did not write a pid file"
+fi
+
+# The panel reads last_pass_ago_s from status; it has to be a small number right
+# after a pass, otherwise the field report repeats ("no idea when it last ran").
+OUT=$(MEMCTL_STATE_DIR="$LSTATE" MEMCTL_ZRAM_DEV="$LZRAM" MEMCTL_KICK_DISABLE=1 sh "$CTL" status 2>/dev/null)
+if [ -n "$PY" ]; then
+	printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)["daemon"]
+assert d["last_pass_ago_s"] >= 0 and d["last_pass_ago_s"] <= 180, d
+assert isinstance(d["asleep_s"], int), d
+' >/dev/null 2>&1 && ok "status exposes last_pass_ago_s after a pass" ||
+		bad "status is missing a sane last_pass_ago_s: $OUT"
+else
+	case "$OUT" in
+	*'"last_pass_ago_s"'*) ok "status exposes last_pass_ago_s" ;;
+	*) bad "status is missing last_pass_ago_s: $OUT" ;;
+	esac
 fi
 
 _LPID=$(head -n 1 "$LSTATE/daemon.pid" 2>/dev/null)
@@ -351,8 +456,14 @@ while [ -f "$LSTATE/daemon.pid" ] && [ "$_i" -lt 10 ]; do
 	sleep 1
 	_i=$((_i + 1))
 done
-[ -f "$LSTATE/daemon.pid" ] && bad "the daemon left its pid file behind" ||
+if [ -f "$LSTATE/daemon.pid" ]; then
+	bad "the daemon left its pid file behind"
+	_LP2=$(head -n 1 "$LSTATE/daemon.pid" 2>/dev/null)
+	[ -n "$_LP2" ] && kill -9 "$_LP2" 2>/dev/null
+	rm -f "$LSTATE/daemon.pid"
+else
 	ok "the daemon removes its own pid file when it stops"
+fi
 kill "$_LOOP_SHELL" 2>/dev/null
 wait "$_LOOP_SHELL" 2>/dev/null
 

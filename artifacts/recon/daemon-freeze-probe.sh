@@ -2,22 +2,37 @@
 # daemon-freeze-probe.sh — READ-ONLY forensics for a mem-control daemon that
 # does not run when it should.
 #
-# What was actually observed on the device (Xiaomi 15, HyperOS, 6.6.144):
-# the daemon is alive and sleeping (ps STAT S, wchan sigsuspend: the shell is
-# waiting for its "sleep" child), there is no cgroup.freeze anywhere on its
-# path, and the device spends most of the time suspended (dmesg shows repeated
-# "PM: suspend entry (s2idle)").  sleep() is driven by CLOCK_MONOTONIC, which
-# does not count suspended time, so the old loop's "sleep RECOMP_INTERVAL"
-# meant RECOMP_INTERVAL seconds of *awake* time and could skip a whole night of
-# wall time.  The recompression pass itself is a long busy sysfs write and is
-# not freezable, so a pass that runs while the PM core is freezing user space
-# makes the suspend fail ("Freezing user space processes failed").
+# What was actually observed on the device (Xiaomi 15, HyperOS, 6.6.144,
+# 2026-12-11 11:38 CST, read-only from an android_shell root shell): the root
+# cause is MIUI's cgroup v2 freezer, not the AOSP app freezer and not suspend.
+# A daemon started from the WebUI (KSU manager context) inherits the manager's
+# cgroup 0::/apps/uid_10136/pid_29517, and MIUI freezes the whole
+# apps/uid_10136 subtree while the screen is off:
+#   /proc/4658/cgroup       0::/apps/uid_10136/pid_29517
+#   4:memory:/mimd/uid_10136   (v1 memory, not used for freeze)
+#   /sys/fs/cgroup/apps/uid_10136/cgroup.freeze              = 1  (ancestor!)
+#   /sys/fs/cgroup/apps/uid_10136/pid_29517/cgroup.freeze    = 0  (leaf)
+#   wchan = do_freezer_trap (do_freezer_trap <- get_signal <- do_notify_resume)
+# Writing the pid into /sys/fs/cgroup/cgroup.procs unfroze it and the pass ran
+# within two seconds.  A crond started from service.d lives in 0::/ and was
+# never frozen (control).  Because the freeze is hierarchical, a leaf-only
+# check (cgroup.freeze == 0) wrongly calls a frozen daemon healthy: always walk
+# the ancestor chain.
 #
-# The four possible reasons a daemon "does nothing" are therefore:
-#   (a) system suspend / s2idle  -> normal, but the schedule must use
-#                                   CLOCK_BOOTTIME; a resume must catch up.
-#   (b) cgroup v2 freezer        -> cgroup.freeze 1 on the task's cgroup or an
-#                                   ancestor; ps STAT S, wchan do_freezer_trap.
+# Secondary, real but smaller effect: sleep() is CLOCK_MONOTONIC and does not
+# count suspended time, so the old "sleep RECOMP_INTERVAL" skipped suspended
+# time (912 s observed for a 900 s sleep), and a long synchronous recompress
+# write (not freezable) makes the PM core abort a suspend with "Freezing user
+# space processes failed".
+#
+# The possible reasons a daemon "does nothing" are therefore:
+#   (a) cgroup v2 freezer        -> cgroup.freeze 1 on an *ancestor* of the
+#                                   task's v2 group; ps STAT S, wchan
+#                                   do_freezer_trap.  PRIMARY on HyperOS when
+#                                   the daemon came from the WebUI.
+#   (b) system suspend / s2idle  -> dmesg "PM: suspend entry (s2idle)", large
+#                                   asleep_s, heartbeat age explained by the
+#                                   boottime/monotonic split.
 #   (c) vendor SIGSTOP           -> ps STAT T, wchan do_signal_stop, no freeze
 #                                   file set.
 #   (d) long pass / D state      -> ps STAT D in the zram write path, or a
@@ -140,7 +155,7 @@ else
 	done
 fi
 
-sec "CGROUP FREEZE EVIDENCE (secondary hypothesis)"
+sec "CGROUP FREEZE EVIDENCE (primary hypothesis: walk every ancestor)"
 if [ -n "$PID" ] && [ -d "/proc/$PID" ]; then
 	CG=$(sed -n 's/^0:://p' "/proc/$PID/cgroup" 2>/dev/null | head -n 1)
 	case "$CG" in /*) ;; *) CG="" ;; esac
@@ -155,9 +170,21 @@ if [ -n "$PID" ] && [ -d "/proc/$PID" ]; then
 			DIR=$(dirname "$DIR")
 		done
 	else
-		echo "no cgroup v2 path (v1/hybrid layout, e.g. 4:memory:/mimd/uid_x): the"
-		echo "AOSP app freezer writes cgroup.freeze only in the v2 hierarchy, so a"
-		echo "missing v2 path is itself evidence against this hypothesis."
+		echo "no cgroup v2 path (v1/hybrid layout, e.g. 4:memory:/mimd/uid_x): on"
+		echo "this device the v2 line is the one that matters (0::/apps/uid_*/...);"
+		echo "a missing v2 path is evidence against the freezer hypothesis."
+	fi
+	hdr "ancestor layers of the daemon's own v2 group (any freeze=1 freezes it)"
+	if [ -n "$CG" ]; then
+		D="/sys/fs/cgroup"
+		for seg in $(printf '%s\n' "${CG#/}" | tr '/' ' '); do
+			D="$D/$seg"
+			[ -e "$D" ] || continue
+			printf '%-52s freeze=%s frozen_usec=%s tasks=%s\n' "$D" \
+				"$(cat "$D/cgroup.freeze" 2>/dev/null)" \
+				"$(sed -n 's/^frozen_usec //p' "$D/cgroup.stat.local" 2>/dev/null)" \
+				"$(wc -l <"$D/cgroup.procs" 2>/dev/null)"
+		done
 	fi
 fi
 hdr "any frozen cgroup (cgroup.freeze=1)"
@@ -172,6 +199,11 @@ for f in /sys/fs/cgroup/cgroup.freeze \
 done
 
 sec "ZRAM STATE (pass evidence: compare the deltas in the log)"
+echo "mm_stat fields: 1 orig_data_size 2 compr_data_size 3 mem_used_total ..."
+echo "field 7 is pages_compacted (compaction), NOT a recompression pass count."
+echo "A pass is proven by the 'recompression pass done' line plus the deltas of"
+echo "fields 1/2/3; the daemon also records last_pass_at/ago_s in status."
+
 for f in disksize mem_used mem_limit comp_algorithm mm_stat idle recompress stat; do
 	hdr "/sys/block/zram0/$f"
 	cat "/sys/block/zram0/$f" 2>&1 | head -n 3
@@ -191,8 +223,8 @@ if [ -f "$STATE_DIR/daemon.heartbeat" ]; then
 else
 	echo "no heartbeat file -> old version or the daemon never started"
 fi
-hdr "daemon.degraded / daemon.lastgap / daemon.stopped / daemon.kicklog"
-for f in daemon.degraded daemon.lastgap daemon.stopped daemon.kicklog; do
+hdr "daemon.degraded / daemon.lastgap / daemon.stopped / daemon.kicklog / daemon.lastpass"
+for f in daemon.degraded daemon.lastgap daemon.stopped daemon.kicklog daemon.lastpass; do
 	printf '[%s] ' "$f"
 	cat "$STATE_DIR/$f" 2>/dev/null || echo "(missing)"
 done
@@ -206,24 +238,28 @@ tail -n 40 "$STATE_DIR/daemon.log" 2>/dev/null || echo "(missing)"
 
 sec "HOW TO READ THIS"
 cat <<'EOF'
-1. suspend_stats.success grows and dmesg shows "PM: suspend entry (s2idle)",
-   heartbeat age small, pass lines show "asleep <large>s awake <small>s":
-     => (a) system suspend.  Normal for the hardware; the timing semantics of
-        the loop is what matters.  A pass that came due while asleep must be
-        made up after resume (pending flag) and must not run every interval.
-2. cgroup.freeze=1 on the task's cgroup or any ancestor, wchan do_freezer_trap:
-     => (b) cgroup v2 freezer.  Note the cgroup path (uid_*/pid_* = app freezer).
-3. STAT T, wchan do_signal_stop, no freeze file, frozen_usec flat:
+1. cgroup.freeze=1 on an ancestor (apps/uid_<uid>) while the leaf is 0,
+   wchan do_freezer_trap, STAT S:
+     => (a) cgroup v2 freezer (MIUI).  This is the field case.  The daemon was
+        started from the WebUI and inherited the manager's apps group.  Fix:
+        write the pid into /sys/fs/cgroup/cgroup.procs (v2.1.6 does this at
+        start and the 5-minute watchdog re-does it); a leaf-only check lies.
+2. ps STAT T, wchan do_signal_stop, no freeze file set, frozen_usec flat:
      => (c) SIGSTOP from userspace (vendor daemon/debugger), not the freezer.
+3. suspend_stats.success grows, dmesg "PM: suspend entry (s2idle)", large
+   asleep_s in the pass line while awake_s stays small:
+     => (b) system suspend, secondary effect.  Normal hardware behaviour; the
+        v2.1.6 loop decides on CLOCK_BOOTTIME and runs the owed pass on the
+        first slice after resume.
 4. STAT D + zram wchan, or "pass ran ... dur <big>s" right before the gap:
-     => (d) the synchronous recompress write, i.e. work, not a freeze.  The
-        pass also shows up in suspend_stats.failed_freeze: it is not
-        freezable, so a pass during suspend aborts the cycle.
+     => (d) the synchronous recompress write, i.e. work, not a freeze.  Such a
+        pass is not freezable and aborts a suspend in progress; that shows up
+        as suspend_stats.failed_freeze and is logged, not prevented.
 5. pid dead / other boot id / no heartbeat:
      => (e) not running: OOM, uninstall, or a stale pid file.  Check dmesg for
         "Killed process" and the AMS kill lines in logcat.
-6. STAT S, wchan sigsuspend, heartbeat fresh, screen off:
-     => not a bug: the pass is deferred until the screen is on by design.
+6. Frozen app groups are normal on HyperOS: uid_10133/uid_10136/uid_10547/
+   uid_99000/uid_99005 were all frozen at the same moment as uid_10136
+   (com.sukisu.nova).  The bug is that the memctl daemon was a member of one.
 EOF
-
 sec "DONE (probe wrote nothing)"

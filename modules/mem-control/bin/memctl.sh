@@ -85,6 +85,9 @@ KICK_THROTTLE_FILE="$STATE_DIR/kick.last"
 # extra room covers a long synchronous recompression pass, which blocks the
 # loop while it runs.
 KICK_GRACE=900
+DAEMON_LASTPASS="$STATE_DIR/daemon.lastpass"
+# cgroup v2 mount point.  The override only exists for the offline self test.
+CGROUP_ROOT="${MEMCTL_CGROUP_ROOT:-/sys/fs/cgroup}"
 # WebUI status pulls trigger a kick at most this often.
 KICK_THROTTLE=300
 
@@ -780,6 +783,12 @@ boot_id() {
 # file (other boot, recycled pid, other process) yields nothing, so the
 # module can never SIGKILL an unrelated process.
 daemon_pid() {
+	# Offline self test hook: the sandbox has no /proc/<pid>/cmdline, so the
+	# harness names the pid it wants the durability code to reason about.
+	if [ -n "${MEMCTL_TEST_PID:-}" ]; then
+		printf '%s\n' "$MEMCTL_TEST_PID"
+		return 0
+	fi
 	[ -f "$DAEMON_PID" ] || return 1
 	_pid=$(sed -n '1p' "$DAEMON_PID" 2>/dev/null)
 	_bid=$(sed -n '2p' "$DAEMON_PID" 2>/dev/null)
@@ -1278,6 +1287,40 @@ cmd_status() {
 	[ -n "$_da_age" ] && DAEMON_AGE=$_da_age
 	DAEMON_DEGRADED=$(daemon_degraded_read)
 	DAEMON_LASTGAP=$(daemon_lastgap_read)
+	# cgroup/freezer evidence for the panel: the same ancestor-chain test the
+	# watchdog uses, so both always report the same layer.  The freeze only
+	# matters when a pid is live; with no pid the fields are empty/zero.
+	DAEMON_PID_N=0
+	DAEMON_CGROUP=""
+	DAEMON_IN_ROOT=0
+	DAEMON_FROZEN=0
+	DAEMON_FROZEN_AT=""
+	_da_pid=$(daemon_pid)
+	if [ -n "$_da_pid" ]; then
+		DAEMON_PID_N=$_da_pid
+		DAEMON_CGROUP=$(daemon_cgroup_of "$_da_pid")
+		[ "$DAEMON_CGROUP" = "/" ] && DAEMON_IN_ROOT=1
+		_da_fr=$(daemon_cgroup_frozen "$_da_pid" 2>/dev/null)
+		case "$_da_fr" in
+		frozen:*)
+			DAEMON_FROZEN=1
+			DAEMON_FROZEN_AT=${_da_fr#frozen:}
+			DAEMON_FROZEN_AT=${DAEMON_FROZEN_AT#/}
+			;;
+		esac
+	fi
+	# Last pass in CLOCK_BOOTTIME seconds, and how long ago that was.
+	DAEMON_LASTPASS_AT=0
+	DAEMON_LASTPASS_AGO=0
+	_da_lp=$(daemon_lastpass_read)
+	if is_uint "$_da_lp"; then
+		DAEMON_LASTPASS_AT=$_da_lp
+		_da_now=$(now_s)
+		DAEMON_LASTPASS_AGO=$((_da_now - _da_lp))
+		[ "$DAEMON_LASTPASS_AGO" -lt 0 ] && DAEMON_LASTPASS_AGO=0
+	fi
+	DAEMON_ASLEEP=$(daemon_hb_field asleep_s)
+	is_uint "$DAEMON_ASLEEP" || DAEMON_ASLEEP=0
 
 	# A pending switch means: the user picked a compressor that is not the one
 	# the kernel is using right now.  Either the write failed, or the device
@@ -1365,6 +1408,20 @@ cmd_status() {
     "daemon_heartbeat_age_s": $DAEMON_AGE,
     "daemon_degraded": $DAEMON_DEGRADED,
     "daemon_last_gap_s": $DAEMON_LASTGAP
+  },
+  "daemon": {
+    "running": $ZRAM_DAEMON,
+    "pid": $DAEMON_PID_N,
+    "cgroup": "$(json_escape "$DAEMON_CGROUP")",
+    "in_root_cgroup": $DAEMON_IN_ROOT,
+    "frozen": $DAEMON_FROZEN,
+    "frozen_at": "$(json_escape "$DAEMON_FROZEN_AT")",
+    "heartbeat_age_s": $DAEMON_AGE,
+    "last_pass_at": $DAEMON_LASTPASS_AT,
+    "last_pass_ago_s": $DAEMON_LASTPASS_AGO,
+    "asleep_s": $DAEMON_ASLEEP,
+    "degraded": $DAEMON_DEGRADED,
+    "last_gap_s": $DAEMON_LASTGAP
   },
   "zstd": {
     "present": $ZSTD_PRESENT,
@@ -1748,6 +1805,94 @@ daemon_cgroup_try() {
 	return 0
 }
 
+# The unified (v2) path of /proc/<pid>/cgroup, "/" for the root group.  The
+# offline self test overrides the file through MEMCTL_CGROUP_FILE.
+daemon_cgroup_of() {
+	if [ -n "${MEMCTL_CGROUP_FILE:-}" ]; then
+		sed -n 's/^0:://p' "$MEMCTL_CGROUP_FILE" 2>/dev/null | head -n 1
+		return 0
+	fi
+	sed -n 's/^0:://p' "/proc/${1:-$$}/cgroup" 2>/dev/null | head -n 1
+}
+
+# cgroup v2 freezes a whole subtree: an ancestor with cgroup.freeze=1 freezes
+# every descendant even while the leaf flag stays 0 (field evidence 2026-12-11:
+# apps/uid_10136/cgroup.freeze=1 while apps/uid_10136/pid_29517/cgroup.freeze=0).
+# Walk every layer; print "frozen:<layer>" when one of them is 1, else "ok".
+# Returns 0 when frozen, 1 when not frozen (or the cgroup file is unreadable).
+daemon_cgroup_frozen() {
+	_cp=$(daemon_cgroup_of "${1:-$$}")
+	[ -n "$_cp" ] || {
+		printf 'unknown\n'
+		return 1
+	}
+	_ca=""
+	_cr=${_cp#/}
+	while [ -n "$_cr" ]; do
+		_cs=${_cr%%/*}
+		_ca="$_ca/$_cs"
+		_cf="$CGROUP_ROOT$_ca/cgroup.freeze"
+		if [ -r "$_cf" ] && [ "$(cat "$_cf" 2>/dev/null)" = "1" ]; then
+			printf 'frozen:%s\n' "$_ca"
+			return 0
+		fi
+		case "$_cr" in
+		*/*) _cr=${_cr#*/} ;;
+		*) _cr="" ;;
+		esac
+	done
+	printf 'ok\n'
+	return 1
+}
+
+daemon_cgroup_in_root() {
+	_cg=$(daemon_cgroup_of "${1:-$$}")
+	[ "$_cg" = "/" ]
+}
+
+# Move <pid> (default: this process) into the cgroup v2 root.  The freezer can
+# only freeze a non-root cgroup, so this prevents our own freeze and also
+# unfreezes a daemon that is already trapped (migrating out clears
+# JOBCTL_TRAP_FREEZE in the kernel).  The v1 hierarchy (4:memory:/mimd/uid_*)
+# still lists the manager uid; the freezer is v2 only, so that is harmless.
+# Returns 0 moved/already root, 2 cgroup.procs not writable, 3 write failed,
+# 4 the move did not show up in /proc/<pid>/cgroup.
+daemon_cgroup_move_root() {
+	_pid=${1:-$$}
+	daemon_cgroup_in_root "$_pid" && return 0
+	[ -w "$CGROUP_ROOT/cgroup.procs" ] || return 2
+	printf '%s\n' "$_pid" >"$CGROUP_ROOT/cgroup.procs" 2>/dev/null || return 3
+	# The offline self test cannot change /proc/<pid>/cgroup; there a successful
+	# write is the best available proof.
+	[ -n "${MEMCTL_CGROUP_FILE:-}" ] && return 0
+	daemon_cgroup_in_root "$_pid" && return 0
+	return 4
+}
+
+# Last completed pass in CLOCK_BOOTTIME seconds (same clock as the heartbeat
+# and /proc/uptime; a wall clock would jump across suspend).
+daemon_lastpass_write() {
+	printf '%s\n' "${1:-$(now_s)}" >"$DAEMON_LASTPASS" 2>/dev/null || true
+}
+
+daemon_lastpass_read() {
+	cat "$DAEMON_LASTPASS" 2>/dev/null | head -n 1
+}
+
+# One meta field of the heartbeat (key=value lines after the three fixed
+# header lines).  Prints nothing when the daemon never wrote that field.
+daemon_hb_field() {
+	sed -n "s/^${1}=//p" "$DAEMON_HEARTBEAT" 2>/dev/null | head -n 1
+}
+
+# "+N" / "-N" for the pass log line; unknown values pass through.
+signed_num() {
+	case "${1:-}" in
+	'' | *[!0-9-]*) printf '%s' "${1:-unknown}" ;;
+	*) [ "$1" -ge 0 ] && printf '+%s' "$1" || printf '%s' "$1" ;;
+	esac
+}
+
 daemon_isolate() {
 	DAEMON_ISOLATION=""
 
@@ -1786,34 +1931,48 @@ daemon_isolate() {
 		DAEMON_ISOLATION="$DAEMON_ISOLATION nice=-5"
 	fi
 
-	# 4. Move out of a per-uid/per-pid cgroup.  The app freezer (AOSP
-	#    CachedAppOptimizer, MIUI Greeze/Millet) writes cgroup.freeze into
-	#    /sys/fs/cgroup/{apps|system}/uid_<uid>/pid_<pid>, so every ancestor
-	#    with freeze=0 is a cgroup it does not manage.  When that fails, try
-	#    a dedicated cgroup directly under the root.
-	_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null | head -n1)
-	_moved=""
-	case "$_cg" in
-	*"/uid_"* | *"/pid_"*)
-		_p=$_cg
+	# 4. cgroup.  The MIUI app freezer freezes /apps/uid_<manager>: a daemon
+	#    spawned from the WebUI (KernelSU runs the command in the manager process
+	#    context) inherits that cgroup and is frozen together with the manager.
+	#    The cgroup v2 root cannot be frozen, so move there - every child (the
+	#    pass shell included) then starts from "/" as well.
+	_cg_before=$(daemon_cgroup_of $$)
+	_cg_after=""
+	_cg_state="failed"
+	if daemon_cgroup_move_root $$; then
+		_cg_after=$(daemon_cgroup_of $$)
+		[ -n "$_cg_after" ] || _cg_after="unknown"
+		if [ "$_cg_after" = "/" ]; then
+			if [ "$_cg_before" = "/" ]; then
+				_cg_state="no change"
+			else
+				_cg_state="moved"
+			fi
+		fi
+	else
+		_cg_after=$(daemon_cgroup_of $$)
+		[ -n "$_cg_after" ] || _cg_after="unknown"
+	fi
+	if [ "$_cg_state" = "failed" ] && [ -n "$_cg_before" ] && [ "$_cg_before" != "/" ]; then
+		# Secondary path: the first writable, unfrozen ancestor.
+		_p=$_cg_before
 		while [ -n "$_p" ] && [ "$_p" != "/" ]; do
-			if daemon_cgroup_try "/sys/fs/cgroup$_p"; then
-				_moved="/sys/fs/cgroup$_p"
+			if daemon_cgroup_try "$CGROUP_ROOT$_p"; then
+				_cg_after="$_p"
+				_cg_state="moved"
 				break
 			fi
 			_p=${_p%/*}
 		done
-		;;
-	esac
-	if [ -z "$_moved" ] && mkdir -p /sys/fs/cgroup/memctl 2>/dev/null &&
-		daemon_cgroup_try /sys/fs/cgroup/memctl; then
-		_moved=/sys/fs/cgroup/memctl
 	fi
-	if [ -n "$_moved" ]; then
-		DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=$_moved"
-	else
-		DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=inherited"
-		daemon_log "daemon: could not move out of ${_cg:-unknown} (no writable cgroup with cgroup.freeze=0). A system freezer can still freeze this process; only kick can recover it"
+	case "$_cg_state" in
+	moved) DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=$_cg_after" ;;
+	*) DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=${_cg_after:-unknown}(warn)" ;;
+	esac
+	# Fixed wording: the device-side retest greps exactly this line.
+	daemon_log "daemon: cgroup before=${_cg_before:-unknown} after=${_cg_after:-unknown} (${_cg_state})"
+	if [ "$_cg_state" = "failed" ]; then
+		daemon_log "daemon: WARN cgroup is not the root group: 0:: is ${_cg_after:-unknown} ($(daemon_cgroup_frozen $$)); the watchdog retries every 5 minutes"
 	fi
 
 	daemon_log "daemon: isolation: $DAEMON_ISOLATION"
@@ -1847,6 +2006,27 @@ cmd_kick() {
 
 	_limit=$((RECOMP_INTERVAL + KICK_GRACE))
 	_pid=$(daemon_pid)
+	# The freezer is the second way a live pid stops working: a frozen daemon
+	# keeps its pid and its cgroup, but no longer writes the heartbeat.  Read
+	# the ancestor chain (a frozen layer can be an ancestor, not the leaf) and
+	# try to move it back into the root group - migrating out of a frozen
+	# cgroup unfreezes the task.
+	_cg_now=""
+	_cg_frozen=""
+	_cg_restored=0
+	if [ -n "$_pid" ]; then
+		_cg_now=$(daemon_cgroup_of "$_pid")
+		_cg_frozen=$(daemon_cgroup_frozen "$_pid" 2>/dev/null)
+		if [ -n "$_cg_now" ] && [ "$_cg_now" != "/" ]; then
+			if daemon_cgroup_move_root "$_pid"; then
+				_cg_restored=1
+				log "kick: moved daemon pid $_pid out of $_cg_now ($_cg_frozen) into the root cgroup"
+				daemon_log "daemon: kick moved pid $_pid from $_cg_now ($_cg_frozen) into the root cgroup"
+			else
+				log "kick: daemon pid $_pid is in $_cg_now ($_cg_frozen) and cannot be moved out; restarting it"
+			fi
+		fi
+	fi
 	_age=$(daemon_hb_age 2>/dev/null)
 	if [ -n "$_pid" ] && [ -n "$_age" ] && [ "$_age" -le "$_limit" ]; then
 		# A fresh heartbeat is the only proof that the loop runs.  The
@@ -1855,8 +2035,9 @@ cmd_kick() {
 		if daemon_hb_read && [ "$HB_SEQ" -ge 2 ]; then
 			daemon_degraded_clear
 		fi
-		log "kick: healthy pid=$_pid age=${_age}s"
-		printf '{"ok":true,"kick":"healthy","pid":%s,"age_s":%s}\n' "$_pid" "$_age"
+		log "kick: healthy pid=$_pid age=${_age}s cgroup=${_cg_now:-unknown}"
+		printf '{"ok":true,"kick":"healthy","pid":%s,"age_s":%s,"cgroup":"%s","restored":%s}\n' \
+			"$_pid" "$_age" "$(json_escape "$_cg_now")" "$_cg_restored"
 		return 0
 	fi
 
@@ -1874,6 +2055,8 @@ cmd_kick() {
 
 	if [ -z "$_pid" ]; then
 		_reason="no-pid"
+	elif [ -n "$_cg_now" ] && [ "$_cg_now" != "/" ] && [ "$_cg_restored" = "0" ]; then
+		_reason="cgroup"
 	elif [ -z "$_age" ]; then
 		_reason="no-heartbeat"
 	else
@@ -1904,12 +2087,76 @@ cmd_kick() {
 }
 
 
+# "watchdog": the path back from a frozen daemon.  A manager-context start
+# (WebUI apply) inherits the manager's /apps/uid_<uid> cgroup, and MIUI freezes
+# that whole subtree while the screen is off.  The daemon cannot repair itself
+# while frozen, so service.sh registers this command in a busybox crond job
+# that runs from the root cgroup every five minutes.  Moves the daemon (if it
+# drifted) back into the root group, which unfreezes it, and kicks it when the
+# heartbeat is stale.  Same ancestor-chain test as status.
+cmd_watchdog() {
+	load_cfg
+	if [ -z "$ZRAM_ALGO2_SEL" ]; then
+		log "watchdog: no secondary compressor configured, nothing to watch"
+		printf '{"ok":true,"watchdog":"off","reason":"no-secondary"}\n'
+		return 0
+	fi
+	if [ -f "$DAEMON_STOPPED" ]; then
+		log "watchdog: the daemon was stopped explicitly, leaving it stopped"
+		printf '{"ok":true,"watchdog":"stopped","reason":"stopped-by-user"}\n'
+		return 0
+	fi
+	_pid=$(daemon_pid)
+	_cg=""
+	_frozen=0
+	_frozen_at=""
+	_age=""
+	if [ -n "$_pid" ]; then
+		_cg=$(daemon_cgroup_of "$_pid")
+		_fr=$(daemon_cgroup_frozen "$_pid" 2>/dev/null)
+		case "$_fr" in
+		frozen:*)
+			_frozen=1
+			_frozen_at=${_fr#frozen:}
+			_frozen_at=${_frozen_at#/}
+			;;
+		esac
+		if [ -n "$_cg" ] && [ "$_cg" != "/" ]; then
+			if daemon_cgroup_move_root "$_pid"; then
+				log "watchdog: moved daemon pid $_pid from $_cg (frozen=$_frozen layer=${_frozen_at:--}) into the root cgroup"
+				daemon_log "daemon: watchdog moved pid $_pid from $_cg (frozen=$_frozen layer=${_frozen_at:--}) into the root cgroup"
+				_cg="/"
+			else
+				log "watchdog: WARN cannot move daemon pid $_pid out of $_cg (frozen=$_frozen layer=${_frozen_at:--})"
+			fi
+		fi
+		_age=$(daemon_hb_age 2>/dev/null)
+		[ -n "$_age" ] || _age=$(proc_age_s "$_pid")
+		# Fixed wording, one line per run: the device-side retest greps it.
+		log "daemon: watchdog cgroup=${_cg:-unknown} frozen=$_frozen layer=${_frozen_at:--} heartbeat_ago=${_age:--1}"
+		if [ -n "$_age" ] && [ "$_age" -gt "$((RECOMP_INTERVAL + KICK_GRACE))" ]; then
+			log "watchdog: heartbeat is ${_age}s old, kicking the daemon"
+			cmd_kick
+			return $?
+		fi
+		printf '{"ok":true,"watchdog":"healthy","pid":%s,"cgroup":"%s","frozen":%s,"frozen_at":"%s","heartbeat_ago_s":%s}\n' \
+			"$_pid" "$(json_escape "$_cg")" "$_frozen" "$(json_escape "$_frozen_at")" "${_age:--1}"
+		return 0
+	fi
+	log "daemon: watchdog cgroup=- frozen=0 layer=- heartbeat_ago=-1 pid=none"
+	log "watchdog: the daemon is not running, kicking it"
+	cmd_kick
+}
+
 # Screen state.  A recompression pass runs synchronously inside the sysfs write
 # and such a task is not freezable: the PM core then aborts the suspend with
 # "Freezing user space processes failed" (observed on the device: 55 failed
-# freezes, 43 failed suspends).  The pass therefore only runs while the screen
-# is on, which keeps a sleeping device asleep.  brightness is 0 while the panel
-# is off; when no readable node exists the pass is not blocked.
+# freezes, 43 failed suspends).  The pass is therefore logged with the screen
+# state and with the failed_freeze delta around it, but it is NOT postponed:
+# a deferred pass is exactly what the field report showed was missing, and
+# MIUI already freezes the daemon while the device is awake.  brightness is 0
+# while the panel is off; when no readable node exists the panel is reported
+# as unknown, never as "off".
 screen_on() {
 	# Offline self test hook: one file stands in for the panel; a value >0
 	# means "screen on".  The device reads the real backlight nodes below.
@@ -1949,9 +2196,22 @@ screen_on() {
 daemon_pass() {
 	PASS_OK=0
 	PASS_DUR_S=0
+	PASS_ORIG_DELTA=""
 	PASS_COMPR_DELTA=""
 	PASS_MEM_DELTA=""
 	PASS_FAILED_FREEZE=""
+	# The pass runs the sysfs write from this process; its shell children
+	# inherit our cgroup.  Re-assert the root group once per pass so a later
+	# move of this process cannot drag the children into a frozen group.
+	if ! daemon_cgroup_in_root $$; then
+		_cg_pass=$(daemon_cgroup_of $$)
+		if daemon_cgroup_move_root $$; then
+			log "daemon: cgroup before=${_cg_pass:-unknown} after=/ (moved)"
+		else
+			log "daemon: cgroup before=${_cg_pass:-unknown} after=$(daemon_cgroup_of $$) (failed)"
+		fi
+	fi
+	_o0=$(mmstat_field 1)
 	_c0=$(mmstat_field 2)
 	_m0=$(mmstat_field 3)
 	_ff0=$(suspend_stat failed_freeze)
@@ -1966,8 +2226,12 @@ daemon_pass() {
 		log "daemon: the recompression pass failed"
 	fi
 	PASS_DUR_S=$(( $(now_s) - _p0 ))
+	_o1=$(mmstat_field 1)
 	_c1=$(mmstat_field 2)
 	_m1=$(mmstat_field 3)
+	if is_uint "$_o0" && is_uint "$_o1"; then
+		PASS_ORIG_DELTA=$((_o1 - _o0))
+	fi
 	if is_uint "$_c0" && is_uint "$_c1"; then
 		PASS_COMPR_DELTA=$((_c1 - _c0))
 	fi
@@ -2012,36 +2276,52 @@ cmd_daemon() {
 	# pid file has to name the process that finally runs the loop.
 	daemon_isolate
 
+	# Re-assert the root cgroup right before the loop.  isolation already moved
+	# us; this also covers MEMCTL_NO_ISOLATE and any future start path, and it
+	# makes a failed move visible in the log instead of silently staying in a
+	# freezable group.
+	if ! daemon_cgroup_in_root $$; then
+		daemon_cgroup_move_root $$ >/dev/null 2>&1 || true
+	fi
+	if ! daemon_cgroup_in_root $$; then
+		log "daemon: WARN cgroup is not the root group: 0:: is $(daemon_cgroup_of $$) ($(daemon_cgroup_frozen $$))"
+	fi
+
 	if ! daemon_pid_write "$$"; then
 		log "daemon: cannot write the pid file $DAEMON_PID"
 		return 1
 	fi
 	# The pid file belongs to this process from now on; an exit through a
 	# signal must not delete somebody else's file either.
-	trap 'daemon_pid_remove "$$"' EXIT INT TERM
+	trap 'daemon_pid_remove "$$"' EXIT
+	# A trap on TERM switches off the default action: the handler has to
+	# leave explicitly, otherwise stop_daemon would only work through its
+	# SIGKILL fallback and the pid file would stay behind.
+	trap 'daemon_pid_remove "$$"; exit 0' INT TERM
 	log "daemon: started (pid $$, idle=${RECOMP_IDLE}s threshold=${RECOMP_THRESH}B interval=${RECOMP_INTERVAL}s, isolation=[$DAEMON_ISOLATION])"
 	# Timing engine (v2.1.6).  sleep() uses CLOCK_MONOTONIC, which does not
 	# count suspended time: a single `sleep $RECOMP_INTERVAL` therefore means
 	# "every RECOMP_INTERVAL seconds of awake time" and can skip a whole night
 	# in wall time.  /proc/uptime is CLOCK_BOOTTIME (suspend included), so the
-	# loop sleeps in short slices, decides on boottime, and only runs a pass
-	# while the screen is on (a busy pass makes the PM core abort suspends).
-	# A pass that came due while asleep or while the screen was off is
-	# remembered as pending and run by the first slice that sees the screen
-	# on, without advancing the schedule for every missed interval.
+	# loop sleeps in short slices and decides on the boottime deadline.  The
+	# pass runs as soon as the deadline is due, whatever the screen state: the
+	# field report showed a daemon that looked dead after a night in a pocket,
+	# and MIUI's freezer can hold it while the device is awake anyway.  The
+	# screen state and the asleep seconds are logged; a pass that comes due
+	# late is tagged reason=deferred (or reason=resume when the slice went
+	# through suspend) and the schedule is resynced instead of catching up one
+	# pass per missed interval.
 	SLEEP_SLICE=${MEMCTL_SLEEP_SLICE:-60}
 	FIRST_SLICE=${MEMCTL_FIRST_SLICE:-5}
-	DEFER_LOG_EVERY=600
 	_seq=0
 	_next_deadline=0
-	_pending=0
-	_pending_since=0
-	_defer_logged=0
+	_first_pass=1
 	_last_pass_bt=0
 	_last_pass_mono=""
 	_asleep_acc=0
 	_awake_acc=0
 	_hb_meta=""
+	_hb_pass=""
 	while :; do
 		_seq=$((_seq + 1))
 		# Re-read the configuration before every slice: a zram-reset or an
@@ -2058,11 +2338,10 @@ cmd_daemon() {
 		_screen="off"
 		screen_on && _screen="on"
 		_hb_meta="screen=$_screen
-pending=$_pending
 next_bt=$_next_deadline
 last_pass_bt=$_last_pass_bt
 asleep_s=$_asleep_acc
-awake_s=$_awake_acc"
+awake_s=$_awake_acc$_hb_pass"
 		# The heartbeat is written before the sleep: a frozen or killed
 		# daemon stops updating it, which is exactly what kick looks for.
 		daemon_hb_write "$_seq" "$_hb_meta"
@@ -2113,34 +2392,28 @@ awake_s=$_awake_acc"
 
 		_screen="off"
 		screen_on && _screen="on"
+		# Deadline policy (2026-12-11): the pass runs when the boottime
+		# deadline has passed, regardless of the screen.  The screen state and
+		# the asleep seconds are logged because they explain suspend collisions
+		# and battery cost, but they no longer block the pass: a daemon that
+		# only works while the panel is on would still look dead after a night
+		# in the pocket.  A large overdue gap is logged as deferred=<seconds>.
 		_run=0
 		_reason=""
-		if [ "$_pending" = "1" ]; then
-			_reason="pending"
-			[ "$_screen" = "on" ] && _run=1
-		elif [ "$_bt1" -ge "$_next_deadline" ]; then
+		if [ "$_bt1" -ge "$_next_deadline" ]; then
+			_run=1
 			_reason="deadline"
-			if [ "$_screen" = "on" ]; then
-				_run=1
-			else
-				# The pass is owed.  Do not advance the deadline: the next
-				# slice checks again as soon as the screen is back on.
-				_pending=1
-				[ "$_pending_since" = "0" ] && _pending_since=$_bt1
-			fi
-		fi
-		if [ "$_run" = "0" ] && [ "$_pending" = "1" ]; then
-			# One line per ten minutes is enough; this runs every 60 s.
-			if [ "$_defer_logged" = "0" ] ||
-				[ $((_bt1 - _defer_logged)) -ge "$DEFER_LOG_EVERY" ]; then
-				daemon_log "daemon: pass deferred (reason=$_reason screen=off overdue=$((_bt1 - _next_deadline))s pending_for=$((_bt1 - _pending_since))s)"
-				_defer_logged=$_bt1
-			fi
 		fi
 		if [ "$_run" = "1" ]; then
-			_pending=0
-			_pending_since=0
-			_defer_logged=0
+			_screen_used=$_screen
+			_prev_deadline=$_next_deadline
+			_overdue=0
+			# A deadline that was 0 has never been armed: the first pass after
+			# a start is the baseline, not a late one.
+			if [ "$_prev_deadline" -gt 0 ]; then
+				_overdue=$((_bt1 - _prev_deadline))
+				[ "$_overdue" -lt 0 ] && _overdue=0
+			fi
 			if ! daemon_pass; then
 				log "daemon: the kernel rejected idle=$RECOMP_IDLE, stopping"
 				break
@@ -2153,12 +2426,12 @@ awake_s=$_awake_acc"
 				_next_deadline=$((_bt1 + RECOMP_INTERVAL))
 			_last_pass_bt=$_bt1
 			_last_pass_mono=$_mono1
+			daemon_lastpass_write "$_bt1"
 			_asleep_used=$_asleep_acc
 			_awake_used=$_awake_acc
 			_asleep_acc=0
 			_awake_acc=0
-			_hb_meta="screen=on
-pending=0
+			_hb_meta="screen=$_screen_used
 next_bt=$_next_deadline
 last_pass_bt=$_last_pass_bt
 pass=ran
@@ -2168,13 +2441,41 @@ awake_s=$_awake_used
 dur_s=$PASS_DUR_S
 compr_delta=${PASS_COMPR_DELTA:-unknown}
 mem_delta=${PASS_MEM_DELTA:-unknown}
+orig_delta=${PASS_ORIG_DELTA:-unknown}
+failed_freeze_delta=${PASS_FAILED_FREEZE:-unknown}"
+			# The pre-sleep heartbeat of the following slices has to keep the
+			# last pass evidence: kick and the panel read this file between two
+			# passes (a heartbeat without pass=ran looks like a loop that never
+			# ran).
+			_hb_pass="
+pass=ran
+pass_reason=$_reason
+dur_s=$PASS_DUR_S
+compr_delta=${PASS_COMPR_DELTA:-unknown}
+mem_delta=${PASS_MEM_DELTA:-unknown}
+orig_delta=${PASS_ORIG_DELTA:-unknown}
 failed_freeze_delta=${PASS_FAILED_FREEZE:-unknown}"
 			# The heartbeat has to be refreshed after the pass: the pass
 			# blocks this loop, and kick must not mistake work for a freeze.
 			daemon_hb_write "$_seq" "$_hb_meta"
-			log "daemon: pass ran (reason=$_reason, asleep ${_asleep_used}s awake ${_awake_used}s, compr $(bytes_human "${PASS_COMPR_DELTA:-unknown}"), mem $(bytes_human "${PASS_MEM_DELTA:-unknown}"), dur ${PASS_DUR_S}s, failed_freeze +${PASS_FAILED_FREEZE:-?}, next_deadline=${_next_deadline}s)"
+			# A pass that came due long ago (suspend, freeze, hours without a
+			# slice) is announced as deferred=<seconds>; a slice that actually
+			# went through suspend is a resume.  Both tokens are grepped on the
+			# device, so they are emitted on the same line as everything else.
+			_reason_tag=$_reason
+			if [ "$_first_pass" = "1" ]; then
+				_reason_tag="initial"
+			elif [ "$_asleep" -gt 0 ]; then
+				_reason_tag="resume"
+			elif [ "$_overdue" -gt 0 ]; then
+				_reason_tag="deferred"
+			fi
+			_first_pass=0
+			_extra=""
+			[ "$_overdue" -gt 0 ] && _extra=" deferred=${_overdue}s"
+			log "daemon: recompression pass done (idle ${RECOMP_IDLE}s thresh ${RECOMP_THRESH}B, asleep ${_asleep_used}s, compr $(signed_num "${PASS_COMPR_DELTA:-unknown}") mem_used $(signed_num "${PASS_MEM_DELTA:-unknown}"), failed_freeze +${PASS_FAILED_FREEZE:-0}${_extra} reason=${_reason_tag} screen=${_screen} dur=${PASS_DUR_S}s orig=$(signed_num "${PASS_ORIG_DELTA:-unknown}") next_deadline=${_next_deadline}s)"
 			if is_uint "$PASS_FAILED_FREEZE" && [ "$PASS_FAILED_FREEZE" -gt 0 ]; then
-				log "daemon: the pass collided with a suspend and aborted ${PASS_FAILED_FREEZE} cycle(s) (suspend_stats.failed_freeze); the pass only runs while the screen is on to keep this rare"
+				log "daemon: the pass collided with a suspend and aborted ${PASS_FAILED_FREEZE} cycle(s) (suspend_stats.failed_freeze); that is logged, not prevented: the deadline wins over the screen state"
 			fi
 		fi
 	done
@@ -2504,5 +2805,6 @@ daemon) cmd_daemon ;;
 # stale (e.g. because the system froze it), never takes the global lock so it
 # can run while another command holds it.
 kick) cmd_kick ;;
+watchdog) cmd_watchdog ;;
 *) fail "unknown command" ;;
 esac
