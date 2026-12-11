@@ -93,6 +93,36 @@ wchan: __arm64_sys_nanosleep
 - 旧结论「11:08–11:38 手机醒着但没跑 pass，纯 suspend 解释不了」依然成立，但它证明的是
   「有东西挡住了 pass」，不是「suspend 是唯一原因」——真正的挡路者是 freezer。
 
+**2026-12-11 下午复测（v2.1.6 → v2.1.7 取证，设备侧只读/可回滚操作）**
+
+```
+# 1) 从非 root cgroup 启动 daemon（等价于 manager 上下文）
+sh memctl.sh daemon
+  …: daemon: cgroup before=/apps/uid_99999 after=/ (moved)      # 1 秒内 0:: 复核为 /
+
+# 2) 人为把 daemon 塞进 KSU root 伪 uid 组并冻结
+echo <pid> > /sys/fs/cgroup/apps/uid_99999/cgroup.procs
+echo 1     > /sys/fs/cgroup/apps/uid_99999/cgroup.freeze
+ps -o STAT,WCHAN -p <pid>        →  S   do_freezer_trap
+
+# 3) 外部 watchdog 恢复
+sh memctl.sh watchdog
+  …: daemon: watchdog cgroup=/ frozen=1 layer=apps/uid_99999 heartbeat_ago=…
+  …: watchdog: moved daemon pid <pid> from /apps/uid_99999 (…) into the root cgroup
+ps -o STAT,WCHAN -p <pid>        →  S   sigsuspend               # 同一 pid 继续跑
+```
+
+两条新的现场事实：
+
+1. **`apps/uid_99999` 是 KSU 给 uid 0 的伪 uid landing 组**（不是 `apps/uid_0`），
+   MIUI/HyperOS 的 Greeze 同样会把它整组冻掉（`frozen=1 layer=apps/uid_99999`）。
+   所以「uid 0 的 `sh` 一定安全」不成立：**任何非 crond 的 spawn 都危险**——manager
+   上下文、`su -c`、WebUI 按钮，以及 init 之外任何经由 KSU 的 fork，落点都可能是会被
+   冻的组。
+2. **自迁 root cgroup 是主路径，不是兜底**：daemon 启动时那一行 `cgroup before=… after=/
+   (moved)` 就是主路径（上面第 1 条）；watchdog 只负责「迁出之后又被挪回/冻住」的恢复。
+   反过来说 watchdog 本身也可能被冻，它的写权限还受 SELinux 约束（见 §8）。
+
 ## 2. 机理
 
 ### 2.1 cgroup v2 freezer 语义（内核 6.6 代码证据）
@@ -129,12 +159,34 @@ wchan: __arm64_sys_nanosleep
 | 可能 | 判别方法（真机只读） | 现场结论 |
 | --- | --- | --- |
 | cgroup v2 freezer（MIUI/HyperOS app freezer） | `0::` 路径祖先链任一 `cgroup.freeze=1`；`wchan=do_freezer_trap`；`ps STAT=S`；`cgroup.events` 显示 frozen | **主因（已证）** |
+| MIUI 冻结 `apps/uid_99999`（KSU 给 uid 0 的伪 uid landing 组） | 同上；`0::` 祖先链里出现 `apps/uid_99999` 且 `cgroup.freeze=1`；`wchan=do_freezer_trap` | **已证（2026-12-11 复测，见 §1）** |
 | 厂商自有 freezer / SIGSTOP | `ps STAT=T`，wchan `do_signal_stop`；无 freeze 标志；`/proc/<pid>/status` SigPnd/SigBlk 可见 SIGSTOP | 未发现 |
 | LMKD / OOM | 进程消失（pid 不存在）或 `oom_score_adj`；dmesg 有 lmkd 记录 | 未发现（daemon 活着） |
 | D 状态：pass 卡在 zram 同步写 | `ps STAT=D`，wchan 在 zram 写路径；`mm_stat` 在变；pass 会自己返回 | 未发现（当时 STAT=S） |
 | 系统 suspend（s2idle） | `wchan=sigsuspend`，PM 日志 `PM: suspend entry (s2idle)`；boottime 与 monotonic 差值大 | **次因（真实存在）** |
 | 纯定时缺陷 | 进程活着、心跳新鲜，但间隔对不上（MONOTONIC 不跨睡眠） | **次因（真实存在）** |
 | 进程已消失 / pid 文件过期 | `kill -0` 失败或 pid 被复用（boot_id 不匹配） | 需要 kick 区分 |
+
+### 2.2.1 「cgroup 冻结」与「挂起冻结」不是一回事（内核代码证据）
+
+- `kernel/cgroup/freezer.c:108` `cgroup_enter_frozen()` 只给任务打 frozen 标记并计数；
+  任务真正停下来是在 `kernel/signal.c:2597` `do_freezer_trap()`：
+  `__set_current_state(TASK_INTERRUPTIBLE|TASK_FREEZABLE); cgroup_enter_frozen(); schedule();`
+- suspend 侧：`kernel/freezer.c:163` `freeze_task()` → `:146` `__freeze_task()` →
+  `task_call_func(p, __set_task_frozen)`；`:113` `__set_task_frozen()` 在 `p->on_rq`
+  （`:117`）或 `p != current && task_curr(p)`（`:120`）时**拒绝**，否则把 `TASK_FREEZABLE`
+  改写成 `TASK_FROZEN`。
+- **推论一**：已经停在 cgroup freezer trap 里的任务，suspend 会直接把它升级为
+  `TASK_FROZEN`，不计入 todo、也不会让这次挂起失败。真正让 `freeze_processes()` 1 秒
+  超时的是「任务在冻组里、但此刻正在 CPU 上跑（R）」。
+- **推论二**：v2.1.6 日志里的
+  `Freezing user space processes failed after 1.002 seconds (1 tasks refusing to freeze)`
+  加 `task:printf state:R … ppid:4658`，是 **pass 子进程正在同步写 `recompress`**
+  （R 窗口 16–24 秒），不是「cgroup 冻结导致整机挂起失败」。因此 `failed_freeze` 的解读
+  必须绑定到这次 pass 的 R 窗口，不能绑定到 frozen 时长。
+- **推论三**：`asleep>0`（`/sys/power/suspend_stats` 计数在 pass 前后增加）才是「跨过一次
+  真实挂起」的证据。插着 USB 时 `a600000.dwc3` 在 prepare 阶段 EBUSY 会拒绝 s2idle，
+  `asleep` 恒为 0——那是环境限制，不是回归。
 
 ### 2.3 为什么 uid 0 也会被 sort 进 app 冰箱
 
@@ -144,6 +196,11 @@ manager 进程上下文 fork 子进程，子进程落在 `apps/uid_<manager>`；
 Greeze/Millet（`freezeUids`/`freezePids`，以及 `/apps/uid_*` 子树的整体冻结）按 uid/
 cgroup 集合下发，不会二次校验「这个进程是不是 app」。因此「daemon 是 uid 0」并不能
 保护它——**保护它的是 cgroup 位置**。
+
+KSU 还有一个专门的落点：**uid 0 的 spawn 落在伪 uid 组 `apps/uid_99999`**，而不是
+`apps/uid_0`。2026-12-11 的复测证明 MIUI 的 Greeze 同样会冻这个组
+（`frozen=1 layer=apps/uid_99999`），所以「root 进程不会被 sort 进冰箱」的假设对 KSU 的
+spawn 也不成立——**任何非 crond 的 spawn 都危险**。
 
 ## 3. 为什么不能只靠守护进程自愈
 
@@ -265,3 +322,10 @@ healthy；迁不出去或心跳已过期则重启 daemon（新 daemon 启动时�
 - 人为冻结后 watchdog 的实际恢复时延（理论 ≤5 分钟）。
 - WebView 上 status 新字段的显示（老 WebView 的 `??` 兼容已规避）。
 - 迁移后 v1 memory 组残留是否影响 MIUI 的其他判定（预期无影响，需观察）。
+- **`asleep>0` 需要真实挂起**：桌面/插 USB 调试时 `a600000.dwc3` 在 prepare 阶段 EBUSY
+  会拒绝 s2idle，`asleep` 恒为 0。判断跨没跨挂起要用 `/sys/power/suspend_stats` 的计数
+  增量，不能用 `asleep` 是否为 0 反推「没睡」。
+- v2.1.7 的日志口径修正（`no change` → `cgroup=/(already)`、watchdog `from` 取迁移前快照）
+  只在离线自测里验证过；真机上还需按 §6 的口径重跑一次
+  `grep -E 'cgroup before|daemon: watchdog' mem_control.log`，确认既有固定行逐字不变、
+  `from` 与 `ps -o` 看到的真实组一致。

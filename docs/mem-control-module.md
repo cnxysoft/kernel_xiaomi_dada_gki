@@ -12,8 +12,8 @@ v2.1.0 起模块**独占 zram 管理**：主压缩器（`comp_algorithm`）和�
 不再需要单独的 `zram-multicomp` 模块。
 
 - 模块 id：`mem_control`
-- 版本：`v2.1.6`（versionCode 216）
-- 安装包：`artifacts/mem_control-v2.1.6.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
+- 版本：`v2.1.7`（versionCode 217）
+- 安装包：`artifacts/mem_control-v2.1.7.zip`（由 `scripts/90_build_mem_control_module.sh` 生成）
 - 持久化语义：**应用即持久化**，开机自动恢复当前配置，没有单独的「开机自动应用」开关。
   两类设置互相独立：WSF/swappiness 的锁由 `ENABLED` 控制，「取消固定」只解除它们；
   压缩器、冷页参数与 zstd 等级只要存过就在开机时恢复，清掉要用 zram 卡的
@@ -288,6 +288,14 @@ v2.1.6 的对应行为（分层设计见设计文档 §4）：
   `running/pid/cgroup/in_root_cgroup/frozen/frozen_at/heartbeat_age_s/last_pass_at/
   last_pass_ago_s/asleep_s/degraded/last_gap_s`；WebUI 显示「上次压缩 N 分钟前 · 睡眠 M 分钟 ·
   cgroup 根组 / ⚠️ 已被移出（watchdog 5 分钟内迁回）」。
+- **日志口径修正（v2.1.7）**：`daemon_isolate` 的 `case` 原来把 `no change` 落进 `*)`
+  分支，健康的 daemon（本来就在 root 组）会被误记成 `cgroup=/(warn)`；现在 `no change`
+  记 `cgroup=/(already)`，只有真正的迁移失败才记 `(warn)`。固定行
+  `daemon: cgroup before=<path> after=<path> (no change)` 保持逐字不变（真机复测按它 grep）。
+  另外 v2.1.6 的 watchdog 迁移日志会打印错误的 `from`：`cmd_watchdog` 先把路径存进 `_cg`，
+  随后 `daemon_cgroup_move_root` 里的 helper 复用同名全局变量（sh 没有 `local`）把它覆盖成
+  `/`，于是永远记 `from /`。v2.1.7 给这些 helper 换成独立变量名，并在迁移前快照
+  `_cg_before`：日志与 JSON 的 `from`/`now` 现在是迁移前的真实路径与迁移后的结果。
 
 ### 2.4 zstd 压缩等级
 
@@ -365,6 +373,12 @@ WebUI 顶部「内核状态总览」卡显示：
 - WSF 锁定状态、后端徽标（内核侧锁 / bind-mount 兜底 / 未锁定）；
 - 由 `/proc/zoneinfo` 反推的真实水线（min/low/high）与 MemAvailable 使用率。
 
+- **压缩收益卡（v2.1.7）**：原始数据 / 压缩后 / 压缩比 / 实际占用（含索引）/ 实际倍率 /
+  当前实际节省；
+- **双重压缩统计（v2.1.7）**：只在配置了二级压缩器时出现，显示算法、priority、idle、
+  threshold、interval、累计重压次数、有效轮次累计、本轮净变化、上轮三个增量，以及
+  「上次压缩 N 分钟前 · 睡眠 M 分钟」。
+
 ### 3.1 status JSON
 
 `memctl.sh status` 在 stdout 打印**一个** JSON 对象；失败时也是合法 JSON
@@ -423,6 +437,75 @@ WebUI 顶部「内核状态总览」卡显示：
 
 ---
 
+### 3.2 压缩收益与双重压缩统计（v2.1.7）
+
+用户反馈「内核控制面板只能看到主算法的原始数据和压缩后的数据，压缩率/倍率是黑盒；启用
+双重压缩后又看不到二压收益」。v2.1.7 只做**可观测性**：不做历史曲线、不做按天汇总
+（明确推迟），不改压缩与调度行为。
+
+派生量全部取自**同一时刻的一份 `mm_stat`**（第 1/2/3 列：
+`orig_data_size` / `compr_data_size` / `mem_used_total`），不在派生时二次读节点，
+因此同一张卡里的比值自洽：
+
+| 字段 | 公式 | 含义 |
+|---|---|---|
+| `ratio` | `orig_data_size / compr_data_size` | 压缩比（纯算法效果） |
+| `mem_ratio` | `orig_data_size / mem_used_total` | 实际倍率（算上索引/元数据的真实内存收益） |
+| `overhead_bytes` | `mem_used_total − compr_data_size` | 索引与元数据开销（含 lz4kds 索引、per-slot 结构） |
+| `saved_bytes` | `max(0, orig_data_size − mem_used_total)` | 当前实际节省（相对「不压缩」占用的内存） |
+| `compr_saved_bytes` | `max(0, orig_data_size − compr_data_size)` | 纯压缩节省（不含索引，仅作对照） |
+
+分母为 0（zram 空或未初始化）时 `ratio` / `mem_ratio` 输出 `null`，其余为 0；WebUI 对
+`null` 一律显示 `--`。人类可读格式两端口径一致（`bin/memctl.sh` 的 `bytes_human()` 与
+`webroot/index.html` 的 `fmtBytes()`）：
+
+- `< 1 KiB` → 整数 `B`；`< 1 MiB` → 整数 `KiB`；`< 100 MiB` → 整数 `MiB`；
+- `≥ 100 MiB` → 两位小数 `GiB`（`0.42 GiB` / `1.24 GiB`）；倍率两位小数（`×2.81`）。
+
+`status.zram.recomp` 对象：
+
+| 字段 | 含义 |
+|---|---|
+| `secondary` / `prio` | 二级压缩器与优先级（未配置为空串 / 0） |
+| `idle` / `thresh` / `interval` | 冷页重压缩参数（秒 / 字节 / 秒） |
+| `passes` | 累计**真正执行**的重压缩轮次数 |
+| `effective_passes` | 其中「本轮净变化 < 0」的有效轮次 |
+| `effective_saved_compr_bytes` / `effective_saved_mem_bytes` | 有效轮次上 `−Δcompr` / `−Δmem_used` 的正值累加 |
+| `last_delta_orig` / `last_delta_compr` / `last_delta_mem` | 上一轮 `mm_stat` 第 1/2/3 列增量，**保留内核原始符号**（负 = 变小） |
+| `last_net_bytes` | 等于 `last_delta_mem`：负 = 净省，正 = 净增（含索引与并发分配，可能为正） |
+| `last_pass_ago_s` | 距上次 pass 的秒数（从未跑过为 `-1`） |
+| `last_asleep_s` / `last_dur_s` / `last_reason` | 该轮跨过的挂起秒数 / 该轮耗时 / 触发原因（`initial` / `deadline` / `deferred` / `resume`） |
+
+持久化文件 `$STATE_DIR/recomp_stats`（**不是** `config.env`；纯计数，一行一个
+`key='value'`，先写 `recomp_stats.tmp.<pid>` 再 `mv` 原子替换）：
+
+```
+passes='12'
+effective_passes='9'
+effective_saved_compr_bytes='420000000'
+effective_saved_mem_bytes='380000000'
+last_pass_bt='41337'
+last_asleep_s='0'
+last_dur_s='3'
+last_reason='deadline'
+last_delta_orig='0'
+last_delta_compr='-5470876'
+last_delta_mem='-5242880'
+```
+
+口径与边界：
+
+- **只累计真正执行了 pass 的轮次**：没有二级压缩器、内核没有 `idle` 节点、daemon 被冻结、
+  配置被清空等「跳过」都不加计数。
+- **计数跨 daemon 重启单调递增**；`cfg_reset_to_defaults`（换内核重置配置）**不清零**——
+  它是设备历史遥测，不是配置项。
+- 二压节省 = **daemon 逐轮实测增量累加**：内核不提供按算法分解的压缩计数，所以这个数不能
+  与主卡的 `saved_bytes` 直接相加或换算成「二压相对单主算法的比值」；有效轮次累计
+  **不含负值轮次与并发增长，不代表当前实际节省**。
+- 不同时刻读到的比例不可直接比较（zram 内容在变，`mm_stat` 是瞬时快照）。
+
+---
+
 ## 4. 配置文件
 
 `/data/adb/mem_control/config.env`，一行一个 `KEY='VALUE'`，**所有值统一带单引号**
@@ -472,6 +555,11 @@ KERNEL_ID=''
 
 反过来，手改出的坏值也不会让脚本崩：`load_cfg` 逐键校验，非法值会记
 `config: invalid <KEY>=... keeping <默认值>` 并回落到默认值（v2.1.5 起）。
+
+同一个目录里还有一个**不属于配置**的持久文件 `recomp_stats`（v2.1.7 起）：
+daemon 每跑完一轮重压缩就更新它（累计轮次、有效轮次、累计节省、上轮增量），
+`status` 读它填 `zram.recomp`。语义与字段见 §3.2；它由脚本用临时文件 + `mv` 原子写，
+换内核重置配置时**不清零**（历史遥测），手动删掉只会让面板回到 `--`。
 
 ---
 
@@ -648,6 +736,24 @@ CLOCK_MONOTONIC 计时。逐字证据、判别表与分层设计见
 | pass 撞 suspend 导致 `failed_freeze` 增长 | pass 是同步 sysfs 写、任务不可冻结 | 记录 pass 前后 `failed_freeze` 增量与 asleep，不拦 pass；是否要内核侧 wakeup source 进 TODO |
 | daemon 失联无人知晓 | 无跨进程记账 | `daemon.heartbeat`（含上次 pass 证据）+ `kick`（post-fs-data/service/WebUI 节流）+ 3 次/10 分钟失败 → `daemon.degraded` |
 
+### v2.1.7（2026-12-11，小米 15 / 6.6.144-android15-8-4k）
+
+用户反馈「内核控制面板只能看到主算法的原始数据和压缩后的数据，能不能把压缩率或倍率展示出来；
+启用双重压缩后要能看到二压的数据，否则就是黑盒」。这一版只做**可观测性**与两个日志口径
+修正，不改压缩/调度行为；历史曲线与按天汇总明确推迟。
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 主 zram 卡只有原始/压缩两个数，没有倍率 | 面板未派生，用户只能自己心算 | `status` 从同一份 `mm_stat` 派生 `ratio`/`mem_ratio`/`overhead_bytes`/`saved_bytes`/`compr_saved_bytes`；WebUI 新增「压缩收益」卡（§3.2） |
+| 启用双重压缩后看不到二压收益 | 内核不提供按算法分解的压缩计数，面板也没展示 | daemon 每轮把 `mm_stat` 增量写进 `recomp_stats`（原子写、跨重启单调）；`status.zram.recomp` 暴露轮次/有效轮次/增量/上次时间；WebUI 新增「双重压缩统计」块，只有配置了二级压缩器才显示 |
+| 健康的 daemon 日志出现 `cgroup=/(warn)` | `daemon_isolate` 的 `case` 把 `no change` 落进 `*)` 分支 | `no change` → `cgroup=/(already)`；`(warn)` 只留给真正的迁移失败。固定行保持逐字不变 |
+| watchdog 从 `apps/uid_99999` 迁回，日志却写 `from /` | sh 没有 `local`，helper 复用的全局 `_cg` 覆盖了调用者的快照 | helper 改用独立变量名（`_dci_cg`/`_dcmr_pid`/`_dcf_*`/`_dct_f`）；watchdog 迁移前快照 `_cg_before`，日志与 JSON 给 `from` 与 `now` |
+
+自测扩展（`scripts/mem_control_selftest.sh`）：压缩比数学（含 0 分母）、`recomp_stats`
+累计/跳过/跨重启/原子写、`zram.recomp` schema 与旧键名缺席、`bytes_human` 三段边界、
+`(already)` vs `(warn)` 标签、WebUI 无头渲染（`scripts/mem_control_ui_test.js`，
+真机 fixture + 空 status，无 NaN/undefined）。
+
 ## 6. 静态验证（已完成）
 
 | 检查项 | 方法 | 结果 |
@@ -660,6 +766,10 @@ CLOCK_MONOTONIC 计时。逐字证据、判别表与分层设计见
 | 打包 | `scripts/90_build_mem_control_module.sh` | ✅ v2.1.5 已重新打包（`artifacts/mem_control-v2.1.5.zip`，LF 换行、条目数校验通过） |
 | 离线自测 | `sh scripts/mem_control_selftest.sh`（临时 `MEMCTL_STATE_DIR`，不连设备、不用 adb） | ✅ `selftest: 24 passed, 0 failed`：status 合法 JSON、坏配置回落默认、`cfg-set` 范围夹取、非法算法/优先级/zstd 等级拒绝、死锁残留接管、活锁拒绝、`zram-apply` 参数校验、无 `config.env.tmp.*` 残留 |
 | 锁与原子写 | 人工审查 + 自测里并发占锁用例 | ✅ 所有写 zram/写配置的命令先在 dispatch 层 `lock_acquire`；`save_cfg`/`daemon.pid` 都是临时文件 + `mv`，失败返回非 0 |
+| 压缩比派生（v2.1.7） | 假 zram 节点 `11431452672 4069749205 4409094144` + `status`，`PY` 断言五个派生量；再来一组 `1000000 0 0` 断言 0 分母 | ✅ ratio 2.81 / mem_ratio 2.59 / overhead 339344939 / saved 7022358528 / compr_saved 7361703467；0 分母时 ratio/mem_ratio 为 `null`、saved 为 0 |
+| 二压计数（v2.1.7） | 假 zram + `MEMCTL_FAKE_RECOMP_HOOK` 让两轮 pass 产生固定增量；跳过、daemon 重启续计、原子写、`zram.recomp` schema | ✅ 见 §3.2；`last_net_bytes = last_delta_mem`，旧键名（`saved_*_bytes`/`last_net_compr_bytes`）已不存在 |
+| 字节格式（v2.1.7） | `fmt-bytes` 命令跑 0/1023/1024/1 MiB/100 MiB/1 GiB/5470876 | ✅ `0 B`/`1023 B`/`1 KiB`/`1 MiB`/`0.10 GiB`/`1.00 GiB`/`5 MiB` |
+| WebUI 无头渲染（v2.1.7） | `node scripts/mem_control_ui_test.js`（DOM stub）跑真机 fixture 与空 `{}`；`node --check` 提取的 `<script>` | ✅ 全部断言通过，无 `NaN`/`undefined`；fixture 显示 2.81×/2.59×，无二级时二压块隐藏 |
 
 ---
 
@@ -1009,7 +1119,23 @@ ps -A | grep memctl
   `u:r:ksu:s0` 写 `/sys/fs/cgroup/cgroup.procs`，迁回会失败（日志 WARN），只能等 watchdog
   重启（新进程仍可能继承原组）。次因 suspend：pass 是同步 sysfs 写且不可冻结，撞上 freeze
   阶段会中止本次挂起；`suspend_stats.failed_freeze` 与 pass 行是观测点，需要内核侧
-  wakeup source / PM notifier 才能根治（见 TODO）。
+  wakeup source / PM notifier 才能根治（见 TODO）。注意「cgroup 冻结」与「挂起冻结」不是
+  一回事：已经停在 cgroup freezer trap 里的任务会被 suspend 直接升级成 `TASK_FROZEN`，
+  不会让挂起超时；真正超时的是「在冻组里但此刻正在 CPU 上跑（R）」的任务，也就是 pass
+  子进程同步写 `recompress` 的 16–24 秒窗口。因此 `failed_freeze` 必须绑定到 pass 的
+  R 窗口来解释，`asleep>0` 才是跨过真实挂起的证据（见
+  `docs/MEMCONTROL-DAEMON-DURABILITY.md` §2.2.1）。
+- **`apps/uid_99999` 是 KSU 给 uid 0 的伪 uid landing 组**，MIUI/HyperOS 同样会整组冻结
+  （真机观测 `frozen=1 layer=apps/uid_99999`）。所以「uid 0 的 `sh` 一定安全」不成立：
+  manager 上下文、`su -c`、WebUI 按钮之外，**任何非 crond 的 spawn 都可能落进会被冻的组**。
+  自迁 root cgroup 是主路径（daemon 启动即迁），watchdog 只是「迁出后又被挪回/冻住」的
+  恢复手段，而且 watchdog 自己也可能被冻。
+- **二压收益不能与主卡数字混算**：`recomp_stats` 是 daemon 逐轮 `mm_stat` 增量累加，内核
+  不提供按算法分解的计数，`class_stats` 也不按算法分；有效轮次累计不含负值轮次与并发增长，
+  不等于当前实际节省，也换不出「二压相对单主算法的比值」。
+- **`asleep_s` 需要一次真实挂起**：插着 USB 时 `a600000.dwc3` 在 prepare 阶段 EBUSY 会拒绝
+  s2idle，`asleep_s` 恒为 0——这是环境限制，不是回归；判断跨没跨挂起要用
+  `/sys/power/suspend_stats` 的计数增量。
 - **watchdog 依赖 busybox crond**：`service.sh` 找不到 busybox 时退化为 300 秒 `setsid sh`
   后台循环，语义相同但更耗电；crond 注册在每次开机只做一次（`$STATE_DIR/watchdog.boot`
   记录 boot_id），注册失败只记日志。
