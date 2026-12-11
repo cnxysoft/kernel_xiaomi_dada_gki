@@ -1,6 +1,6 @@
 # 仓库现状
 
-最后更新：2026-12-11 03:00（+0800）。这份文件是**当前状态**，不是历史记录；
+最后更新：2026-12-11 10:45（+0800）。这份文件是**当前状态**，不是历史记录；
 需要历史请看 git log 与各专题文档（`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、
 `docs/EXTENSIONS.md`、`docs/KPM-LKM.md`、`docs/KPM-HOST-MODULE.md`、
 `docs/mem-control-module.md`、`docs/MEMCOMP-6.6-BACKPORT.md`、
@@ -8,7 +8,7 @@
 
 ## 1. 一句话
 
-主线（`origin/main` = **`e529c14`**）在 441abf5（memcomp + 内建 zram 共存基线）
+主线（`origin/main` = **`85f1a49`**）在 441abf5（memcomp + 内建 zram 共存基线）
 之上合入了 memcomp parity 修复 0007–0012（含上游迁移 hook 与脏 swapcache 重压缩），
 以及**本轮最重要的修复**：vendor `arch/arm64/lib/memcmp.S` 里一段未受
 `kernel_neon_begin()/kernel_neon_end()` 保护的 NEON 循环被删除（`patches/vendor/0012`）。
@@ -37,6 +37,8 @@
 | `91d0417` | **合入 main**：memcomp parity 修复 0007–0010（5 文件 +236/−3） |
 | `ad2ab76` | vendor `arch/arm64/lib/memcmp.S` 删除未保护 NEON 循环（composer 崩溃根因，0012） |
 | `e529c14` | **合入 main**：0012 + `70_verify.sh` 断言 `memcmp.o` SIMD=0（并打印 objdump 路径） |
+| `ce99ae9` | **合入 main**：`modules/kpm-host`（开机自动加载管理器自带 KPM 宿主 ko，ko 不入库） |
+| `85f1a49` | **合入 main**：`scripts/ota-keep-kernel.sh` + `docs/OTA-KEEP-KERNEL.md`（OTA 保住内核） |
 
 ## 3. 设备现状（USB `82481a60`，小米 15 / dada）
 
@@ -59,8 +61,10 @@
 
 | 分支 | 状态 |
 | --- | --- |
-| `main` = `e529c14` | 可刷主线；含 0007–0012 parity 修复与 arm64 memcmp NEON 修复；memcomp 默认关闭 |
+| `main` = `85f1a49` | 可刷主线；含 0007–0012 parity 修复、arm64 memcmp NEON 修复、kpm-host 模块与 OTA 工具；memcomp 默认关闭 |
 | `fix/arm64-memcmp-no-neon` @ `e529c14` | 已合 main（0012） |
+| `feat/kpm-host-module` @ `b84ad3f` | 已合 main（`ce99ae9`） |
+| `feat/ota-keep-kernel` @ `cce584f` | 已合 main（`85f1a49`） |
 | `fix/memcomp-migrate-hook` @ `5e5cedd` | 已合 main |
 | `fix/memcomp-zap-and-mglru` @ `9f114d1` | 已合 main |
 | `fix/memcomp-incompressible-off-main` @ `c77239a` | 已合 main |
