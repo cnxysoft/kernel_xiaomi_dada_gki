@@ -1,15 +1,19 @@
 # 仓库现状
 
-最后更新：2026-12-11 10:45（+0800）。这份文件是**当前状态**，不是历史记录；
+最后更新：2026-12-11 17:30（+0800）。这份文件是**当前状态**，不是历史记录；
 需要历史请看 git log 与各专题文档（`docs/BOOT_FROM_PARTITION_ROOTCAUSE.md`、
 `docs/EXTENSIONS.md`、`docs/KPM-LKM.md`、`docs/KPM-HOST-MODULE.md`、
 `docs/mem-control-module.md`、`docs/MEMCOMP-6.6-BACKPORT.md`、
-`docs/MEMCOMP-WRITEBACK-PLAN.md`、`docs/OTA-KEEP-KERNEL.md`、`docs/LZ4-STACK.md`）。
+`docs/OTA-KEEP-KERNEL.md`、`docs/LZ4-STACK.md`）。回写专题的两份文档
+（`docs/MEMCOMP-WRITEBACK-PLAN.md`、`docs/MEMCOMP-WRITEBACK-DEVICE.md`）目前只在
+`feat/memcomp-wb` 分支上，未合 main。
 
 ## 1. 一句话
 
-主线（`origin/main` = **`85f1a49`**）在 441abf5（memcomp + 内建 zram 共存基线）
+主线（`origin/main` = **`ee9bc61`**）在 441abf5（memcomp + 内建 zram 共存基线）
 之上合入了 memcomp parity 修复 0007–0012（含上游迁移 hook 与脏 swapcache 重压缩），
+**0013–0016**（A10 shmem 反向回退、A7 UFFDIO_MOVE 专属性、A9 reclaim ctx 预检、
+A11 hmm 路径），
 以及**本轮最重要的修复**：vendor `arch/arm64/lib/memcmp.S` 里一段未受
 `kernel_neon_begin()/kernel_neon_end()` 保护的 NEON 循环被删除（`patches/vendor/0012`）。
 这段 vendor 底座缺陷会在深压 + 缺页/直接回收时**静默清零用户态 FPSIMD 寄存器 q0–q5**，
@@ -39,6 +43,8 @@
 | `e529c14` | **合入 main**：0012 + `70_verify.sh` 断言 `memcmp.o` SIMD=0（并打印 objdump 路径） |
 | `ce99ae9` | **合入 main**：`modules/kpm-host`（开机自动加载管理器自带 KPM 宿主 ko，ko 不入库） |
 | `85f1a49` | **合入 main**：`scripts/ota-keep-kernel.sh` + `docs/OTA-KEEP-KERNEL.md`（OTA 保住内核） |
+| `59d486b` | 0013–0016：A10 shmem 反向回退重试、A7 UFFDIO_MOVE 专属性、A9 reclaim ctx 预检、A11 hmm fault |
+| `ee9bc61` | **合入 main**：0013–0016（4 补丁 + `35_apply_memcomp.sh` 依赖与判别性检查；仅编译/静态验证） |
 
 ## 3. 设备现状（USB `82481a60`，小米 15 / dada）
 
@@ -49,9 +55,9 @@
 | 启动 | `boot_completed=1`、slot `_a`、green |
 | root | `su -c id` = `uid=0 u:r=ksu:s0`（SukiSU 3.0.0，uapi 6） |
 | zram | 内建 zram0 16 GiB swap（priority −2），默认压缩器 `lz4kd` |
-| memcomp | 运行时 `compressor=zstd`，开机基线 `evictions 4081 / refaults 103`（≈2.5%，旧内核约 71%） |
+| memcomp | **未加载**（当前默认内核无 memcomp；共存版镜像已验过可启动，只在灰度实验里用） |
 | KPM | `kpm_host` 模块开机加载管理器自带宿主模块；`ksud kpm version` = `kver=06067f kpver=000100` |
-| Mem Control | v2.1.5；检测到内核变动后已按设计回默认（`ENABLED=0`，`KERNEL_ID` 已指向新内核） |
+| Mem Control | v2.1.6（自迁 root cgroup + watchdog + 到期即跑）；v2.1.7 已构建（`artifacts/mem_control-v2.1.7.zip`）但**未装机** |
 | 回滚镜像 | `artifacts/boot_a-backup-before-migrate.img`（sha256 `0d260c0b…`，= 09:42/13:01 事故内核）；更早的 `artifacts/boot_a-backup-before-memcomp.img`（`09529009…`） |
 
 `fastboot boot <img>` 在小米 15 上可用：试引导危险镜像不会写 flash，挂住后
@@ -61,7 +67,8 @@
 
 | 分支 | 状态 |
 | --- | --- |
-| `main` = `85f1a49` | 可刷主线；含 0007–0012 parity 修复、arm64 memcmp NEON 修复、kpm-host 模块与 OTA 工具；memcomp 默认关闭 |
+| `main` = `ee9bc61` | 可刷主线；含 0007–0016 parity 修复、arm64 memcmp NEON 修复、kpm-host 模块与 OTA 工具；memcomp 默认关闭 |
+| `fix/memcomp-remaining-parity` @ `59d486b` | 已合 main（0013–0016） |
 | `fix/arm64-memcmp-no-neon` @ `e529c14` | 已合 main（0012） |
 | `feat/kpm-host-module` @ `b84ad3f` | 已合 main（`ce99ae9`） |
 | `feat/ota-keep-kernel` @ `cce584f` | 已合 main（`85f1a49`） |
@@ -72,10 +79,8 @@
 | `feat/memcomp-zram` @ `9265dcd` | memcomp+zram 共存基线，已合 main |
 | `feat/memcomp-wb` | 上游 v1-0007 回写路线；S0/S1/S2 QEMU 取证完成，真机未验 |
 | `feat/memcomp-wb-bespoke` @ `7673fbe` | 自研块设备回写原型，**已归档**（`docs/archive/memcomp-wb-bespoke/`） |
-| `feat/kpm-host-module` @ `b84ad3f` | KPM 宿主模块（从管理器 APK 取 ko，开机加载）；未合 main |
 | `feat/kpm-lkm` @ `5c55c1d` | 自研 KP LKM 线冻结（stage=7 干净返回、=8 硬挂；管理器宿主模块路线已可用） |
 | `feat/kpm-sample` @ `8dc1179` | `.kpm` 样本与社区样本 |
-| `feat/ota-keep-kernel` @ `cce584f` | OTA 保留内核工具（真机 stage/restore 验过，未合 main） |
 | `feat/zram-multicomp` @ `3bf5036` | 已退役（能力进 main、运行期由 Mem Control 管理） |
 
 ## 5. 已验证
@@ -111,13 +116,18 @@
 1. **composer 崩溃已修并上机**：vendor memcmp NEON 缺陷（§5）已修、合 main、默认修复版已刷 boot_a；
    真机 memcomp 修复版 60 万次 `qreg2` 0 命中。剩余：默认修复版本身尚未复跑 `qreg2`（同类修复、置信度高但未实测），
    历史上 QQ `Scudo invalid chunk state`、keymint `Broken pipe`、system_server 连崩很可能同源，可观察是否消失。
-2. **parity 剩余项未修**：A4（`mapping==NULL` release 钩子）、A2（脏 swapcache 重压缩）、
-   A10（shmem 反向回退）、A7（UFFDIO_MOVE 专属性）、A9（reclaim ctx 预检）、A11（hmm 路径）。
+2. **0013–0016 只有编译/静态证据**：A10（`shmem_writepage` swap 路径失败时改为重试
+   memcomp store，不再把新 folio 标脏）、A7（`UFFDIO_MOVE` 在大 folio 上改用被移动页判
+   `PageAnonExclusive()`）、A9（`shrink_folio_list()` 预检预留槽）、A11（`hmm_vma_handle_pte()`
+   对 memcomp entry 走 fault 而非迁移）已合 main（`ee9bc61`）；`scripts/35_apply_memcomp.sh`
+   的判别性检查会在下一次 memcomp 构建时证明补丁真的在树里，但**还没有 QEMU 臂和真机数据**。
 3. **memcomp 回写**：`feat/memcomp-wb` 按上游 v1-0007 packed swap 路线；S0/S1/S2 QEMU 取证完成，
    真机未验（需专用 `/data` swapfile + Enforcing 权限核实）。
 4. **KPM M4**：自研 LKM shim 在调用 KPM init 前冻住；管理器宿主模块路线已可用，自研线冻结。
-5. `feat/kpm-host-module`、`feat/ota-keep-kernel` 未合 main。
+5. **memcomp 回写真机灰度**：用户已批准用 `fastboot boot`（不写 flash）跑 2 小时；
+   runbook 见 `feat/memcomp-wb` 的 `docs/MEMCOMP-WRITEBACK-DEVICE.md`，需先把 main 合进该分支。
 6. Mem Control 算法 chip 排布是已知 TODO（`docs/mem-control-module.md §9`）。
+7. Mem Control v2.1.7 面板未装机（等唤醒源排查结束后再排）。
 
 ## 7. CI 参考
 
