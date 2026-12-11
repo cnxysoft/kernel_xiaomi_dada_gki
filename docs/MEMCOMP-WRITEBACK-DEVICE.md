@@ -202,3 +202,47 @@ rm -f /data/local/tmp/memcomp-swap
   悬空（R13）。
 - 上游未移植：feedback/gate/预算控制器、delayed drain worker、`vmscan` 高压
   判定、defrag（§13.5）。因此**不要**期待它在真实内存压力下自动工作。
+
+## 8. 首次真机 smoke（2026-12-11，`fastboot boot`，非破坏性）
+
+镜像 `2f40061c6c…`（`1ae3b883@feat/memcomp-wb`，header v4 + AVB OK，memcomp 共存变体）。
+三次跑，共 14 个静态 aarch64 校验器、约 12 GiB 匿名页：
+
+| 跑 | 场景 | 结果 |
+| --- | --- | --- |
+| 1 | 10×1 GiB 有机压力，6 次 trigger | `settled +5867` 页、swapfile `Used 5,236 KB`；10/10 `OK`；teardown `swapoff` 读回 `read_io=5867` |
+| 2 | 2×512 MiB 全量 pageout，verify 紧跟 | `settled +21955`、`payload_reads +260,013`、`read_io +31` ⇒ 校验读的是池（**时序竞态，负结果**） |
+| 3 | 2×512 MiB，`PAGEOUT_AT=20` + 12 次 trigger 后再 verify | `settled +48870`、**`read_io +3528`（14 MB 从 swapfile 真实读回）**、2/2 `OK` |
+
+三次全程 `write_errors=0`、`read_errors=0`、`bad_pages=0`；teardown 后 `/proc/swaps`
+只剩 zram0。**读回路径**由跑 3 证明：缺页确实从 swapfile 取回且数据正确。
+
+### 8.1 真机才能发现的坑
+
+1. **`/data/local/tmp` 是 noexec**：脚本只能 `sh /data/local/tmp/xxx.sh` 调，
+   直接执行会 `Permission denied`。
+2. **`wb_type` 只能按行号推**：`/proc/swaps` 的 `$2` 对文件 swap 是 `file`，不是
+   类型号。`/proc/swaps` 按 `swap_info[]` 序号列出，所以**取数据行行号 − 1**
+   （header 是第 1 行）：zram0 = 0，swapfile = 1。写完必须复查 `state enabled`。
+3. **`MADV_PAGEOUT` 是 21**（24 是 `MADV_DONTNEED_LOCKED`）——用错会变成"丢弃+重缺页"，
+   校验大面积失配但 `pswpout` 不动。
+4. `settled/staged/read_io/swapoff_entries` 都是**开机累计**计数，teardown 不归零，
+   比较只能取区间增量；`swapoff_fail` 是 swapoff 走查被 `-EINTR` 打断的**重试次数**，
+   不是坏页数（本次 15624→36710 全程零错误）。
+
+### 8.2 关键 sysfs 观测（本轮实测）
+
+- 写入成功：`block_written_bytes` 增长 + swapfile `Used` 增长 + dmesg
+  `Adding 2097148k swap on /data/local/tmp/memcomp-swap … SS`。
+- 读回成功：`read_io` 增长、`read_errors` 不动；`read_cached` 增长说明命中池缓存。
+- 禁用：`echo none > wb_type` → `state disabled` → `swapoff` → `rm`，一次干净。
+
+### 8.3 soak 命令（2 h，待窗口）
+
+```sh
+su -c 'WORKERS=8 MIB=1024 SLEEP=7500 TRIGGERS=120 CHUNK=4096 INTERVAL=60 \
+       sh /data/local/tmp/wb-device-test.sh all'
+```
+
+判据：`RESULT: PASS`、`bad_pages=0`、`read_io` 增量 > 0、`write_errors/read_errors=0`、
+teardown 后 `swapoff` 成功且 `/proc/swaps` 无残留。
