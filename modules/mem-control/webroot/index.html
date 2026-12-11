@@ -387,6 +387,51 @@
     </div>
   </div>
 
+  <!-- zram 压缩收益（v2.1.7） -->
+  <div class="card">
+    <div class="card-head">
+      <div class="card-title">压缩收益</div>
+      <span class="badge info" id="ratioBadge">--</span>
+    </div>
+
+    <div class="grid3">
+      <div class="metric">
+        <div class="k">原始数据</div>
+        <div class="v" id="zmOrig">--</div>
+        <div class="s" id="zmOrigSub">orig_data_size</div>
+      </div>
+      <div class="metric">
+        <div class="k">压缩后</div>
+        <div class="v" id="zmCompr">--</div>
+        <div class="s" id="zmComprSub">compr_data_size</div>
+      </div>
+      <div class="metric">
+        <div class="k">压缩比</div>
+        <div class="v" id="zmRatio">--</div>
+        <div class="s" id="zmRatioSub">原始 ÷ 压缩后</div>
+      </div>
+      <div class="metric">
+        <div class="k">实际占用</div>
+        <div class="v" id="zmUsed">--</div>
+        <div class="s" id="zmUsedSub">含索引/元数据</div>
+      </div>
+      <div class="metric">
+        <div class="k">实际倍率</div>
+        <div class="v" id="zmMemRatio">--</div>
+        <div class="s" id="zmMemRatioSub">原始 ÷ 实际占用</div>
+      </div>
+      <div class="metric">
+        <div class="k">当前实际节省</div>
+        <div class="v" id="zmSaved">--</div>
+        <div class="s" id="zmSavedSub">原始 − 实际占用</div>
+      </div>
+    </div>
+
+    <div class="info-box" style="margin-bottom:0;">
+      比值取自同一时刻的 <b>mm_stat</b>；实际占用包含 zram 索引/元数据，所以实际倍率低于压缩比。不同时刻取到的比例不可直接比较。
+    </div>
+  </div>
+
   <!-- WSF 锁定 -->
   <div class="card">
     <div class="card-head">
@@ -559,6 +604,55 @@
       </div>
     </div>
 
+    <!-- v2.1.7: 双重压缩统计。只在配置了二级压缩器时显示；内核不提供按算法
+         分解的计数，所以全部数值是 daemon 逐轮 pass 实测增量的累加。 -->
+    <div class="sect hidden" id="recompStatsBox">
+      <div class="subhead">双重压缩统计<span class="hint">daemon 逐轮实测</span></div>
+
+      <div class="stat-line">
+        <span>二级算法 <b id="rsAlgo">--</b></span>
+        <span>priority <b id="rsPrio">--</b></span>
+        <span>idle <b id="rsIdle">--</b></span>
+        <span>阈值 <b id="rsThresh">--</b></span>
+        <span>周期 <b id="rsInterval">--</b></span>
+      </div>
+
+      <div class="grid3">
+        <div class="metric">
+          <div class="k">累计重压次数</div>
+          <div class="v" id="rsPasses">--</div>
+          <div class="s" id="rsPassesSub">daemon 实际执行的轮数</div>
+        </div>
+        <div class="metric">
+          <div class="k">有效轮次累计</div>
+          <div class="v" id="rsEffective">--</div>
+          <div class="s" id="rsEffectiveSub">无收益轮次不计入</div>
+        </div>
+        <div class="metric">
+          <div class="k">本轮净变化</div>
+          <div class="v" id="rsNet">--</div>
+          <div class="s" id="rsNetSub">正 = 净增 · 负 = 净省</div>
+        </div>
+      </div>
+
+      <div class="stat-line">
+        <span>上轮 Δ原始 <b id="rsDOrig">--</b></span>
+        <span>Δ压缩后 <b id="rsDCompr">--</b></span>
+        <span>Δ实际占用 <b id="rsDMem">--</b></span>
+      </div>
+
+      <div class="stat-line" style="margin-bottom:0;">
+        <span id="rsLastPass">上次压缩 --</span>
+        <span id="rsAsleep">睡眠 --</span>
+        <span id="rsDur">耗时 --</span>
+        <span id="rsReason">--</span>
+      </div>
+
+      <div class="info-box" style="margin-bottom:0;">
+        二压节省 = daemon 逐轮实测增量累加，内核不提供按算法分解的计数；不含负值轮次与并发增长，不代表当前实际节省。
+      </div>
+    </div>
+
     <div class="warn-box" id="zramPendingNote">
       ⚠️ 已保存的压缩器组合与内核当前生效值不一致：zram 里已有的页面仍用旧算法，需要「切换并重置」才会全部生效（会丢弃现有 swap 内容）。
     </div>
@@ -648,7 +742,7 @@
   </div>
 
   <div class="foot">
-    Mem Control v2.1.6 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
+    Mem Control v2.1.7 · 零后台常驻进程（冷页重压缩 daemon 仅在配置二级压缩器时运行）<br />
     WSF 锁：写入静默成功、内核值保持锁定、随时可解锁 · 应用即持久化，取消即还原
   </div>
 </div>
@@ -737,6 +831,180 @@
   function bytesToGiB(b) {
     const g = (Number(b) || 0) / 1073741824;
     return g >= 1 ? g.toFixed(2) + " GiB" : ((Number(b) || 0) / 1048576).toFixed(0) + " MiB";
+  }
+
+  // ---- v2.1.7：压缩收益与双重压缩统计 ---------------------------------
+  // 自适应格式：<100 MiB 用整数 MiB（该量级下两位小数没有信息量），
+  // 100 MiB–1 GiB 和 ≥1 GiB 都用两位小数 GiB，更小的值才用 B/KiB。
+  function fmtBytes(v) {
+    if (v === null || v === undefined || v === "") return "--";
+    const n = Number(v);
+    if (!isFinite(n)) return "--";
+    const sign = n < 0 ? "-" : "";
+    const a = Math.abs(n);
+    if (a < 1024) return sign + Math.round(a) + " B";
+    if (a < 1048576) return sign + Math.round(a / 1024) + " KiB";
+    if (a < 104857600) return sign + Math.round(a / 1048576) + " MiB";
+    return sign + (a / 1073741824).toFixed(2) + " GiB";
+  }
+  function numOrNull(v) {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+  function fmtRatio(v) {
+    const n = numOrNull(v);
+    if (n === null || n <= 0) return "--";
+    return "×" + n.toFixed(2);
+  }
+  // 带符号字节数：0 显示 0 B，正数显式带「+」；只有缺值才显示 "--"。
+  function fmtSignedBytes(v) {
+    const n = numOrNull(v);
+    if (n === null) return "--";
+    if (n === 0) return "0 B";
+    return (n > 0 ? "+" : "") + fmtBytes(n);
+  }
+  function fmtAgo(sec) {
+    const n = numOrNull(sec);
+    if (n === null || n < 0) return "--";
+    if (n < 60) return Math.round(n) + " 秒前";
+    if (n < 3600) return Math.round(n / 60) + " 分钟前";
+    if (n < 86400) return (n / 3600).toFixed(1) + " 小时前";
+    return Math.round(n / 86400) + " 天前";
+  }
+  function fmtDuration(sec) {
+    const n = numOrNull(sec);
+    if (n === null) return "--";
+    return n < 60 ? n.toFixed(1) + "s" : Math.round(n / 60) + "m";
+  }
+  const RECOMP_REASONS = {
+    initial: "首轮",
+    deadline: "到期即跑",
+    deferred: "唤醒后补跑",
+    resume: "唤醒后续跑",
+  };
+  function setText(id, text) {
+    const el = $(id);
+    if (el) el.textContent = text;
+  }
+
+  // 存量：六个数字全部来自 status 的同一次内核读取。旧版 status（v2.1.6）
+  // 没有 ratio/mem_ratio/... 冗余字段，这里按原始字节自己算，老数据照样显示。
+  function renderRatio(st) {
+    const zr = (st && st.zram) || {};
+    const present = Number(zr.present) === 1;
+    const orig = numOrNull(zr.orig_data_size);
+    const compr = numOrNull(zr.compr_data_size);
+    const used = numOrNull(zr.mem_used_total);
+    let ratio = numOrNull(zr.ratio);
+    let memRatio = numOrNull(zr.mem_ratio);
+    let overhead = numOrNull(zr.overhead_bytes);
+    let saved = numOrNull(zr.saved_bytes);
+    if (present) {
+      if (ratio === null && orig !== null && compr) ratio = orig / compr;
+      if (memRatio === null && orig !== null && used) memRatio = orig / used;
+      if (overhead === null && used !== null && compr !== null) overhead = Math.max(0, used - compr);
+      if (saved === null && orig !== null && used !== null && orig > 0 && used > 0) {
+        saved = Math.max(0, orig - used);
+      }
+    }
+    setText("zmOrig", present ? fmtBytes(orig) : "--");
+    setText("zmCompr", present ? fmtBytes(compr) : "--");
+    setText("zmUsed", present ? fmtBytes(used) : "--");
+    setText("zmRatio", present ? fmtRatio(ratio) : "--");
+    setText("zmMemRatio", present ? fmtRatio(memRatio) : "--");
+    setText("zmSaved", present ? fmtBytes(saved) : "--");
+    setText("zmOrigSub", present ? "orig_data_size" : "--");
+    setText("zmComprSub", present && overhead !== null ? `索引/元数据 ${fmtBytes(overhead)}` : "compr_data_size");
+    setText("zmUsedSub", present ? "mem_used_total（含索引）" : "mem_used_total");
+    setText("zmRatioSub", present && memRatio !== null ? `实际倍率 ${fmtRatio(memRatio)}` : "原始 ÷ 压缩后");
+    setText("zmSavedSub", present && overhead !== null
+      ? `原始 − 实际占用（索引 ${fmtBytes(overhead)}）`
+      : "原始 − 实际占用");
+    const badge = $("ratioBadge");
+    if (badge) {
+      if (!present) {
+        badge.textContent = "未启用";
+        badge.className = "badge off";
+      } else if (ratio === null) {
+        badge.textContent = "暂无数据";
+        badge.className = "badge off";
+      } else {
+        badge.textContent = "压缩比 " + fmtRatio(ratio);
+        badge.className = "badge info";
+      }
+    }
+  }
+
+  // 流量：只在配置了二级压缩器时显示。所有数值都是 daemon 逐轮 pass 实测增量
+  // 的累加，内核不提供按算法分解的计数；存量的基准是 orig − mem_used_total，
+  // 所以这里的「净变化」用 mem_used_total 的增量，两个数才在同一个坐标系里。
+  function renderRecomp(st) {
+    const zr = (st && st.zram) || {};
+    const rc = zr.recomp || {};
+    const cfg = (st && st.config) || {};
+    const box = $("recompStatsBox");
+    if (!box) return;
+    // 二级压缩器是否配置：新版看 recomp，旧版 status 只看得到已注册的二级。
+    const algo2 = rc.secondary || cfg.zram_algo2 || zr.secondary_active || "";
+    box.classList.toggle("hidden", !algo2);
+    if (!algo2) return;
+
+    // 新版 status 里这些字段一定有；旧版按 config 兜底，保证 fixture 也有数值。
+    const pick = (a, b) => {
+      const na = numOrNull(a);
+      return na !== null ? na : numOrNull(b);
+    };
+    const prio = pick(rc.prio, pick(zr.secondary_active_prio, cfg.zram_algo2_prio));
+    const idle = pick(rc.idle, cfg.recomp_idle);
+    const thresh = pick(rc.thresh, cfg.recomp_thresh);
+    const interval = pick(rc.interval, cfg.recomp_interval);
+    const passes = numOrNull(rc.passes);
+    const effPasses = numOrNull(rc.effective_passes);
+    const effMem = numOrNull(rc.effective_saved_mem_bytes);
+    const net = numOrNull(rc.last_net_bytes);
+    const hasPass = passes !== null && passes > 0;
+
+    setText("rsAlgo", algo2);
+    setText("rsPrio", prio === null ? "--" : String(prio));
+    setText("rsIdle", idle === null ? "--" : idle + "s");
+    setText("rsThresh", thresh === null ? "--" : fmtBytes(thresh));
+    setText("rsInterval", interval === null ? "--" : interval + "s");
+
+    setText("rsPasses", passes === null ? "--" : Math.round(passes) + " 次");
+    setText("rsPassesSub", "daemon 实际执行的轮数");
+    setText("rsEffective", effMem === null ? "--" : fmtBytes(effMem));
+    setText("rsEffectiveSub", effPasses === null
+      ? "无收益轮次不计入"
+      : `有效轮次累计（${Math.round(effPasses)} 轮）`);
+
+    const netEl = $("rsNet");
+    if (!hasPass || net === null) {
+      setText("rsNet", "--");
+      setText("rsNetSub", "还没有跑过 pass");
+      if (netEl) netEl.style.color = "";
+    } else {
+      const tag = net < 0 ? "（净省）" : net > 0 ? "（净增）" : "（无变化）";
+      setText("rsNet", fmtSignedBytes(net) + tag);
+      if (netEl) netEl.style.color = net < 0 ? "var(--green)" : net > 0 ? "var(--amber)" : "";
+      setText("rsNetSub", net > 0 ? "含索引与并发分配，可能为正" : "正 = 净增 · 负 = 净省");
+    }
+
+    setText("rsDOrig", hasPass ? fmtSignedBytes(numOrNull(rc.last_delta_orig)) : "--");
+    setText("rsDCompr", hasPass ? fmtSignedBytes(numOrNull(rc.last_delta_compr)) : "--");
+    setText("rsDMem", hasPass ? fmtSignedBytes(numOrNull(rc.last_delta_mem)) : "--");
+
+    const ago = numOrNull(rc.last_pass_ago_s);
+    setText("rsLastPass", "上次压缩 " + (ago === null || ago < 0 ? "--" : fmtAgo(ago)));
+    setText("rsAsleep", "睡眠 " + (hasPass ? fmtDuration(numOrNull(rc.last_asleep_s)) : "--"));
+    setText("rsDur", "耗时 " + (hasPass ? fmtDuration(numOrNull(rc.last_dur_s)) : "--"));
+    const reason = RECOMP_REASONS[String(rc.last_reason || "")];
+    setText("rsReason", "触发 " + (hasPass && reason ? reason : "--"));
+  }
+
+  function renderStats(st) {
+    renderRatio(st);
+    renderRecomp(st);
   }
 
   // The algorithm the user picked in the UI, and the level they picked.
@@ -1118,6 +1386,7 @@
 
     try { renderLevels(st); } catch (e) { console.error("renderLevels", e); }
     try { renderMemcomp(st); } catch (e) { console.error("renderMemcomp", e); }
+    try { renderStats(st); } catch (e) { console.error("renderStats", e); }
 
     if (syncControls && st.config) {
       $("wsfSlider").value = Math.min(400, Math.max(10, finiteOr(st.config.wsf, 150)));

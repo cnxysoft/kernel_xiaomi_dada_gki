@@ -175,15 +175,32 @@ check_ok "a stale lock is taken over" cfg-set recomp_thresh 8192
 [ -d "$STATE/lock" ] && bad "the lock directory survived a successful run" ||
 	ok "the lock directory is removed after the run"
 
-# A lock held by a live memctl-like process must be refused.
+# A lock held by a live memctl-like process must be refused.  The owner is
+# recognised by /proc/<pid>/cmdline; some hosts (Windows/MSYS sh) exec the
+# last command and lose the "memctl.sh" argv entry, so probe that first and
+# skip only when this host cannot expose it.
 sh -c 'sleep 30' memctl.sh >/dev/null 2>&1 &
-_holder=$!
-mkdir -p "$STATE/lock"
-printf '%s\n%s\n' "$_holder" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)" >"$STATE/lock/owner"
-check_fail "a live lock refuses a second command" "another memctl" cfg-set recomp_thresh 4096
-kill "$_holder" 2>/dev/null
-wait "$_holder" 2>/dev/null
-rm -rf "$STATE/lock"
+_probe=$!
+sleep 1
+_probe_cmd=$(tr '\0' ' ' <"/proc/$_probe/cmdline" 2>/dev/null)
+kill "$_probe" 2>/dev/null
+wait "$_probe" 2>/dev/null
+case "$_probe_cmd" in
+*memctl.sh*)
+	sh -c 'sleep 30' memctl.sh >/dev/null 2>&1 &
+	_holder=$!
+	mkdir -p "$STATE/lock"
+	printf '%s\n%s\n' "$_holder" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)" >"$STATE/lock/owner"
+	check_fail "a live lock refuses a second command" "another memctl" cfg-set recomp_thresh 4096
+	kill "$_holder" 2>/dev/null
+	wait "$_holder" 2>/dev/null
+	rm -rf "$STATE/lock"
+	;;
+*)
+	echo "skip - a live lock refuses a second command (this host loses the memctl.sh argv in /proc/<pid>/cmdline)"
+	rm -rf "$STATE/lock"
+	;;
+esac
 
 echo "== zram argument checks (no device needed) =="
 check_fail "zram-apply rejects a bad name" "invalid" zram-apply 'a/b' 0
@@ -466,6 +483,337 @@ else
 fi
 kill "$_LOOP_SHELL" 2>/dev/null
 wait "$_LOOP_SHELL" 2>/dev/null
+
+# ---------------------------------------------------------------------------
+# v2.1.7: compression ratio, dual-compression counters, isolation label.
+# ---------------------------------------------------------------------------
+
+echo "== bytes_human (v2.1.7 format) =="
+run fmt-bytes 0 1023 1024 1048576 104857600 1073741824 5470876
+_expect='0 B
+1023 B
+1 KiB
+1 MiB
+0.10 GiB
+1.00 GiB
+5 MiB'
+if [ "$OUT" = "$_expect" ]; then
+	ok "bytes_human uses the adaptive B/KiB/MiB/GiB bands"
+else
+	bad "bytes_human format changed: $(printf '%s' "$OUT" | tr '\n' '|')"
+fi
+
+echo "== compression ratio fields (v2.1.7) =="
+# Every derived number comes from this one mm_stat snapshot, so the ratios
+# below are exactly the arithmetic of these three counters.
+RRATIO="$TMP/ratio"
+RSTATE="$RRATIO/state"
+RZ="$RRATIO/zram0"
+mkdir -p "$RSTATE" "$RZ"
+printf '11431452672 4069749205 4409094144 0 0 0\n' >"$RZ/mm_stat"
+: >"$RZ/idle"
+OUT=$(MEMCTL_STATE_DIR="$RSTATE" MEMCTL_ZRAM_DEV="$RZ" MEMCTL_KICK_DISABLE=1 \
+	sh "$CTL" status 2>"$TMP/stderr")
+RC=$?
+if [ "$RC" = "0" ] && json_valid "$OUT"; then
+	ok "status on a populated zram node is valid JSON"
+else
+	bad "status on a populated zram node failed (rc=$RC, out=$OUT)"
+fi
+if [ -n "$PY" ]; then
+	printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+z = json.load(sys.stdin)["zram"]
+o, c, m = 11431452672, 4069749205, 4409094144
+assert z["ratio"] == round(o / c, 2), z
+assert z["mem_ratio"] == round(o / m, 2), z
+assert z["overhead_bytes"] == max(0, m - c), z
+assert z["saved_bytes"] == max(0, o - m), z
+assert z["compr_saved_bytes"] == max(0, o - c), z
+' >/dev/null 2>&1 && ok "ratio/mem_ratio/overhead/saved match the mm_stat arithmetic" ||
+		bad "the derived ratio fields are wrong: $OUT"
+else
+	case "$OUT" in
+	*'"ratio": 2.81'*'"mem_ratio": 2.59'*) ok "ratio/mem_ratio are derived from mm_stat" ;;
+	*) bad "ratio fields are missing: $OUT" ;;
+	esac
+fi
+
+# A zero denominator must be reported as null, never as a made-up ratio.
+printf '1000000 0 0 0 0 0\n' >"$RZ/mm_stat"
+OUT=$(MEMCTL_STATE_DIR="$RSTATE" MEMCTL_ZRAM_DEV="$RZ" MEMCTL_KICK_DISABLE=1 \
+	sh "$CTL" status 2>/dev/null)
+if [ -n "$PY" ]; then
+	printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+z = json.load(sys.stdin)["zram"]
+assert z["ratio"] is None, z
+assert z["mem_ratio"] is None, z
+assert z["saved_bytes"] == 0 and z["overhead_bytes"] == 0, z
+' >/dev/null 2>&1 && ok "a zero denominator reports null instead of a ratio" ||
+		bad "a zero denominator is not reported as null: $OUT"
+else
+	case "$OUT" in
+	*'"ratio": null'*) ok "a zero denominator reports null" ;;
+	*) bad "a zero denominator is not null: $OUT" ;;
+	esac
+fi
+printf '11431452672 4069749205 4409094144 0 0 0\n' >"$RZ/mm_stat"
+
+echo "== recomp counters: only a real pass is counted (v2.1.7) =="
+RDIR="$TMP/recomp"
+RSTATE="$RDIR/state"
+RZ="$RDIR/zram0"
+mkdir -p "$RSTATE" "$RZ"
+printf '1000000 2000000 5000000 0 0 0\n' >"$RZ/mm_stat"
+: >"$RZ/idle"
+# The fake kernel rewrites mm_stat between the pass' two reads: 500 kB moved to
+# the secondary compressor (-500000 compr, -1000000 mem_used).
+cat >"$RDIR/hook.sh" <<'EOH'
+#!/bin/sh
+printf '1000000 1500000 4000000 0 0 0\n' >"$1"
+EOH
+cat >"$RSTATE/config.env" <<'EOC'
+ENABLED='0'
+ZRAM_ALGO='lz4kd'
+ZRAM_ALGO2='zstd'
+ZRAM_ALGO2_PRIO='1'
+RECOMP_IDLE='1800'
+RECOMP_THRESH='2048'
+RECOMP_INTERVAL='60'
+EOC
+stats_get() {
+	sed -n "s/^$2='\(.*\)'$/\1/p" "$1" 2>/dev/null | tail -n1
+}
+start_pass_daemon() {
+	MEMCTL_STATE_DIR="$RSTATE" MEMCTL_ZRAM_DEV="$RZ" MEMCTL_SCREEN_FILE="$LOOP/screen" \
+		MEMCTL_NO_ISOLATE=1 MEMCTL_SLEEP_SLICE=1 MEMCTL_FIRST_SLICE=1 \
+		MEMCTL_FAKE_RECOMP_HOOK="$RDIR/hook.sh" \
+		sh "$CTL" daemon >>"$RDIR/daemon.out" 2>&1 &
+	_RD_WRAP=$!
+}
+stop_pass_daemon() {
+	_rd_pid=$(head -n 1 "$RSTATE/daemon.pid" 2>/dev/null)
+	[ -n "$_rd_pid" ] && kill "$_rd_pid" 2>/dev/null
+	[ -n "${_RD_WRAP:-}" ] && kill "$_RD_WRAP" 2>/dev/null
+	_i=0
+	while [ -f "$RSTATE/daemon.pid" ] && [ "$_i" -lt 15 ]; do
+		sleep 1
+		_i=$((_i + 1))
+	done
+	if [ -f "$RSTATE/daemon.pid" ]; then
+		_rd_pid=$(head -n 1 "$RSTATE/daemon.pid" 2>/dev/null)
+		[ -n "$_rd_pid" ] && kill -9 "$_rd_pid" 2>/dev/null
+		rm -f "$RSTATE/daemon.pid"
+	fi
+}
+
+start_pass_daemon
+wait_grep "$RSTATE/mem_control.log" 'recompression pass done' 90
+_RST="$RSTATE/recomp_stats"
+if [ -f "$_RST" ]; then
+	ok "a real pass writes the recomp stats file"
+else
+	bad "the pass did not write recomp_stats: $(cat "$RSTATE/mem_control.log" 2>/dev/null)"
+fi
+[ "$(stats_get "$_RST" passes)" = "1" ] && ok "the pass counter starts at 1" ||
+	bad "passes=$(stats_get "$_RST" passes)"
+[ "$(stats_get "$_RST" effective_passes)" = "1" ] && ok "a pass that lowered mem_used is an effective round" ||
+	bad "effective_passes=$(stats_get "$_RST" effective_passes)"
+[ "$(stats_get "$_RST" effective_saved_mem_bytes)" = "1000000" ] &&
+	ok "the effective saving is stored as a positive magnitude" ||
+	bad "effective_saved_mem_bytes=$(stats_get "$_RST" effective_saved_mem_bytes)"
+[ "$(stats_get "$_RST" effective_saved_compr_bytes)" = "500000" ] &&
+	ok "the effective compressed saving is stored as a magnitude" ||
+	bad "effective_saved_compr_bytes=$(stats_get "$_RST" effective_saved_compr_bytes)"
+[ "$(stats_get "$_RST" last_delta_mem)" = "-1000000" ] &&
+	ok "the raw delta keeps the kernel sign" ||
+	bad "last_delta_mem=$(stats_get "$_RST" last_delta_mem)"
+case "$(stats_get "$_RST" last_reason)" in
+initial | deadline | deferred | resume) ok "the pass records its trigger token" ;;
+*) bad "last_reason=$(stats_get "$_RST" last_reason)" ;;
+esac
+if [ -n "$(ls "$RSTATE"/recomp_stats.tmp.* 2>/dev/null)" ]; then
+	bad "the stats update left a temp file behind"
+else
+	ok "the stats file is replaced atomically (no temp file left)"
+fi
+stop_pass_daemon
+
+# A second process has to keep counting from the stored file: counters are
+# monotonic and survive a daemon restart.
+printf '1000000 2000000 5000000 0 0 0\n' >"$RZ/mm_stat"
+start_pass_daemon
+_i=0
+while [ "$_i" -lt 90 ]; do
+	[ "$(grep -c 'recompression pass done' "$RSTATE/mem_control.log" 2>/dev/null)" -ge 2 ] && break
+	sleep 1
+	_i=$((_i + 1))
+done
+[ "$(stats_get "$_RST" passes)" = "2" ] && ok "the pass counter survives a daemon restart (monotonic)" ||
+	bad "passes after restart=$(stats_get "$_RST" passes)"
+[ "$(stats_get "$_RST" effective_saved_mem_bytes)" = "2000000" ] &&
+	ok "the effective savings accumulate across restarts" ||
+	bad "effective_saved_mem_bytes after restart=$(stats_get "$_RST" effective_saved_mem_bytes)"
+[ "$(stats_get "$_RST" effective_saved_compr_bytes)" = "1000000" ] &&
+	ok "the compressed savings accumulate across restarts" ||
+	bad "effective_saved_compr_bytes after restart=$(stats_get "$_RST" effective_saved_compr_bytes)"
+
+# The panel reads one status call; the recomp schema is frozen, the v2.1.6
+# field names must be gone so no reader mixes the two calibers.
+OUT=$(MEMCTL_STATE_DIR="$RSTATE" MEMCTL_ZRAM_DEV="$RZ" MEMCTL_KICK_DISABLE=1 \
+	sh "$CTL" status 2>/dev/null)
+if [ -n "$PY" ]; then
+	printf '%s' "$OUT" | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)
+z = d["zram"]
+rc = z["recomp"]
+want = {"secondary", "prio", "idle", "thresh", "interval", "passes",
+        "effective_passes", "effective_saved_compr_bytes",
+        "effective_saved_mem_bytes", "last_delta_orig", "last_delta_compr",
+        "last_delta_mem", "last_net_bytes", "last_pass_ago_s",
+        "last_asleep_s", "last_dur_s", "last_reason"}
+assert want <= set(rc), sorted(want - set(rc))
+assert "last_net_compr_bytes" not in rc, rc
+assert "saved_compr_bytes" not in rc, rc
+assert "saved_mem_bytes" not in rc, rc
+assert rc["passes"] == 2 and rc["effective_passes"] == 2, rc
+assert rc["effective_saved_mem_bytes"] == 2000000, rc
+assert rc["effective_saved_compr_bytes"] == 1000000, rc
+assert rc["last_delta_mem"] == -1000000 and rc["last_net_bytes"] == -1000000, rc
+assert rc["last_delta_compr"] == -500000 and rc["last_delta_orig"] == 0, rc
+assert rc["last_pass_ago_s"] >= 0, rc
+assert isinstance(rc["last_asleep_s"], int) and rc["last_dur_s"] >= 0, rc
+assert rc["last_reason"] in ("initial", "deadline", "deferred", "resume"), rc
+assert z["ratio"] == 0.67 and z["mem_ratio"] == 0.25, z
+' >/dev/null 2>&1 &&
+		ok "status zram.recomp has the frozen v2.1.7 schema and values" ||
+		bad "status zram.recomp schema/values are wrong: $OUT"
+else
+	case "$OUT" in
+	*'"effective_passes"'*'"last_net_bytes"'*'"last_reason"'*) ok "status zram.recomp exists" ;;
+	*) bad "status is missing zram.recomp: $OUT" ;;
+	esac
+fi
+stop_pass_daemon
+
+# A daemon that never attempts a pass must not touch the counters (no
+# secondary compressor configured -> the loop refuses to start).
+SDIR="$TMP/skip"
+SSTATE="$SDIR/state"
+SZ="$SDIR/zram0"
+mkdir -p "$SSTATE" "$SZ"
+printf '1000000 2000000 5000000 0 0 0\n' >"$SZ/mm_stat"
+: >"$SZ/idle"
+cat >"$SSTATE/config.env" <<'EOC'
+ENABLED='0'
+ZRAM_ALGO='lz4kd'
+ZRAM_ALGO2=''
+RECOMP_IDLE='1800'
+RECOMP_THRESH='2048'
+RECOMP_INTERVAL='60'
+EOC
+MEMCTL_STATE_DIR="$SSTATE" MEMCTL_ZRAM_DEV="$SZ" MEMCTL_SCREEN_FILE="$LOOP/screen" \
+	MEMCTL_NO_ISOLATE=1 MEMCTL_SLEEP_SLICE=1 MEMCTL_FIRST_SLICE=1 \
+	sh "$CTL" daemon >"$SDIR/out" 2>&1
+if [ ! -f "$SSTATE/recomp_stats" ]; then
+	ok "a skipped daemon (no secondary compressor) records no pass"
+else
+	bad "a skipped daemon still wrote recomp_stats: $(cat "$SSTATE/recomp_stats" 2>/dev/null)"
+fi
+case "$(cat "$SSTATE/mem_control.log" 2>/dev/null)" in
+*'nothing to do'*) ok "the skip is explained in the log" ;;
+*) bad "the skip is not explained: $(cat "$SSTATE/mem_control.log" 2>/dev/null)" ;;
+esac
+
+echo "== cgroup isolation label: (already) vs (warn) =="
+# A daemon that starts already at the root cgroup is healthy: v2.1.6 logged
+# cgroup=/(warn) here because "no change" fell into the generic branch.
+ISOD="$TMP/iso"
+mkdir -p "$ISOD/tree" "$ISOD/state" "$ISOD/zram0"
+printf '0::/\n' >"$ISOD/pid.cgroup"
+: >"$ISOD/tree/cgroup.procs"
+printf '1000000 2000000 5000000 0 0 0\n' >"$ISOD/zram0/mm_stat"
+: >"$ISOD/zram0/idle"
+cp "$RSTATE/config.env" "$ISOD/state/config.env"
+MEMCTL_STATE_DIR="$ISOD/state" MEMCTL_ZRAM_DEV="$ISOD/zram0" MEMCTL_SCREEN_FILE="$LOOP/screen" \
+	MEMCTL_CGROUP_FILE="$ISOD/pid.cgroup" MEMCTL_CGROUP_ROOT="$ISOD/tree" \
+	MEMCTL_SLEEP_SLICE=1 MEMCTL_FIRST_SLICE=1 \
+	sh "$CTL" daemon >"$ISOD/out" 2>&1 &
+_ISO_WRAP=$!
+wait_grep "$ISOD/state/mem_control.log" 'daemon: isolation:' 60
+if grep -q 'cgroup=/(already)' "$ISOD/state/mem_control.log" 2>/dev/null; then
+	ok "a daemon started at the root cgroup logs cgroup=/(already)"
+else
+	bad "the (already) label is missing: $(cat "$ISOD/state/mem_control.log" 2>/dev/null)"
+fi
+if grep -q '(warn)' "$ISOD/state/mem_control.log" 2>/dev/null; then
+	bad "a healthy daemon still logs (warn)"
+else
+	ok "a healthy daemon does not log (warn)"
+fi
+if grep -q 'daemon: cgroup before=/ after=/ (no change)' "$ISOD/state/mem_control.log" 2>/dev/null; then
+	ok "the fixed judgement line stays byte-identical"
+else
+	bad "the fixed judgement line changed: $(cat "$ISOD/state/mem_control.log" 2>/dev/null)"
+fi
+_i=0
+while [ -f "$ISOD/state/daemon.pid" ] && [ "$_i" -lt 10 ]; do
+	_iso_pid=$(head -n 1 "$ISOD/state/daemon.pid" 2>/dev/null)
+	[ -n "$_iso_pid" ] && kill "$_iso_pid" 2>/dev/null
+	sleep 1
+	_i=$((_i + 1))
+done
+kill "$_ISO_WRAP" 2>/dev/null
+[ -f "$ISOD/state/daemon.pid" ] && rm -f "$ISOD/state/daemon.pid"
+
+# A real failure keeps (warn): the root cgroup and every ancestor are
+# unwritable, so the daemon cannot leave /apps/uid_5.
+ISOD2="$TMP/iso2"
+mkdir -p "$ISOD2/tree" "$ISOD2/state" "$ISOD2/zram0"
+printf '0::/apps/uid_5\n' >"$ISOD2/pid.cgroup"
+printf '1000000 2000000 5000000 0 0 0\n' >"$ISOD2/zram0/mm_stat"
+: >"$ISOD2/zram0/idle"
+cp "$RSTATE/config.env" "$ISOD2/state/config.env"
+MEMCTL_STATE_DIR="$ISOD2/state" MEMCTL_ZRAM_DEV="$ISOD2/zram0" MEMCTL_SCREEN_FILE="$LOOP/screen" \
+	MEMCTL_CGROUP_FILE="$ISOD2/pid.cgroup" MEMCTL_CGROUP_ROOT="$ISOD2/tree" \
+	MEMCTL_SLEEP_SLICE=1 MEMCTL_FIRST_SLICE=1 \
+	sh "$CTL" daemon >"$ISOD2/out" 2>&1 &
+_ISO_WRAP2=$!
+wait_grep "$ISOD2/state/mem_control.log" 'daemon: isolation:' 60
+if grep -q 'cgroup=/apps/uid_5(warn)' "$ISOD2/state/mem_control.log" 2>/dev/null; then
+	ok "a real cgroup failure keeps the (warn) label"
+else
+	bad "(warn) is missing on a failed move: $(cat "$ISOD2/state/mem_control.log" 2>/dev/null)"
+fi
+_i=0
+while [ -f "$ISOD2/state/daemon.pid" ] && [ "$_i" -lt 10 ]; do
+	_iso2_pid=$(head -n 1 "$ISOD2/state/daemon.pid" 2>/dev/null)
+	[ -n "$_iso2_pid" ] && kill "$_iso2_pid" 2>/dev/null
+	sleep 1
+	_i=$((_i + 1))
+done
+kill "$_ISO_WRAP2" 2>/dev/null
+[ -f "$ISOD2/state/daemon.pid" ] && rm -f "$ISOD2/state/daemon.pid"
+
+echo "== WebUI render (headless, v2.1.7) =="
+if command -v node >/dev/null 2>&1 && [ -f "$ROOT/scripts/mem_control_ui_test.js" ]; then
+	printf '11431452672 4069749205 4409094144 0 0 0\n' >"$RZ/mm_stat"
+	OUT=$(MEMCTL_STATE_DIR="$RSTATE" MEMCTL_ZRAM_DEV="$RZ" MEMCTL_KICK_DISABLE=1 \
+		sh "$CTL" status 2>/dev/null)
+	printf '%s\n' "$OUT" >"$TMP/ui-status.json"
+	printf '{}\n' >"$TMP/ui-empty.json"
+	if node "$ROOT/scripts/mem_control_ui_test.js" \
+		"$ROOT/modules/mem-control/webroot/index.html" \
+		"$TMP/ui-status.json" "$TMP/ui-empty.json" >"$TMP/ui.out" 2>&1; then
+		ok "the page renders a real status and an empty status without NaN/undefined"
+	else
+		bad "the headless UI render failed: $(cat "$TMP/ui.out" 2>/dev/null)"
+	fi
+else
+	echo "skip - the WebUI render test needs node"
+fi
 
 echo
 echo "selftest: $PASS passed, $FAIL failed"

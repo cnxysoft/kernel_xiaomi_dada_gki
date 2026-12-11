@@ -86,6 +86,11 @@ KICK_THROTTLE_FILE="$STATE_DIR/kick.last"
 # loop while it runs.
 KICK_GRACE=900
 DAEMON_LASTPASS="$STATE_DIR/daemon.lastpass"
+# v2.1.7: per-pass recompression accounting (see recomp_stats_record()).  The
+# zram driver has no recompression counter and the kernel does not report
+# savings per compressor, so the daemon measures every pass with the mm_stat
+# deltas around it and accumulates the totals here.
+RECOMP_STATS="$STATE_DIR/recomp_stats"
 # cgroup v2 mount point.  The override only exists for the offline self test.
 CGROUP_ROOT="${MEMCTL_CGROUP_ROOT:-/sys/fs/cgroup}"
 # WebUI status pulls trigger a kick at most this often.
@@ -997,7 +1002,10 @@ mmstat_field() {
 	printf '%s' "$_v"
 }
 
-# Bytes -> "1.2 MB" / "812 KB" / "42 B" (sign preserved: negative means saved).
+# Bytes -> the same three bands the WebUI shows (v2.1.7): below 100 MiB an
+# integer MiB value ("37 MiB"), from 100 MiB on two decimal GiB ("0.42 GiB",
+# "1.24 GiB").  B/KiB only for tiny values, integer.  The sign is preserved
+# (a negative delta means the pass made zram smaller).
 bytes_human() {
 	case "${1:-}" in '' | *[!0-9-]*) printf 'unknown'; return 0 ;; esac
 	_b=$1
@@ -1006,12 +1014,14 @@ bytes_human() {
 		_sign="-"
 		_b=$((-_b))
 	fi
-	if [ "$_b" -ge 1048576 ]; then
-		printf '%s%s.%s MB' "$_sign" "$((_b / 1048576))" "$(((_b % 1048576) * 10 / 1048576))"
-	elif [ "$_b" -ge 1024 ]; then
-		printf '%s%s KB' "$_sign" "$((_b / 1024))"
-	else
+	if [ "$_b" -lt 1024 ]; then
 		printf '%s%s B' "$_sign" "$_b"
+	elif [ "$_b" -lt 1048576 ]; then
+		printf '%s%s KiB' "$_sign" "$(( (_b + 512) / 1024 ))"
+	elif [ "$_b" -lt 104857600 ]; then
+		printf '%s%s MiB' "$_sign" "$(( (_b + 524288) / 1048576 ))"
+	else
+		printf '%s%s GiB' "$_sign" "$(awk -v b="$_b" 'BEGIN { printf "%.2f", b / 1073741824 }')"
 	fi
 }
 
@@ -1279,6 +1289,61 @@ cmd_status() {
 	ZRAM_DAEMON=0
 	daemon_running && ZRAM_DAEMON=1
 
+	# ---- compression ratios (v2.1.7).  Everything below is derived from the
+	# single mm_stat snapshot read above, so the numbers on one card always
+	# describe the same instant (ratios taken at different moments are not
+	# comparable).  Awk does the division: a 17 GB byte value overflows the
+	# shell's integer arithmetic, and the ratios need decimals.  A zero
+	# denominator is reported as null instead of a made-up number.
+	ZRAM_RATIO="null"
+	ZRAM_MEM_RATIO="null"
+	ZRAM_OVERHEAD=0
+	ZRAM_SAVED=0
+	ZRAM_COMPR_SAVED=0
+	if [ "$ZRAM_PRESENT" = "1" ]; then
+		_ratio_line=$(awk -v o="$ZRAM_ORIG" -v c="$ZRAM_COMPR" -v m="$ZRAM_MEMUSED" 'BEGIN {
+			if (c > 0) printf "%.2f", o / c; else printf "null"
+			printf " "
+			if (m > 0) printf "%.2f", o / m; else printf "null"
+			printf " "
+			if (m > c) printf "%.0f", m - c; else printf "0"
+			printf " "
+			if (o > 0 && m > 0 && o > m) printf "%.0f", o - m; else printf "0"
+			printf " "
+			if (o > 0 && c > 0 && o > c) printf "%.0f", o - c; else printf "0"
+		}')
+		set -- $_ratio_line
+		ZRAM_RATIO=${1:-null}
+		ZRAM_MEM_RATIO=${2:-null}
+		ZRAM_OVERHEAD=${3:-0}
+		ZRAM_SAVED=${4:-0}
+		ZRAM_COMPR_SAVED=${5:-0}
+	fi
+
+	# ---- recompression accounting (v2.1.7).  The counters come from
+	# $STATE_DIR/recomp_stats, which only counts passes the daemon really ran.
+	recomp_stats_load
+	RR_SECONDARY="$ZRAM_SECONDARY_ACTIVE"
+	RR_PRIO=$ZRAM_SECONDARY_ACTIVE_PRIO
+	if [ -z "$RR_SECONDARY" ]; then
+		RR_SECONDARY="$ZRAM_ALGO2_SEL"
+		[ "$RR_PRIO" = "0" ] && RR_PRIO=$ZRAM_ALGO2_PRIO
+	fi
+	is_int "$RR_PRIO" || RR_PRIO=0
+	# -1 means "never": the panel shows "--" instead of pretending 0 seconds.
+	RR_LAST_AGO=-1
+	if is_uint "$RC_LAST_PASS_BT" && [ "$RC_LAST_PASS_BT" -gt 0 ]; then
+		_rr_now=$(now_s)
+		RR_LAST_AGO=$((_rr_now - RC_LAST_PASS_BT))
+		[ "$RR_LAST_AGO" -lt 0 ] && RR_LAST_AGO=0
+	fi
+	# The three deltas keep the kernel sign.  The net change of a round is the
+	# mem_used_total delta - the same basis as saved_bytes (orig - mem_used), so
+	# the two figures are comparable; a cross-caliber subtraction would both
+	# ignore the index and blame concurrent allocations on the pass.
+	RR_LAST_NET=$RC_LAST_D_MEM
+	is_int "$RR_LAST_NET" || RR_LAST_NET=0
+
 	# ---- daemon durability (v2.1.6): heartbeat age, last freeze gap, degraded
 	# The age is reported even when no daemon runs: a stale heartbeat is the
 	# best evidence of when the loop stopped.
@@ -1399,6 +1464,11 @@ cmd_status() {
     "orig_data_size": $ZRAM_ORIG,
     "compr_data_size": $ZRAM_COMPR,
     "mem_used_total": $ZRAM_MEMUSED,
+    "ratio": $ZRAM_RATIO,
+    "mem_ratio": $ZRAM_MEM_RATIO,
+    "overhead_bytes": $ZRAM_OVERHEAD,
+    "saved_bytes": $ZRAM_SAVED,
+    "compr_saved_bytes": $ZRAM_COMPR_SAVED,
     "secondary_supported": $ZRAM_SECONDARY_SUPPORTED,
     "secondary_raw": "$(json_escape "$ZRAM_SECONDARY_RAW")",
     "secondary_active": "$(json_escape "$ZRAM_SECONDARY_ACTIVE")",
@@ -1407,7 +1477,26 @@ cmd_status() {
     "daemon_running": $ZRAM_DAEMON,
     "daemon_heartbeat_age_s": $DAEMON_AGE,
     "daemon_degraded": $DAEMON_DEGRADED,
-    "daemon_last_gap_s": $DAEMON_LASTGAP
+    "daemon_last_gap_s": $DAEMON_LASTGAP,
+    "recomp": {
+      "secondary": "$(json_escape "$RR_SECONDARY")",
+      "prio": $RR_PRIO,
+      "idle": $RECOMP_IDLE,
+      "thresh": $RECOMP_THRESH,
+      "interval": $RECOMP_INTERVAL,
+      "passes": $RC_PASSES,
+      "effective_passes": $RC_EFFECTIVE_PASSES,
+      "effective_saved_compr_bytes": $RC_EFF_SAVED_COMPR,
+      "effective_saved_mem_bytes": $RC_EFF_SAVED_MEM,
+      "last_delta_orig": $RC_LAST_D_ORIG,
+      "last_delta_compr": $RC_LAST_D_COMPR,
+      "last_delta_mem": $RC_LAST_D_MEM,
+      "last_net_bytes": $RR_LAST_NET,
+      "last_pass_ago_s": $RR_LAST_AGO,
+      "last_asleep_s": $RC_LAST_ASLEEP_S,
+      "last_dur_s": $RC_LAST_DUR_S,
+      "last_reason": "$(json_escape "$RC_LAST_REASON")"
+    }
   },
   "daemon": {
     "running": $ZRAM_DAEMON,
@@ -1799,8 +1888,11 @@ DAEMON_ISOLATION=""
 daemon_cgroup_try() {
 	[ -n "${1:-}" ] || return 1
 	[ -w "$1/cgroup.procs" ] || return 1
-	_f=$(cat "$1/cgroup.freeze" 2>/dev/null)
-	[ "$_f" = "0" ] || return 1
+	# Helper-local names only: the shell has no `local`, and a daemon_* helper
+	# that reuses the caller's variable name silently overwrites it (the
+	# watchdog used to log "from /" for every move that way).
+	_dct_f=$(cat "$1/cgroup.freeze" 2>/dev/null)
+	[ "$_dct_f" = "0" ] || return 1
 	printf '%s\n' "$$" >"$1/cgroup.procs" 2>/dev/null || return 1
 	return 0
 }
@@ -1821,24 +1913,24 @@ daemon_cgroup_of() {
 # Walk every layer; print "frozen:<layer>" when one of them is 1, else "ok".
 # Returns 0 when frozen, 1 when not frozen (or the cgroup file is unreadable).
 daemon_cgroup_frozen() {
-	_cp=$(daemon_cgroup_of "${1:-$$}")
-	[ -n "$_cp" ] || {
+	_dcf_cp=$(daemon_cgroup_of "${1:-$$}")
+	[ -n "$_dcf_cp" ] || {
 		printf 'unknown\n'
 		return 1
 	}
-	_ca=""
-	_cr=${_cp#/}
-	while [ -n "$_cr" ]; do
-		_cs=${_cr%%/*}
-		_ca="$_ca/$_cs"
-		_cf="$CGROUP_ROOT$_ca/cgroup.freeze"
-		if [ -r "$_cf" ] && [ "$(cat "$_cf" 2>/dev/null)" = "1" ]; then
-			printf 'frozen:%s\n' "$_ca"
+	_dcf_ca=""
+	_dcf_cr=${_dcf_cp#/}
+	while [ -n "$_dcf_cr" ]; do
+		_dcf_cs=${_dcf_cr%%/*}
+		_dcf_ca="$_dcf_ca/$_dcf_cs"
+		_dcf_f="$CGROUP_ROOT$_dcf_ca/cgroup.freeze"
+		if [ -r "$_dcf_f" ] && [ "$(cat "$_dcf_f" 2>/dev/null)" = "1" ]; then
+			printf 'frozen:%s\n' "$_dcf_ca"
 			return 0
 		fi
-		case "$_cr" in
-		*/*) _cr=${_cr#*/} ;;
-		*) _cr="" ;;
+		case "$_dcf_cr" in
+		*/*) _dcf_cr=${_dcf_cr#*/} ;;
+		*) _dcf_cr="" ;;
 		esac
 	done
 	printf 'ok\n'
@@ -1846,8 +1938,8 @@ daemon_cgroup_frozen() {
 }
 
 daemon_cgroup_in_root() {
-	_cg=$(daemon_cgroup_of "${1:-$$}")
-	[ "$_cg" = "/" ]
+	_dci_cg=$(daemon_cgroup_of "${1:-$$}")
+	[ "$_dci_cg" = "/" ]
 }
 
 # Move <pid> (default: this process) into the cgroup v2 root.  The freezer can
@@ -1858,14 +1950,14 @@ daemon_cgroup_in_root() {
 # Returns 0 moved/already root, 2 cgroup.procs not writable, 3 write failed,
 # 4 the move did not show up in /proc/<pid>/cgroup.
 daemon_cgroup_move_root() {
-	_pid=${1:-$$}
-	daemon_cgroup_in_root "$_pid" && return 0
+	_dcmr_pid=${1:-$$}
+	daemon_cgroup_in_root "$_dcmr_pid" && return 0
 	[ -w "$CGROUP_ROOT/cgroup.procs" ] || return 2
-	printf '%s\n' "$_pid" >"$CGROUP_ROOT/cgroup.procs" 2>/dev/null || return 3
+	printf '%s\n' "$_dcmr_pid" >"$CGROUP_ROOT/cgroup.procs" 2>/dev/null || return 3
 	# The offline self test cannot change /proc/<pid>/cgroup; there a successful
 	# write is the best available proof.
 	[ -n "${MEMCTL_CGROUP_FILE:-}" ] && return 0
-	daemon_cgroup_in_root "$_pid" && return 0
+	daemon_cgroup_in_root "$_dcmr_pid" && return 0
 	return 4
 }
 
@@ -1891,6 +1983,133 @@ signed_num() {
 	'' | *[!0-9-]*) printf '%s' "${1:-unknown}" ;;
 	*) [ "$1" -ge 0 ] && printf '+%s' "$1" || printf '%s' "$1" ;;
 	esac
+}
+
+# ------------------------------------------------ recompression accounting
+
+# $STATE_DIR/recomp_stats is plain key=value with single quoted values: no
+# shell syntax is ever parsed, and the file is never sourced.  Writes go
+# through a temp file + mv, so a crash or a full /data cannot leave half a
+# record behind (the panel would then show a wrong pass counter).
+recomp_stats_read() {
+	_rsv=$(sed -n "s/^$1=//p" "$RECOMP_STATS" 2>/dev/null | tail -n1 | tr -d '\r')
+	_rsv=${_rsv#\'}
+	_rsv=${_rsv%\'}
+	printf '%s' "$_rsv"
+}
+
+# Load the counters into RC_*.  An absent or corrupted value falls back to 0:
+# one damaged file must never break the status JSON or the daemon loop.
+recomp_stats_load() {
+	RC_PASSES=0
+	RC_EFFECTIVE_PASSES=0
+	RC_EFF_SAVED_COMPR=0
+	RC_EFF_SAVED_MEM=0
+	RC_LAST_PASS_BT=0
+	RC_LAST_ASLEEP_S=0
+	RC_LAST_DUR_S=0
+	RC_LAST_REASON=""
+	RC_LAST_D_ORIG=0
+	RC_LAST_D_COMPR=0
+	RC_LAST_D_MEM=0
+	_rsv=$(recomp_stats_read passes)
+	is_uint "$_rsv" && RC_PASSES=$_rsv
+	_rsv=$(recomp_stats_read effective_passes)
+	is_uint "$_rsv" && RC_EFFECTIVE_PASSES=$_rsv
+	_rsv=$(recomp_stats_read effective_saved_compr_bytes)
+	is_uint "$_rsv" && RC_EFF_SAVED_COMPR=$_rsv
+	_rsv=$(recomp_stats_read effective_saved_mem_bytes)
+	is_uint "$_rsv" && RC_EFF_SAVED_MEM=$_rsv
+	_rsv=$(recomp_stats_read last_pass_bt)
+	is_uint "$_rsv" && RC_LAST_PASS_BT=$_rsv
+	_rsv=$(recomp_stats_read last_asleep_s)
+	is_uint "$_rsv" && RC_LAST_ASLEEP_S=$_rsv
+	_rsv=$(recomp_stats_read last_dur_s)
+	is_uint "$_rsv" && RC_LAST_DUR_S=$_rsv
+	_rsv=$(recomp_stats_read last_delta_orig)
+	is_int "$_rsv" && RC_LAST_D_ORIG=$_rsv
+	_rsv=$(recomp_stats_read last_delta_compr)
+	is_int "$_rsv" && RC_LAST_D_COMPR=$_rsv
+	_rsv=$(recomp_stats_read last_delta_mem)
+	is_int "$_rsv" && RC_LAST_D_MEM=$_rsv
+	_rsv=$(recomp_stats_read last_reason)
+	case "$_rsv" in
+	'' | *[!a-z-]*) ;;
+	*) RC_LAST_REASON=$_rsv ;;
+	esac
+	return 0
+}
+
+recomp_stats_save() {
+	mkdir -p "$STATE_DIR" 2>/dev/null
+	_rstmp="$RECOMP_STATS.tmp.$$"
+	if ! {
+		echo "passes='$RC_PASSES'"
+		echo "effective_passes='$RC_EFFECTIVE_PASSES'"
+		echo "effective_saved_compr_bytes='$RC_EFF_SAVED_COMPR'"
+		echo "effective_saved_mem_bytes='$RC_EFF_SAVED_MEM'"
+		echo "last_pass_bt='$RC_LAST_PASS_BT'"
+		echo "last_asleep_s='$RC_LAST_ASLEEP_S'"
+		echo "last_dur_s='$RC_LAST_DUR_S'"
+		echo "last_reason='$RC_LAST_REASON'"
+		echo "last_delta_orig='$RC_LAST_D_ORIG'"
+		echo "last_delta_compr='$RC_LAST_D_COMPR'"
+		echo "last_delta_mem='$RC_LAST_D_MEM'"
+	} >"$_rstmp" 2>/dev/null; then
+		rm -f "$_rstmp" 2>/dev/null
+		return 1
+	fi
+	chmod 644 "$_rstmp" 2>/dev/null
+	if ! mv -f "$_rstmp" "$RECOMP_STATS" 2>/dev/null; then
+		rm -f "$_rstmp" 2>/dev/null
+		return 1
+	fi
+	return 0
+}
+
+# recomp_stats_record <delta_orig> <delta_compr> <delta_mem> <dur_s> <asleep_s> <reason> <pass_bt>
+#
+# Adds one pass the daemon actually executed (skips - no secondary, no idle
+# support, frozen, rejected write - never reach this call).  The three deltas
+# keep the kernel sign (negative = the counter got smaller); the effective
+# savings are stored as positive magnitudes.  A round is effective only when
+# mem_used_total actually went down (delta_mem < 0) - the same quantity as the
+# stored "current actual saving" (orig - mem_used_total), so the two figures
+# share one basis instead of mixing calibers.  The sums run in awk: a multi-GiB
+# byte counter does not fit in the shell's 32-bit integer arithmetic.
+recomp_stats_record() {
+	_rr_do=${1:-0}
+	_rr_dc=${2:-0}
+	_rr_dm=${3:-0}
+	is_int "$_rr_do" || _rr_do=0
+	is_int "$_rr_dc" || _rr_dc=0
+	is_int "$_rr_dm" || _rr_dm=0
+	recomp_stats_load
+	_rr_flag=$(awk -v m="$_rr_dm" 'BEGIN { printf "%d", (m < 0) ? 1 : 0 }')
+	_rr_sc=0
+	_rr_sm=0
+	if [ "$_rr_flag" = "1" ]; then
+		_rr_sc=$(awk -v c="$_rr_dc" 'BEGIN { printf "%.0f", (c < 0) ? -c : 0 }')
+		_rr_sm=$(awk -v m="$_rr_dm" 'BEGIN { printf "%.0f", -m }')
+	fi
+	RC_PASSES=$((RC_PASSES + 1))
+	if [ "$_rr_flag" = "1" ]; then
+		RC_EFFECTIVE_PASSES=$((RC_EFFECTIVE_PASSES + 1))
+		RC_EFF_SAVED_COMPR=$(awk -v a="$RC_EFF_SAVED_COMPR" -v b="$_rr_sc" 'BEGIN { printf "%.0f", a + b }')
+		RC_EFF_SAVED_MEM=$(awk -v a="$RC_EFF_SAVED_MEM" -v b="$_rr_sm" 'BEGIN { printf "%.0f", a + b }')
+	fi
+	RC_LAST_D_ORIG=$_rr_do
+	RC_LAST_D_COMPR=$_rr_dc
+	RC_LAST_D_MEM=$_rr_dm
+	case "${4:-}" in '' | *[!0-9]*) RC_LAST_DUR_S=0 ;; *) RC_LAST_DUR_S=$4 ;; esac
+	case "${5:-}" in '' | *[!0-9]*) RC_LAST_ASLEEP_S=0 ;; *) RC_LAST_ASLEEP_S=$5 ;; esac
+	case "${7:-}" in '' | *[!0-9]*) RC_LAST_PASS_BT=0 ;; *) RC_LAST_PASS_BT=$7 ;; esac
+	RC_LAST_REASON=""
+	case "${6:-}" in
+	'' | *[!a-z-]*) ;;
+	*) RC_LAST_REASON=$6 ;;
+	esac
+	recomp_stats_save
 }
 
 daemon_isolate() {
@@ -1967,6 +2186,10 @@ daemon_isolate() {
 	fi
 	case "$_cg_state" in
 	moved) DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=$_cg_after" ;;
+	# v2.1.7: starting already in the root group is healthy, not a warning.
+	# This state used to fall into *) and every healthy boot logged
+	# cgroup=/(warn); (warn) is kept for a real failure only.
+	"no change") DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=${_cg_after:-/}(already)" ;;
 	*) DAEMON_ISOLATION="$DAEMON_ISOLATION cgroup=${_cg_after:-unknown}(warn)" ;;
 	esac
 	# Fixed wording: the device-side retest greps exactly this line.
@@ -2107,12 +2330,19 @@ cmd_watchdog() {
 		return 0
 	fi
 	_pid=$(daemon_pid)
-	_cg=""
+	# _cg_before is a snapshot, not "the cgroup": daemon_cgroup_move_root() used
+	# to overwrite the caller's variable through daemon_cgroup_in_root(), so the
+	# watchdog logged "from /" even when it moved the daemon out of
+	# /apps/uid_99999.  The helpers now use their own names; the JSON exposes
+	# both the pre-move path (from) and the current one (now/cgroup).
+	_cg_before=""
+	_cg_now=""
 	_frozen=0
 	_frozen_at=""
 	_age=""
 	if [ -n "$_pid" ]; then
-		_cg=$(daemon_cgroup_of "$_pid")
+		_cg_before=$(daemon_cgroup_of "$_pid")
+		_cg_now=$_cg_before
 		_fr=$(daemon_cgroup_frozen "$_pid" 2>/dev/null)
 		case "$_fr" in
 		frozen:*)
@@ -2121,26 +2351,26 @@ cmd_watchdog() {
 			_frozen_at=${_frozen_at#/}
 			;;
 		esac
-		if [ -n "$_cg" ] && [ "$_cg" != "/" ]; then
+		if [ -n "$_cg_before" ] && [ "$_cg_before" != "/" ]; then
 			if daemon_cgroup_move_root "$_pid"; then
-				log "watchdog: moved daemon pid $_pid from $_cg (frozen=$_frozen layer=${_frozen_at:--}) into the root cgroup"
-				daemon_log "daemon: watchdog moved pid $_pid from $_cg (frozen=$_frozen layer=${_frozen_at:--}) into the root cgroup"
-				_cg="/"
+				log "watchdog: moved daemon pid $_pid from $_cg_before (frozen=$_frozen layer=${_frozen_at:--}) into the root cgroup"
+				daemon_log "daemon: watchdog moved pid $_pid from $_cg_before (frozen=$_frozen layer=${_frozen_at:--}) into the root cgroup"
+				_cg_now="/"
 			else
-				log "watchdog: WARN cannot move daemon pid $_pid out of $_cg (frozen=$_frozen layer=${_frozen_at:--})"
+				log "watchdog: WARN cannot move daemon pid $_pid out of $_cg_before (frozen=$_frozen layer=${_frozen_at:--})"
 			fi
 		fi
 		_age=$(daemon_hb_age 2>/dev/null)
 		[ -n "$_age" ] || _age=$(proc_age_s "$_pid")
 		# Fixed wording, one line per run: the device-side retest greps it.
-		log "daemon: watchdog cgroup=${_cg:-unknown} frozen=$_frozen layer=${_frozen_at:--} heartbeat_ago=${_age:--1}"
+		log "daemon: watchdog cgroup=${_cg_now:-unknown} frozen=$_frozen layer=${_frozen_at:--} heartbeat_ago=${_age:--1}"
 		if [ -n "$_age" ] && [ "$_age" -gt "$((RECOMP_INTERVAL + KICK_GRACE))" ]; then
 			log "watchdog: heartbeat is ${_age}s old, kicking the daemon"
 			cmd_kick
 			return $?
 		fi
-		printf '{"ok":true,"watchdog":"healthy","pid":%s,"cgroup":"%s","frozen":%s,"frozen_at":"%s","heartbeat_ago_s":%s}\n' \
-			"$_pid" "$(json_escape "$_cg")" "$_frozen" "$(json_escape "$_frozen_at")" "${_age:--1}"
+		printf '{"ok":true,"watchdog":"healthy","pid":%s,"cgroup":"%s","from":"%s","now":"%s","frozen":%s,"frozen_at":"%s","heartbeat_ago_s":%s}\n' \
+			"$_pid" "$(json_escape "$_cg_now")" "$(json_escape "$_cg_before")" "$(json_escape "$_cg_now")" "$_frozen" "$(json_escape "$_frozen_at")" "${_age:--1}"
 		return 0
 	fi
 	log "daemon: watchdog cgroup=- frozen=0 layer=- heartbeat_ago=-1 pid=none"
@@ -2222,6 +2452,12 @@ daemon_pass() {
 	fi
 	if printf 'type=idle threshold=%s\n' "$RECOMP_THRESH" >"$ZRAM_RECOMPRESS_FILE" 2>/dev/null; then
 		PASS_OK=1
+		# Offline self test hook (never set on a device): the sandbox zram
+		# node recompresses nothing, so the hook rewrites the fake mm_stat
+		# between the two reads and the pass deltas become deterministic.
+		if [ -n "${MEMCTL_FAKE_RECOMP_HOOK:-}" ] && [ -f "$MEMCTL_FAKE_RECOMP_HOOK" ]; then
+			sh "$MEMCTL_FAKE_RECOMP_HOOK" "$ZRAM_MMSTAT_FILE" || true
+		fi
 	else
 		log "daemon: the recompression pass failed"
 	fi
@@ -2473,6 +2709,11 @@ failed_freeze_delta=${PASS_FAILED_FREEZE:-unknown}"
 			_first_pass=0
 			_extra=""
 			[ "$_overdue" -gt 0 ] && _extra=" deferred=${_overdue}s"
+			# v2.1.7: only a pass that really ran reaches this point, so this
+			# is the one place the counters may grow.
+			recomp_stats_record "${PASS_ORIG_DELTA:-0}" "${PASS_COMPR_DELTA:-0}" \
+				"${PASS_MEM_DELTA:-0}" "$PASS_DUR_S" "$_asleep_used" "$_reason_tag" "$_bt1" ||
+				log "daemon: could not update $RECOMP_STATS"
 			log "daemon: recompression pass done (idle ${RECOMP_IDLE}s thresh ${RECOMP_THRESH}B, asleep ${_asleep_used}s, compr $(signed_num "${PASS_COMPR_DELTA:-unknown}") mem_used $(signed_num "${PASS_MEM_DELTA:-unknown}"), failed_freeze +${PASS_FAILED_FREEZE:-0}${_extra} reason=${_reason_tag} screen=${_screen} dur=${PASS_DUR_S}s orig=$(signed_num "${PASS_ORIG_DELTA:-unknown}") next_deadline=${_next_deadline}s)"
 			if is_uint "$PASS_FAILED_FREEZE" && [ "$PASS_FAILED_FREEZE" -gt 0 ]; then
 				log "daemon: the pass collided with a suspend and aborted ${PASS_FAILED_FREEZE} cycle(s) (suspend_stats.failed_freeze); that is logged, not prevented: the deadline wins over the screen state"
@@ -2806,5 +3047,14 @@ daemon) cmd_daemon ;;
 # can run while another command holds it.
 kick) cmd_kick ;;
 watchdog) cmd_watchdog ;;
+# Diagnostic helper for the offline self test: prints the same human readable
+# byte formatting the WebUI uses (three bands, see bytes_human()).
+fmt-bytes)
+	shift
+	for _fb in "$@"; do
+		bytes_human "$_fb"
+		printf '\n'
+	done
+	;;
 *) fail "unknown command" ;;
 esac
