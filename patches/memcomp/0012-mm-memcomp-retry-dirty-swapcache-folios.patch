@@ -1,0 +1,34 @@
+Re-attempt memcomp compression for dirty swapcache anonymous folios.
+
+When an anonymous folio was previously swapped to zram (for instance after
+0007 skipped it as incompressible, or while memcomp was temporarily unable
+to take it), faulted back in while remaining in swapcache, and then
+overwritten with new (potentially compressible) data, its PTE or folio
+becomes dirty while folio_test_swapcache(folio) is still true.
+
+In shrink_folio_list(), the memcomp reservation branch is gated on
+!folio_test_swapcache(folio), so such a folio bypassed memcomp forever and
+kept going back to swap/zram even though its contents changed.
+
+Mirror the upstream v1-0003 mm/vmscan.c hunk (@@ -1233,9 +1318,108 @@):
+before the !folio_test_swapcache(folio) check, call memcomp_folio_dirty()
+(defined in 0001 mm/memcomp.c:3154, previously zero callers) on non-writeback
+swapcache folios when memcomp_available(), and drop their stale swapcache
+slot via folio_free_swap().  If the swap slot is exclusive, swapcache is
+cleared and the folio immediately enters the memcomp branch below (where
+0007's memcomp_folio_incompressible() also re-hashes and clears any stale
+incompressible mark).
+
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2229,5 +2229,10 @@
+ 		 */
+ 		if (folio_test_anon(folio) && folio_test_swapbacked(folio)) {
+ #ifdef CONFIG_MEMCOMP
++			/* New dirty contents must get another compression attempt. */
++			if (memcomp_available() && folio_test_swapcache(folio) &&
++			    !folio_test_writeback(folio) &&
++			    memcomp_folio_dirty(folio))
++				folio_free_swap(folio);
+ 			if (!folio_test_swapcache(folio) && memcomp_available() &&
+ 			    (sc->gfp_mask & __GFP_IO) &&

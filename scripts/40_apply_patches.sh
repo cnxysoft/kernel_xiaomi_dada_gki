@@ -47,6 +47,18 @@ if [ "${KERNEL_SOURCE}" = "vendor" ]; then
 	grep -q 'vendor-module CRC parity\|skip the symbol CRC comparison' "${KDIR}/kernel/module/version.c" \
 		|| die "the CRC skip patch did not stub check_version()"
 
+	log "vendor base: removing unguarded NEON loop from arch/arm64/lib/memcmp.S (0012)"
+	MEMCMP_PATCH="${PATCH_DIR}/vendor/0012-arm64-lib-do-not-use-the-user-space-memcmp.patch"
+	require_file "${MEMCMP_PATCH}" "the arm64 memcmp no-NEON patch (0012)"
+	patch -p1 -d "${KDIR}" --dry-run -F 3 <"${MEMCMP_PATCH}" >/dev/null \
+		|| die "the arm64 memcmp patch (0012) does not apply to the vendor tree"
+	patch -p1 -d "${KDIR}" --no-backup-if-mismatch -F 3 <"${MEMCMP_PATCH}" >/dev/null \
+		|| die "the arm64 memcmp patch (0012) failed to apply"
+	if grep -qE '\b(v[0-9]+\.16b|q[0-9]+|L\(loop64\))\b' "${KDIR}/arch/arm64/lib/memcmp.S"; then
+		die "arch/arm64/lib/memcmp.S still contains NEON instructions after 0012"
+	fi
+	log "  ${MEMCMP_PATCH##*/} applied (arch/arm64/lib/memcmp.S is scalar-only)"
+
 	if [ "${VENDOR_ZSTD_NEG:-false}" = "true" ]; then
 		log "vendor base: applying the zstd negative level patch (0002)"
 		for p in "${PATCH_DIR}"/0002-*.patch; do

@@ -263,6 +263,27 @@ overlay 的头文件数变成 32，`MC16_SWAPPED` 状态第一次有真正的生
 （memcomp 默认压缩器是 zstd），且我们树 `lib/lz4/` 本来没有这个文件。
 `mm/hmm.c` 与 `mm/memcontrol.c` 与 overlay 完全相同，无需进补丁。
 
+### 6.1b 后续补丁（0007–0016，2026-12-10/11）
+
+首版 0001–0006 是「能跑」的最小闭环；与上游 `nakixii/memcomp` 逐函数对照后
+（`artifacts/recon/memcomp-parity.md`，11 项 ACCIDENTAL-DROP），又补了 10 个补丁：
+
+| 补丁 | 修的什么 | 依据 / 证据 | 状态 |
+|---|---|---|---|
+| `0007` incompressible 回退 | 不可压缩页永不回退 zram0，形成回收活锁（真机 zram0 只用 69 MiB、UMMS 卡 zstd） | 上游 v1-0003 守卫；QEMU 前后对照 `zram_orig` 577 KiB vs 4 MB | 已合 main（`91d0417`） |
+| `0008` zap COW 守卫 | `even_cows=false` 路径（tmpfs punch、O_DIRECT 覆盖）丢 COW 私有页 | QEMU 两臂：`PUNCHED_MISMATCH=512` → `0`（`48501075723`/`48501095297`） | 已合 main |
+| `0009` MGLRU aging | `can_age_anon_pages()` 不认 memcomp 页，MGLRU 下不老化 | 上游 v1-0003 一行；编译 + 语义 | 已合 main |
+| `0010` migration hook | 缺 `memcomp_migrate_folio()` 接线，压缩页被 compaction 迁移后丢 `folio->swap`、留下悬空 owner | `memcmp-parity` A5 可达性分析；QEMU 有/无 0010 两臂均 0 mismatch（防御性） | 已合 main |
+| `0011` release_folio | `mapping == NULL` 时不释放 memcomp folio，直接回收失败 | QEMU 三臂：跳过 0011 时 `anon_finish_fail` 100%、evictions ×2.08 | 已合 main（`1cd6afb`） |
+| `0012` 脏 swapcache 重压缩 | 脏页在 swapcache 里被跳过，stored=0、白落 zram | QEMU 三臂：跳过 0012 时 `stored_delta=0 pswpout_delta=499` | 已合 main |
+| `0013` shmem retry（A10） | `shmem_writepage()` 换出失败后不重试 memcomp，memcomp-only 下无限 redirty | 上游 v1-0006 两处 retry；静态重建 + 脚本 gate | 分支 `fix/memcomp-remaining-parity@59d486b`，CI `48701590510` ✅ |
+| `0014` UFFD 独占性（A7） | `move_pages_ptes()` 只查 head 的 `PageAnonExclusive`，PTE-mapped 大 folio 误报 `-EBUSY` | 上游 v1-0001 page 粒度检查 | 同上 |
+| `0015` precheck（A9） | ctx 满时 reserve→rollback 空转 | 上游 v1-0003 precheck（行为等价） | 同上 |
+| `0016` hmm fault（A11） | `hmm_vma_handle_pte()` 未把 memcomp entry 当 fault | 上游 v1-0003 3 行；`CONFIG_HMM_MIRROR` 未开，属 latent | 同上 |
+
+注：`patches/vendor/0012`（arm64 `memcmp.S` 未保护 NEON）是**另一个系列**的编号，
+与这里的 `patches/memcomp/0012` 无关，详见 `docs/STATUS.md` §5 与热重启报告附录 H。
+
 ### 6.2 补丁是怎么来的（可复现）
 
 ```bash
@@ -1290,3 +1311,60 @@ QEMU_WRITEBACK=true QEMU_WB_MIB=16 QEMU_WB_MB=64 bash ./scripts/70_qemu_boot.sh
 
 判据：`writeback test: pass`；日志里 `settled > 0`、`mismatches 0`、
 `pswpout` 增长、`read_io + read_cached == settled`。
+
+## A6 可达性判别实验（2026-12-10，QEMU `QEMU_INIT_MODE=zap_cows`）
+
+parity 审计把 A6 列为「唯一 (a) 可达的数据正确性缺陷」：我们的 `0004` 在
+`zap_pte_range()` 的 `is_memcomp_entry()` 分支漏了上游的
+`if (!nr) nr = 1; if (!should_zap_cows(details)) continue;`。
+`0008-mm-memcomp-keep-the-zap-cow-guard.patch` 修掉了它。本实验用来回答
+「这个缺陷是否真的可达、是否真丢数据」，而不只是形状对齐。
+
+### 触发路径
+
+`even_cows=false` 的 `unmap_mapping_range()` 在 6.6 上有三条路：
+`mm/memory-failure.c:1734`（要 hwpoison 注入）、`invalidate_inode_pages2_range()`
+（`mm/truncate.c:698`，用户态经 O_DIRECT 写或 NFS/PNFS 失效）、以及
+`shmem_fallocate()` 的挖洞分支（`mm/shmem.c:3093-3096`，
+`unmap_mapping_range(mapping, unmap_start, ..., 0)`）。第三条不需要块设备，
+在 initramfs 里挂一个 tmpfs 就能走到。
+
+### 测试设计（分支 `feat/memcomp-zap-verify`，提交 `0a779e1`）
+
+1. `mount tmpfs` → 4 MiB 文件 → `mmap(MAP_PRIVATE)` → 1024 页写低熵可压缩
+   pattern（页头 `ver`/`guard` 唯一，64 B 模板重复；实测 51:1 压缩，不会
+   `-E2BIG` 弹回 zram0）。
+2. `madvise(MADV_PAGEOUT)` 把 1024 页压成 memcomp token，要求
+   `stored_pages >= 256` 才算覆盖成立（实测一次 `MADV_PAGEOUT` 就 1024/1024）。
+3. 对前 512 页 `fallocate(FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE)`，后 512 页
+   作对照。
+4. 逐页读回校验；`PUNCHED_MISMATCH>0` 判 `BUG_REPRODUCED`，全 0 判
+   `PASS_PRESERVED`，`UNPUNCHED_MISMATCH>0` 判 `INVALID`（测试自身坏了）。
+
+### 两条 CI（同一提交，唯一变量 = 0008）
+
+| run | 参数 | 结果 |
+| --- | --- | --- |
+| `48501075723` | 全修（含 0008） | `PUNCHED_MISMATCH=0 UNPUNCHED_MISMATCH=0 STORED=1024` → `VERDICT PASS_PRESERVED` |
+| `48501095297` | `use_memcomp_patch_skip=0008` | `PUNCHED_MISMATCH=512 UNPUNCHED_MISMATCH=0 STORED=1024` → `VERDICT BUG_REPRODUCED` |
+
+跳过 0008 时被 punch 的 512 页**全部丢失**（`first_off=3`：`ver` 最高字节 0x5a 变 0，
+读回的是文件 hole 的零页），未 punch 的 512 页 0 失配；两臂 dmesg
+`WARNING: CPU:|kernel BUG at |BUG: ` 计数均为 0。`AnonPages` 全修 4004 kB
+vs 对照 1940 kB（对照少了约 512 页匿名页）。
+
+### 结论
+
+- **A6 可达，且是真正的私有数据丢失**，`0008` 是 bug 修复而不是防御性加固；
+  它已随 main `91d0417` 合入。
+- 该实验同时修掉一个既有 harness 潜伏 bug：`QEMU_SCUDO_ARM` 原来无条件校验，
+  而 workflow 默认传 `both`，使任何非 `scudo_race` 的 QEMU dispatch
+  （含 `idle`/`pressure`）在启动前就失败；现在只在 `scudo_race` 模式校验。
+- 复现命令：
+
+  ```bash
+  gh workflow run Build_Kernel.yml --ref feat/memcomp-zap-verify \
+    -f use_memcomp=true -f use_lz4kd=true -f use_qemu_boot=true \
+    -f qemu_init_mode=zap_cows -f qemu_scudo_seconds=180
+  # 对照臂再加 -f use_memcomp_patch_skip=0008
+  ```

@@ -112,6 +112,71 @@ if [ -n "${MEMCOMP_PATCH_SKIP:-}" ]; then
 	PATCHES=("${KEPT[@]}")
 fi
 
+# 0007, 0009, 0011, and 0012 all touch mm/vmscan.c on top of code or includes
+# 0003 adds, so a diagnostic subset that leaves 0003 out (MEMCOMP_PATCH_SKIP=0003)
+# cannot carry any of them.  0008 edits the zap branch 0004 adds, and 0010 hooks
+# migrate_folio_extra() through the <linux/memcomp.h> include 0004 adds to
+# mm/migrate.c.
+if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0003-'; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		case "${p##*/}" in
+		0007-*|0009-*|0011-*|0012-*) log "diagnostic: skipping ${p##*/} (it patches code 0003 adds)" ;;
+		*) KEPT+=("${p}") ;;
+		esac
+	done
+	PATCHES=("${KEPT[@]}")
+fi
+if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0004-'; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		case "${p##*/}" in
+		0008-*) log "diagnostic: skipping ${p##*/} (it patches code 0004 adds)" ;;
+		0010-*) log "diagnostic: skipping ${p##*/} (it needs the include 0004 adds)" ;;
+		*) KEPT+=("${p}") ;;
+		esac
+	done
+	PATCHES=("${KEPT[@]}")
+fi
+# The parity fixes on top of the port carry the same kind of soft dependency:
+# 0013 retries the memcomp store from shmem_writepage(), which only has the
+# try_memcomp/try_swap labels and the memcomp_attempted flag once 0005 is in;
+# 0015 extends the reserve branch 0007 rewrote on top of 0003 (a missing 0003
+# drops 0007 first and therefore 0015 through the check below); 0016 needs
+# is_memcomp_entry() from 0002.  0014 (UFFDIO_MOVE PageAnonExclusive) touches
+# no memcomp code and survives any subset of the port.
+if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0005-'; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		case "${p##*/}" in
+		0013-*) log "diagnostic: skipping ${p##*/} (it patches the shmem code 0005 adds)" ;;
+		*) KEPT+=("${p}") ;;
+		esac
+	done
+	PATCHES=("${KEPT[@]}")
+fi
+if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0007-'; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		case "${p##*/}" in
+		0015-*) log "diagnostic: skipping ${p##*/} (it patches the reserve branch 0007 rewrites)" ;;
+		*) KEPT+=("${p}") ;;
+		esac
+	done
+	PATCHES=("${KEPT[@]}")
+fi
+if ! printf '%s\n' "${PATCHES[@]}" | grep -q '/0002-'; then
+	KEPT=()
+	for p in "${PATCHES[@]}"; do
+		case "${p##*/}" in
+		0016-*) log "diagnostic: skipping ${p##*/} (it needs is_memcomp_entry() from 0002)" ;;
+		*) KEPT+=("${p}") ;;
+		esac
+	done
+	PATCHES=("${KEPT[@]}")
+fi
+[ "${#PATCHES[@]}" -gt 0 ] || die "no patch left after dropping the patches that depend on a skipped one"
+
 # mm/memcomp/ is a new directory: git apply creates the missing directories,
 # plain patch(1) does not.  The fetched tree is a git clone, so prefer git
 # apply and fall back to mkdir + patch for a non-git source tree.
@@ -125,11 +190,12 @@ else
 	APPLY_CHECK=(patch -p1 --dry-run -d "${KDIR}" -F 3)
 fi
 
-# The series is cumulative: 0002..0007 edit files that 0001 creates (for
-# example mm/memcomp.c and mm/memcomp/*.h), so every patch has to be checked
-# against the tree *with the previous patches already applied*.  A separate
-# "check them all, then apply them all" pass would reject 0007 on a pristine
-# tree with "mm/memcomp.c: No such file or directory".
+# Check and apply one patch at a time.  A later patch may edit code that an
+# earlier patch of the series added (0007 extends the memcomp branch in
+# shrink_folio_list() that 0003 introduces, 0008 the zap branch 0004
+# introduces, 0009 calls into the include 0003 adds), so checking the whole
+# series against the pristine tree before applying any of it would reject
+# those patches.
 for p in "${PATCHES[@]}"; do
 	log "checking ${p##*/}"
 	"${APPLY_CHECK[@]}" <"${p}" \
@@ -174,6 +240,106 @@ if [ "${LIMIT_N}" -ge 3 ] && ! skipped 0003; then
 fi
 if [ "${LIMIT_N}" -ge 4 ] && ! skipped 0004; then
 	grep -qF 'is_memcomp_entry' "${KDIR}/mm/memory.c" || die "memcomp handling missing from mm/memory.c"
+fi
+if [ "${LIMIT_N}" -ge 8 ] && ! skipped 0008 && ! skipped 0004; then
+	# The guard has to sit inside the memcomp branch; grep from the batch call
+	# down so the guard of the swap branch next to it cannot satisfy this.
+	grep -A3 -F 'nr = memcomp_pte_batch(pte, max_nr);' "${KDIR}/mm/memory.c" \
+		| grep -qF 'should_zap_cows' || die "the zap COW guard (0008) missing from mm/memory.c"
+fi
+if [ "${LIMIT_N}" -ge 9 ] && ! skipped 0009 && ! skipped 0003; then
+	sed -n '/^static bool can_age_anon_pages/,/^}/p' "${KDIR}/mm/vmscan.c" \
+		| grep -qF 'memcomp_available' || die "the MGLRU anon aging hook (0009) missing from mm/vmscan.c"
+fi
+
+if [ "${LIMIT_N}" -ge 10 ] && ! skipped 0010 && ! skipped 0004; then
+	# Look inside migrate_folio_extra() only, and require the hook before the
+	# mapping call: a mention anywhere else in the file cannot satisfy this.
+	migrate_extra="$(sed -n '/^int migrate_folio_extra(/,/^}/p' "${KDIR}/mm/migrate.c")"
+	printf '%s\n' "${migrate_extra}" | grep -qF 'memcomp_migrate_folio(dst, src);' \
+		|| die "the migration hook (0010) missing from migrate_folio_extra()"
+	printf '%s\n' "${migrate_extra}" | grep -qF 'memcomp_migrate_folio_rollback(dst, src);' \
+		|| die "the migration rollback (0010) missing from migrate_folio_extra()"
+	printf '%s\n' "${migrate_extra}" \
+		| awk '/memcomp_migrate_folio\(dst, src\);/ { hook = NR }
+		       /rc = folio_migrate_mapping\(mapping, dst, src, extra_count\);/ { map = NR }
+		       END { exit !(hook && map && hook < map) }' \
+		|| die "the migration hook (0010) is not wired before folio_migrate_mapping()"
+fi
+
+if [ "${LIMIT_N}" -ge 11 ] && ! skipped 0011 && ! skipped 0003; then
+	# Look inside shrink_folio_list() only: memcomp_store_deferred() already
+	# calls memcomp_release_folio(), so only the inline __remove_mapping()
+	# fallback satisfies A4 (0011).
+	shrink_fn="$(sed -n '/^static unsigned int shrink_folio_list(/,/^}/p' "${KDIR}/mm/vmscan.c")"
+	printf '%s\n' "${shrink_fn}" \
+		| grep -A4 -F '!__remove_mapping(mapping, folio, true,' \
+		| grep -qF 'if (mapping || !memcomp_release_folio(folio))' \
+		|| die "the sync-path release hook (0011/A4) missing from shrink_folio_list()"
+fi
+
+if [ "${LIMIT_N}" -ge 12 ] && ! skipped 0012 && ! skipped 0003; then
+	# Require memcomp_folio_dirty() + folio_free_swap() inside
+	# shrink_folio_list() before the !folio_test_swapcache() memcomp entry.
+	shrink_fn="$(sed -n '/^static unsigned int shrink_folio_list(/,/^}/p' "${KDIR}/mm/vmscan.c")"
+	printf '%s\n' "${shrink_fn}" | grep -qF 'memcomp_folio_dirty(folio)' \
+		|| die "the dirty swapcache hook (0012/A2) missing from shrink_folio_list()"
+	printf '%s\n' "${shrink_fn}" \
+		| awk '/memcomp_folio_dirty\(folio\)/ { dirty = NR }
+		       /if \(!folio_test_swapcache\(folio\) && memcomp_available\(\)/ { reserve = NR }
+		       END { exit !(dirty && reserve && dirty < reserve) }' \
+		|| die "the dirty swapcache hook (0012/A2) is not placed before memcomp reserve"
+fi
+
+if [ "${LIMIT_N}" -ge 13 ] && ! skipped 0013 && ! skipped 0005; then
+	# The retry has to be reachable from both shmem store failures: the fresh
+	# swap allocation and the add_to_swap_cache() failure after put_swap_folio().
+	shmem_fn="$(sed -n '/^static int shmem_writepage(/,/^}/p' "${KDIR}/mm/shmem.c")"
+	[ -n "${shmem_fn}" ] || die "shmem_writepage() not found in mm/shmem.c"
+	printf '%s\n' "${shmem_fn}" \
+		| awk '/swap = folio_alloc_swap\(folio\);/ { alloc = NR }
+		       /put_swap_folio\(folio, swap\);/ { put = NR }
+		       /if \(!memcomp_attempted && memcomp_available\(\) &&/ { retry[++n] = NR }
+		       END { exit !(n == 2 && alloc && put && retry[1] > alloc && retry[2] > put) }' \
+		|| die "the shmem memcomp store retry (0013/A10) is missing or misplaced in shmem_writepage()"
+fi
+
+if [ "${LIMIT_N}" -ge 14 ] && ! skipped 0014; then
+	# The exclusivity test has to be on the page: &folio->page of a large folio
+	# is its tail page, so it reads as exclusive while a subpage is not.
+	grep -qF 'page = vm_normal_page(src_vma, src_addr, orig_src_pte);' "${KDIR}/mm/userfaultfd.c" \
+		|| die "the UFFDIO_MOVE page lookup (0014/A7) missing from mm/userfaultfd.c"
+	grep -qF 'folio = page ? page_folio(page) : NULL;' "${KDIR}/mm/userfaultfd.c" \
+		|| die "the UFFDIO_MOVE folio derivation (0014/A7) missing from mm/userfaultfd.c"
+	# 6.6 still calls the helper move_pages_ptes() (plural); 6.12 upstream,
+	# where the fix comes from, renamed it move_pages_pte().
+	move_fn="$(sed -n '/^static long move_pages_ptes(/,/^}/p' "${KDIR}/mm/userfaultfd.c")"
+	printf '%s\n' "${move_fn}" | grep -qF 'if (!folio || !PageAnonExclusive(page)) {' \
+		|| die "the UFFDIO_MOVE exclusivity test (0014/A7) missing from move_pages_pte()"
+fi
+
+if [ "${LIMIT_N}" -ge 15 ] && ! skipped 0015 && ! skipped 0003 && ! skipped 0007; then
+	grep -qF 'static bool memcomp_fresh_reservation(struct folio *folio)' "${KDIR}/mm/vmscan.c" \
+		|| die "the fresh-reservation helper (0015/A9) missing from mm/vmscan.c"
+	shrink_fn="$(sed -n '/^static unsigned int shrink_folio_list(/,/^}/p' "${KDIR}/mm/vmscan.c")"
+	# The call wraps over two lines, so look at the precheck line and the one
+	# after it rather than for a single-line expression.
+	printf '%s\n' "${shrink_fn}" \
+		| grep -A3 -F 'memcomp_precheck_fresh_ctx(folio, nr_pages,' \
+		| grep -qF 'memcomp_reserve(folio)' \
+		|| die "the fresh-reservation precheck (0015/A9) is not wired before memcomp_reserve()"
+fi
+
+if [ "${LIMIT_N}" -ge 16 ] && ! skipped 0016 && ! skipped 0002; then
+	# hmm_vma_handle_pte() must fault on a memcomp entry before it falls through
+	# to the migration-entry handling, exactly like the device-exclusive entry.
+	hmm_fn="$(sed -n '/^static int hmm_vma_handle_pte(/,/^}/p' "${KDIR}/mm/hmm.c")"
+	[ -n "${hmm_fn}" ] || die "hmm_vma_handle_pte() not found in mm/hmm.c"
+	printf '%s\n' "${hmm_fn}" \
+		| awk '/if \(is_memcomp_entry\(entry\)\)/ { mc = NR }
+		       /if \(is_migration_entry\(entry\)\)/ { mig = NR }
+		       END { exit !(mc && mig && mc < mig) }' \
+		|| die "the memcomp swap-entry fault (0016/A11) is missing or misplaced in hmm_vma_handle_pte()"
 fi
 
 log "memcomp integrated"

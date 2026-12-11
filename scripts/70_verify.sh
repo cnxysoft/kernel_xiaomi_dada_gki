@@ -112,6 +112,30 @@ if [ "${USE_LZ4KD:-true}" = "true" ]; then
 	check_symbol 'lz4kd' 'lz4kd compressor'
 fi
 
+# Guard against regression of the vendor arch/arm64/lib/memcmp.S unguarded NEON
+# loop (patches/vendor/0012): memcmp.o must contain zero FPSIMD/NEON opcodes.
+MEMCMP_OBJ="${WORK}/out/arch/arm64/lib/memcmp.o"
+if [ -f "${MEMCMP_OBJ}" ]; then
+	OBJDUMP_BIN=""
+	if [ -n "${CLANG_DIR:-}" ] && [ -x "${CLANG_DIR}/bin/llvm-objdump" ]; then
+		OBJDUMP_BIN="${CLANG_DIR}/bin/llvm-objdump"
+	elif [ -x "${WORK}/clang/bin/llvm-objdump" ]; then
+		OBJDUMP_BIN="${WORK}/clang/bin/llvm-objdump"
+	elif command -v llvm-objdump >/dev/null 2>&1; then
+		OBJDUMP_BIN="$(command -v llvm-objdump)"
+	elif command -v aarch64-linux-gnu-objdump >/dev/null 2>&1; then
+		OBJDUMP_BIN="$(command -v aarch64-linux-gnu-objdump)"
+	fi
+	if [ -z "${OBJDUMP_BIN}" ]; then
+		die "cannot verify arch/arm64/lib/memcmp.o: no llvm-objdump or aarch64-linux-gnu-objdump found"
+	fi
+	MEMCMP_SIMD_CNT="$("${OBJDUMP_BIN}" -d "${MEMCMP_OBJ}" \
+		| grep -cE '\bv[0-9]+\.16b|ldr[[:space:]]+q[0-9]|stp[[:space:]]+q[0-9]|ldp[[:space:]]+q[0-9]|str[[:space:]]+q[0-9]' || true)"
+	log "  arch/arm64/lib/memcmp.o SIMD instruction count: ${MEMCMP_SIMD_CNT} (via ${OBJDUMP_BIN})"
+	[ "${MEMCMP_SIMD_CNT}" -eq 0 ] \
+		|| die "arch/arm64/lib/memcmp.o still contains ${MEMCMP_SIMD_CNT} unguarded SIMD instruction(s)"
+fi
+
 # The zstd compression level is a module parameter, so it only shows up as a
 # string in the image.  It comes from the local patch 0002, which only
 # applies to the ACK tree.

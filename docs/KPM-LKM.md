@@ -190,8 +190,8 @@ WORK=/home/runner/gki-work bash scripts/65_build_kp_lkm.sh
 | | 目标 | 完成判据 | 状态 |
 |---|---|---|---|
 | **M1** | 构建级：CI 编出 `kernelpatch.ko` 并静态验收 | vermagic == `$KOUT/include/config/kernel.release`（含 `aarch64`）；`nm` 有 `hook_wrap`/`hook_install`/`kp_kpm_load_sc`/`kp_bypass_kcfi`/`kernelpatch_init`/`kp_resolve_symbol`/`kp_patch_text`；无 `.altinstructions`；`modinfo` 描述是 `KernelPatch LKM`；无未解析符号（modpost 通过） | 本分支 |
-| **M2** | 让 SukiSU KPM 前端真的能调 KP | `patches/vendor/0008-*` 的 `sukisu_kpm_bridge` 改走 KP 的 inline hook（而不是现在的 `find_kernel_symbol_exact("__arm64_sys_truncate")` 探测）；`hook_wrap1` 是 `kernel/include/hook.h` 里的 `static inline`，M2 的 shim 必须用真实链式 hook API | 未开始 |
-| **M3** | 真机加载 | 设备上 `insmod kernelpatch.ko` 成功，`dmesg` 出现 `kernelpatch-lkm: KernelPatch LKM ready`；`/proc/kallsyms` 里有 `hook_wrap`；`lsmod` 可见；卸载干净（`rmmod` 后无残留 hook） | 未开始 |
+| **M2** | 让 SukiSU KPM 前端真的能调 KP | `patches/vendor/0008-*` 的 `sukisu_kpm_bridge` 改走 KP 的 inline hook（而不是现在的 `find_kernel_symbol_exact("__arm64_sys_truncate")` 探测）；`hook_wrap1` 是 `kernel/include/hook.h` 里的 `static inline`，M2 的 shim 必须用真实链式 hook API | 已完成（`patches/kernelpatch-lkm/sukisu_shim.*`，已合 main `17e4dad`） |
+| **M3** | 真机加载 | 设备上 `insmod kernelpatch.ko` 成功，`dmesg` 出现 `kernelpatch-lkm: KernelPatch LKM ready`；`/proc/kallsyms` 里有 `hook_wrap`；`lsmod` 可见；卸载干净（`rmmod` 后无残留 hook） | 已完成（2026-12-09 main 内核实测，见 §11） |
 | **M4** | KPM 端到端 | SukiSU 管理器安装并加载一个 `.kpm`（如 `kpm` 的 hello 包），KPM 的 `kpatch` 回调被调用；`ioctl` 返回成功而非 `-EOPNOTSUPP` | 未开始 |
 
 ## 7. 风险清单
@@ -347,3 +347,41 @@ SukiSU 的：`kp_sucompat_hook_init()` 接管 `__NR_execve`（`su` 被重定向�
 走的 `execve`、`sys_call_table[45]`、SELinux `rename` 钩子都还是 SukiSU 自己的
 那一份——没人覆盖，也就没有 uid 2000。`rmmod` 时 `kernelpatch_exit()` 会卸载
 shim、还原 ini hook 链，然后返回，不会去动别人的表项，所以仍然可装载可卸载。
+
+## 11. 真机验证记录（2026-12-09，main 构建）
+
+**被测镜像**：main CI `48268907206`（`gh workflow run Build_Kernel.yml --ref main
+-f use_kpm=use_kpm_lkm=true`），产物
+`boot.img` sha256 `09529009934e0e7d105d34471968227f88d5d06e48385188ab46e316d5b52774`
+（header v4、AVB footer 校验通过）与配套
+`kernelpatch.ko` 1571240 B / sha256
+`96fe4c80211e30391cd9884e9beec912ce3ed7d60fe56c96dc4b1e9bd5ccc834`
+（vermagic 目录 `6.6.144-android15-8-4k-kp48c21d793958`）。
+存档：`artifacts/main-kpm-boot.img`、`artifacts/kernelpatch-main-96fe4c80.ko`。
+
+**环境**：小米 15 dada（`24129PN74C`），`6.6.144-android15-8-4k`，内置 SukiSU
+3.0.0（uapi 6，版本串 `v32680-<sha>@<branch>`），A 槽。
+
+**结果（全部通过）**：
+
+| 检查 | 结果 |
+|---|---|
+| `insmod /data/local/tmp/kp.ko` | `insmod_rc=0` |
+| dmesg | `kernelpatch-lkm: kpm compatibility symbol table ready (62 symbols)`、`CFI bypass ready`、`kpm loader ready`、`sukisu_kpm_supercall_install done: 0 (target=… abi=2 kpm=1)`、`kpm-only: su hooks skipped (supercall/su/manager/rename not installed)`、`KernelPatch LKM ready` |
+| `su -c id` | `uid=0(root)` / `context=u:r:ksu:s0`（root 正常） |
+| `ksud kpm list` | 返回**空列表**、`rc=0`（不再是 `os error 95`） |
+| `ksud extension list` | `name=kpm id=0 supported=1`、`caps=0x00000001 api=2` |
+| 管理器 UI | KPM 卡片从「不支持」变为可用的说明文案（“Requires a KPM-capable kernel build”） |
+| `lsmod` | `kernelpatch 110592 0` |
+| `rmmod kernelpatch` | `rc=0`，模块消失，`ksud kpm list` 回到 `-EOPNOTSUPP`，root 不受影响 |
+
+**结论**：`kpm-only` 初始化的 LKM 在**内置 SukiSU 的 main 内核**上可以安全
+装载/卸载，KPM 前端（`0008` 的 `sukisu_kpm_bridge`）已经能拿到 ABI v2 的 supercall
+通道。剩下的 M4 是**装载一个真实 `.kpm` 模块**（`ksud kpm load <file>` 走
+`KSU_IOCTL_KPM_LOAD` → shim → `kp_load_module_path`），需要先有一个 ABI v2 的
+`.kpm` 样本。
+
+**日常用法（开机自加载）**：默认 CI 的 `use_kpm_lkm=false`，内核里没有 ko；
+要用时把与本内核配套的 `kernelpatch.ko` 放到
+`/data/adb/modules/<任意模块>/system/etc/kernelpatch.ko`，用模块的 `service.sh`
+在开机后 `insmod`（vermagic 不匹配会直接失败，所以必须跟内核同一次构建的 ko）。

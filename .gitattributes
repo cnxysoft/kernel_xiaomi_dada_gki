@@ -8,3 +8,7 @@
 *.md text eol=lf
 *.config text eol=lf
 *.patch text eol=lf
+
+# Magisk/KernelSU module files have no extension where the rule above cannot help.
+modules/**/META-INF/** text eol=lf
+*.prop text eol=lf

@@ -1,0 +1,31 @@
+Keep the zap COW guard in the memcomp PTE batch path.
+
+zap_pte_range() batches memcomp PTEs with memcomp_pte_batch() but, unlike
+the swap branch next to it, it never consulted should_zap_cows().
+
+unmap_mapping_pages(..., even_cows=false) callers mean "leave private COW
+pages alone": truncate_pagecache_range() (fallocate punch-hole) and
+memory_failure().  Zapping a memcomp-compressed private COW page there
+invalidates its compressed payload and drops the PTE, so the page content
+is lost and the next fault reloads it from the file.
+
+Mirror the upstream v1-0003 mm/memory.c hunk
+(@@ -1651,6 +1675,15 @@ static unsigned long zap_pte_range(...)): default the count to 1 when
+memcomp_pte_batch() reports none, then skip the entry when
+should_zap_cows() says private COW pages must be kept, before the rss
+accounting and memcomp_invalidate_nr() - the same shape as the vendor
+swap branch at mm/memory.c:1654-1656.
+
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1675,6 +1675,10 @@
+ 		} else if (is_memcomp_entry(entry)) {
+ 			max_nr = (end - addr) / PAGE_SIZE;
+ 			nr = memcomp_pte_batch(pte, max_nr);
++			if (!nr)
++				nr = 1;
++			if (!should_zap_cows(details))
++				continue;
+ 			rss[MM_SWAPENTS] -= nr;
+ 			memcomp_invalidate_nr(swp_offset(entry), nr);
+ 		} else if (!non_swap_entry(entry)) {
